@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: EPL-2.0
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: che-policy-webhook-config
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+data:
+  policy.yaml: |
+    requireCatalogTemplate: {{ .Values.policyWebhook.requireCatalogTemplate }}
+    copilotProxyURL: "http://che-copilot-egress-proxy.{{ .Values.namespace }}.svc:{{ .Values.copilotProxy.port }}"
+    copilotEntraGroups:
+    {{- range .Values.entraID.copilotGroupOIDs }}
+      - {{ . | quote }}
+    {{- end }}
+    templates:
+    {{- toYaml .Values.policyWebhook.templates | nindent 6 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: che-copilot-egress-proxy-config
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+data:
+  proxy.yaml: |
+    enterpriseDomainOnly: {{ .Values.copilotProxy.enterpriseDomainOnly }}
+    allowPublicGitHubCom: {{ .Values.copilotProxy.allowPublicGitHubCom }}
+    enterpriseDomains:
+    {{- range .Values.copilotProxy.enterpriseDomains }}
+      - {{ . | quote }}
+    {{- end }}
+    allowedPorts:
+      - 443
