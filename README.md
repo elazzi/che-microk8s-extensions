@@ -250,6 +250,18 @@ Developers can also click **"Open in Windows VS Code (Remote-SSH)"** directly fr
   ```bash
   ./scripts/generate-webhook-certs.sh
   ```
+- **Render Production Cluster Configs from One Env File:**
+  ```bash
+  cp deploy/config.env.example cluster.env   # fill in Entra Tenant/Group OIDs, BGP CIDRs, GHE domain, PowerStore SC
+  ./scripts/render-cluster-config.sh cluster.env ./rendered
+  ```
+- **Build & Push Container Images + Windows CLI Release:**
+  ```bash
+  IMAGE_REGISTRY=ghcr.io/elazzi IMAGE_TAG=v0.1.0 PUSH=true ./scripts/build-push-images.sh
+  ```
+- **Automatic Zero-Trust NetworkPolicies & CoreDNS Workspace Resolution:**
+  - [`deploy/networking/kyverno-workspace-netpol-policy.yaml`](deploy/networking/kyverno-workspace-netpol-policy.yaml) auto-provisions SSH + Copilot-only egress `NetworkPolicy` objects into every new `<user>-che` namespace.
+  - [`deploy/networking/coredns-workspace-zone.yaml`](deploy/networking/coredns-workspace-zone.yaml) serves live `<ws>.<user>.ws.che.corp -> <routable-ipv4>` records written by `che-pod-sync`.
 - **One-Command MicroK8s Install & PowerStore Snapshot Helpers:**
   ```bash
   ./scripts/install-microk8s.sh

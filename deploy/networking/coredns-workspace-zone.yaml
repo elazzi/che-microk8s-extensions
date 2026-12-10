@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# MicroK8s CoreDNS Custom Zone ConfigMap for Routable IPv4 Workspace DNS.
+#
+# che-pod-sync keeps ConfigMap `che-extensions/che-ws-dns-hosts` (`workspace.hosts`)
+# synchronized with every running DevWorkspace's routable IPv4:
+#   10.220.42.17 java-api-dev.alice.ws.che.corp
+#
+# Mount `che-ws-dns-hosts` into CoreDNS at `/etc/coredns/che-ws/workspace.hosts`
+# (or mirror it into `kube-system`) and import the server block below so internal
+# DNS resolvers and Windows workstations resolve `<ws>.<user>.ws.che.corp` directly.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-che-workspace-zone
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+data:
+  che-ws.server: |
+    ws.che.corp:53 {
+        errors
+        log
+        hosts /etc/coredns/che-ws/workspace.hosts ws.che.corp {
+            reload 10s
+            ttl 30
+            fallthrough
+        }
+        cache 30
+    }

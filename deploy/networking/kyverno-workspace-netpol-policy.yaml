@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Kyverno ClusterPolicy that automatically provisions Zero-Trust Workspace
+# NetworkPolicies into every Eclipse Che user namespace (`*-che`, labeled
+# `app.kubernetes.io/part-of: che.eclipse.org`).
+#
+# This closes che-operator's vanilla K8s `allow-all` NetworkPolicy gap on
+# MicroK8s clusters with routable pod IPv4 addresses and enforces L3/L4
+# GitHub Copilot Enterprise-only proxy isolation per pod label.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: che-microk8s-zero-trust-workspace-netpol
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  generateExisting: true
+  rules:
+    - name: generate-workspace-ssh-and-gateway-ingress
+      match:
+        any:
+          - resources:
+              kinds:
+                - Namespace
+              selector:
+                matchLabels:
+                  app.kubernetes.io/part-of: che.eclipse.org
+                  app.kubernetes.io/component: workspaces-namespace
+      generate:
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        name: che-zero-trust-ingress
+        namespace: "{{request.object.metadata.name}}"
+        synchronize: true
+        data:
+          spec:
+            podSelector:
+              matchExpressions:
+                - key: controller.devfile.io/devworkspace_id
+                  operator: Exists
+            policyTypes:
+              - Ingress
+            ingress:
+              - from:
+                  - ipBlock:
+                      cidr: 10.10.0.0/16
+                ports:
+                  - protocol: TCP
+                    port: 2222
+              - from:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: eclipse-che
+                ports:
+                  - protocol: TCP
+                    port: 3030
+                  - protocol: TCP
+                    port: 3100
+    - name: generate-copilot-only-egress-policy
+      match:
+        any:
+          - resources:
+              kinds:
+                - Namespace
+              selector:
+                matchLabels:
+                  app.kubernetes.io/part-of: che.eclipse.org
+                  app.kubernetes.io/component: workspaces-namespace
+      generate:
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        name: che-copilot-enterprise-egress
+        namespace: "{{request.object.metadata.name}}"
+        synchronize: true
+        data:
+          spec:
+            podSelector:
+              matchLabels:
+                ai.che.eclipse.org/copilot-access: "true"
+            policyTypes:
+              - Egress
+            egress:
+              - to:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: che-extensions
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: che-copilot-egress-proxy
+                ports:
+                  - protocol: TCP
+                    port: 3128
