@@ -485,11 +485,29 @@ func (s *SSHServer) runCommand(
 	stdout := NewActivityWriter(ch, s.tracker, source, time.Second)
 	stderr := NewActivityWriter(ch.Stderr(), s.tracker, source, time.Second)
 
-	cmd.Stdin = ch
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		_, _ = fmt.Fprintf(ch.Stderr(), "che-agent: stdin pipe error: %v\n", err)
+		return 127
+	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		_, _ = fmt.Fprintf(ch.Stderr(), "che-agent: failed to start %s: %v\n", name, err)
+		return 127
+	}
+
+	// Copy SSH channel stdin in a detached goroutine so cmd.Wait() does not block
+	// waiting for OpenSSH clients (including VS Code Remote-SSH) to send EOF before
+	// receiving exit-status. Closing ch on return unblocks this goroutine cleanly.
+	go func() {
+		_, _ = io.Copy(stdinPipe, ch)
+		_ = stdinPipe.Close()
+	}()
+
+	if err := cmd.Wait(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			code := exitErr.ExitCode()
