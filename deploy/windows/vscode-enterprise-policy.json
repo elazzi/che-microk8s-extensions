@@ -25,6 +25,9 @@
   "github.copilot.enable": {
     "*": true
   },
+  "chat.agent.enabled": true,
+  "github.copilot.chat.agent.runTasks": true,
+  "github.copilot.chat.codesearch.enabled": true,
   "remote.SSH.useLocalServer": false,
   "remote.SSH.enableDynamicForwarding": true,
   "remote.SSH.remotePlatform": {},
