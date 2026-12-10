@@ -244,6 +244,29 @@ Developers can also click **"Open in Windows VS Code (Remote-SSH)"** directly fr
 
 ---
 
+## Turnkey MicroK8s Bootstrap, E2E Tests & CI
+
+- **Generate Webhook TLS, HMAC Stamp & OpenSSH User CA Secrets:**
+  ```bash
+  ./scripts/generate-webhook-certs.sh
+  ```
+- **One-Command MicroK8s Install Helper:**
+  ```bash
+  ./scripts/install-microk8s.sh
+  ```
+- **Run Full Cross-Service E2E, Race Tests, Manifest Validation & Shell Lint:**
+  ```bash
+  make check      # go vet + go test -race (including pkg/e2e) + validate-yaml + bash -n
+  make e2e        # live cross-service Entra -> Webhook -> SSH CA -> Agent -> Copilot Proxy -> Autostop E2E
+  make build build-windows
+  ```
+- **GitHub Actions CI Template:** [`ci/github-actions-ci.yml`](ci/github-actions-ci.yml) (copy to `.github/workflows/ci.yml` once `workflow` token scope is enabled via `gh auth refresh -s workflow`) runs clean-room license/import checks, `make check`, 6 Linux binary builds, and `windows/amd64` `che-ssh-auth.exe` cross-compilation on every push and PR.
+- **Companion Fork Pull Requests:**
+  - `elazzi/che-dashboard`: https://github.com/elazzi/che-dashboard/pull/1
+  - `elazzi/che-operator`: https://github.com/elazzi/che-operator/pull/1
+
+---
+
 ## Operations & Compliance Audit
 
 - **Activity & Autostop:** `che-agent` records SSH `exec`/`shell`/`direct-tcpip` traffic alongside `che-code`'s `/activity/tick` calls and posts unified heartbeats to `che-lifecycle-controller` (`POST /v1/activity`). Idle workspaces are cleanly stopped via `DevWorkspace.spec.started = false` with `controller.devfile.io/stopped-by: inactivity`.

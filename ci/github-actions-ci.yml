@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: EPL-2.0
+name: CI — Clean-Room MicroK8s Extensions
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-go-and-manifests:
+    name: Vet, Race Test, Build (Linux + Windows) & Validate Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+
+      - name: Setup Python 3 for manifest validation
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Clean-room check (no AGPL coder imports, EPL-2.0 headers)
+        run: |
+          if grep -rn "github.com/coder" pkg/ cmd/; then
+            echo "ERROR: unexpected non-clean-room import found"
+            exit 1
+          fi
+          missing=$(grep -rL "SPDX-License-Identifier: EPL-2.0" pkg/ cmd/ || true)
+          if [ -n "$missing" ]; then
+            echo "ERROR: missing EPL-2.0 SPDX header in:"
+            echo "$missing"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: make vet
+
+      - name: Run unit & cross-service E2E tests with -race
+        run: make test
+
+      - name: Build all 6 Linux binaries
+        run: make build
+
+      - name: Cross-compile Windows che-ssh-auth.exe
+        run: |
+          make build-windows
+          file bin/che-ssh-auth.exe
+
+      - name: Validate all Kubernetes, Calico, PowerStore & Windows manifests
+        run: make validate-yaml
+
+      - name: Check shell script syntax
+        run: |
+          for s in scripts/*.sh; do
+            bash -n "$s"
+          done
+
+      - name: Upload built binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: che-microk8s-extensions-binaries
+          path: bin/
+          retention-days: 14
