@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: EPL-2.0
+# Prometheus Operator ServiceMonitor for Eclipse Che MicroK8s Extensions.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: che-microk8s-extensions
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: che-microk8s-extensions
+  namespaceSelector:
+    matchNames:
+      - che-extensions
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+    - port: proxy
+      path: /metrics
+      interval: 30s
