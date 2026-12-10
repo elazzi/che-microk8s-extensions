@@ -29,3 +29,8 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Rendered cluster manifests & local env files (never commit tenant secrets)
+/rendered/
+cluster.env
+*.env.local
