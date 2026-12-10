@@ -4,7 +4,7 @@ templatesNamespace: che-templates
 
 image:
   registry: ghcr.io/elazzi
-  tag: "v0.1.0"
+  tag: "v0.2.0"
   pullPolicy: IfNotPresent
 
 entraID:
@@ -51,3 +51,8 @@ podSync:
   port: 8095
   syncInterval: "10s"
   coreDNSConfigMap: "che-ws-dns-hosts"
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    interval: "30s"

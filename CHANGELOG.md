@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0 (2026-12-10)
+
+Production operational hardening, Helm chart completion, and observability release:
+
+- **Complete Standalone Helm Chart (`charts/che-microk8s-extensions/`):** All 5 cluster services (`che-policy-webhook`, `che-ssh-ca`, `che-copilot-egress-proxy`, `che-lifecycle-controller`, `che-pod-sync`), Services, RBAC, Mutating/Validating WebhookConfigurations, optional Prometheus `ServiceMonitor`, and post-install `NOTES.txt`.
+- **Live Prometheus `/metrics` Instrumentation (`pkg/metrics`):** Zero-dependency Prometheus `0.0.4` exposition wired across all 5 cluster services (`che_policy_admissions_total`, `che_copilot_egress_total`, `che_ssh_ca_sign_requests_total`, `che_lifecycle_workspaces_tracked`, `che_podsync_workspaces_synced`) and verified live in `pkg/e2e`.
+- **Cluster Automation & Diagnostics:**
+  - Single-file production config renderer (`scripts/render-cluster-config.sh` + `deploy/config.env.example`).
+  - CoreDNS workspace zone (`deploy/networking/coredns-workspace-zone.yaml`) and Kyverno automatic Zero-Trust `NetworkPolicy` generator (`deploy/networking/kyverno-workspace-netpol-policy.yaml`).
+  - Ubuntu MicroK8s pre-flight doctor (`scripts/microk8s-preflight.sh`) and container/Windows release builder (`scripts/build-push-images.sh`).
+
 ## v0.1.0 (2026-12-10)
 
 Initial clean-room EPL-2.0 release of Eclipse Che extensions tailored for **Ubuntu MicroK8s**:
