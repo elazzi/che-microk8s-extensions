@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/metrics"
 )
 
 // DialFunc dials an upstream TCP endpoint for allowed proxy tunnels.
@@ -28,6 +29,7 @@ type Proxy struct {
 	pods         PodDirectory
 	audit        audit.Recorder
 	auditHandler http.HandlerFunc
+	metrics      *metrics.Registry
 	dialContext  DialFunc
 	httpClient   *http.Client
 }
@@ -67,8 +69,11 @@ func NewProxy(policy *Policy, opts ...Option) *Proxy {
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	reg := metrics.NewRegistry()
+	reg.RegisterHelp("che_copilot_egress_total", "counter", "Total GitHub Copilot Enterprise egress proxy decisions by outcome and target host.")
 	p := &Proxy{
 		policy:      policy,
+		metrics:     reg,
 		dialContext: defaultDialer.DialContext,
 	}
 	for _, opt := range opts {
@@ -121,6 +126,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	case "/metrics":
+		p.metrics.ServeHTTP(w, r)
 	case "/v1/policy":
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -154,6 +161,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	allowed, reason := p.currentPolicy().Evaluate(host, port)
 	if !allowed {
+		p.metrics.IncCounter("che_copilot_egress_total", map[string]string{"decision": "denied", "host": host})
 		p.emitAudit("copilot.egress.denied", "denied", reason, sourceIP, podID, host, port, http.MethodConnect)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
@@ -169,10 +177,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	upstreamAddr := net.JoinHostPort(host, strconv.Itoa(port))
 	upstreamConn, err := p.dialContext(r.Context(), "tcp", upstreamAddr)
 	if err != nil {
+		p.metrics.IncCounter("che_copilot_egress_total", map[string]string{"decision": "error", "host": host})
 		p.emitAudit("copilot.egress.error", "error", fmt.Sprintf("dial %s: %v", upstreamAddr, err), sourceIP, podID, host, port, http.MethodConnect)
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream_dial_failed", fmt.Sprintf("failed to connect to %s: %v", upstreamAddr, err))
 		return
 	}
+	p.metrics.IncCounter("che_copilot_egress_total", map[string]string{"decision": "allowed", "host": host})
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {

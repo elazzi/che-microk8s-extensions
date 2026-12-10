@@ -9,32 +9,38 @@ import (
 	"net/http"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/metrics"
 )
 
 const maxAdmissionBodyBytes = 4 << 20 // 4 MiB
 
 // Server exposes Kubernetes admission.k8s.io/v1 /validate and /mutate HTTP endpoints.
 type Server struct {
-	engine *Engine
-	audit  *audit.Logger
+	engine  *Engine
+	audit   *audit.Logger
+	metrics *metrics.Registry
 }
 
 // NewServer constructs an HTTP admission webhook Server.
 func NewServer(engine *Engine, auditLogger *audit.Logger) *Server {
+	reg := metrics.NewRegistry()
+	reg.RegisterHelp("che_policy_admissions_total", "counter", "Total DevWorkspace admission decisions by phase and outcome.")
 	return &Server{
-		engine: engine,
-		audit:  auditLogger,
+		engine:  engine,
+		audit:   auditLogger,
+		metrics: reg,
 	}
 }
 
 // Handler returns the configured http.Handler serving /validate, /mutate, /healthz, /readyz,
-// and (when an audit logger is attached) /v1/audit.
+// /metrics, and (when an audit logger is attached) /v1/audit.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/validate", s.handleValidate)
 	mux.HandleFunc("/mutate", s.handleMutate)
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/readyz", s.handleHealth)
+	mux.Handle("/metrics", s.metrics)
 	if s.audit != nil {
 		mux.HandleFunc("/v1/audit", s.audit.HandleAudit)
 	}
@@ -84,11 +90,18 @@ func (s *Server) serveAdmission(w http.ResponseWriter, r *http.Request, mutate b
 	}
 
 	var resp *AdmissionResponse
+	phase := "validate"
 	if mutate {
+		phase = "mutate"
 		resp = s.engine.Mutate(review.Request)
 	} else {
 		resp = s.engine.Validate(review.Request)
 	}
+	decision := "denied"
+	if resp != nil && resp.Allowed {
+		decision = "allowed"
+	}
+	s.metrics.IncCounter("che_policy_admissions_total", map[string]string{"phase": phase, "decision": decision})
 
 	apiVersion := review.APIVersion
 	if apiVersion == "" {
