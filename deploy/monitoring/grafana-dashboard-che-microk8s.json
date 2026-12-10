@@ -1,0 +1,51 @@
+{
+  "title": "Eclipse Che MicroK8s Extensions — Security, SSH & Copilot RBAC",
+  "uid": "che-microk8s-ext",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "tags": ["eclipse-che", "microk8s", "entra-id", "copilot", "ssh"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Synced Routable-IPv4 Workspaces",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(che_podsync_workspaces_synced)", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Lifecycle-Tracked Workspaces",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(che_lifecycle_workspaces_tracked)", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "DevWorkspace Admission Decisions (Entra Group & AI Policy)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (decision, phase) (rate(che_policy_admissions_total[5m]))", "legendFormat": "{{phase}} / {{decision}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "GitHub Copilot Enterprise Egress Proxy (Allowed vs Denied Hosts)",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (decision, host) (rate(che_copilot_egress_total[5m]))", "legendFormat": "{{decision}} — {{host}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Entra ID OpenSSH Certificate Issuance (che-ssh-ca)",
+      "gridPos": { "x": 12, "y": 7, "w": 12, "h": 6 },
+      "targets": [
+        { "expr": "sum by (outcome) (rate(che_ssh_ca_sign_requests_total[5m]))", "legendFormat": "{{outcome}}", "refId": "A" }
+      ]
+    }
+  ]
+}
