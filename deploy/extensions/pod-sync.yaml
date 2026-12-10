@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: EPL-2.0
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-pod-sync
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-pod-sync
+    app.kubernetes.io/part-of: che-microk8s-extensions
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: che-pod-sync
+  labels:
+    app.kubernetes.io/name: che-pod-sync
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["workspace.devfile.io"]
+    resources: ["devworkspaces"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: che-pod-sync
+  labels:
+    app.kubernetes.io/name: che-pod-sync
+    app.kubernetes.io/part-of: che-microk8s-extensions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: che-pod-sync
+subjects:
+  - kind: ServiceAccount
+    name: che-pod-sync
+    namespace: che-extensions
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-pod-sync
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-pod-sync
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-pod-sync
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: che-pod-sync
+        app.kubernetes.io/part-of: che-microk8s-extensions
+    spec:
+      serviceAccountName: che-pod-sync
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: che-pod-sync
+          image: ghcr.io/elazzi/che-pod-sync:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8095
+          env:
+            - name: LISTEN_ADDR
+              value: ":8095"
+            - name: COPILOT_PROXY_URL
+              value: "http://che-copilot-egress-proxy.che-extensions.svc:3128"
+            - name: SSH_DOMAIN
+              value: "ws.che.corp"
+            - name: SSH_PORT
+              value: "2222"
+            - name: SSH_USER
+              value: "dev"
+            - name: COREDNS_CONFIGMAP_NAMESPACE
+              value: "che-extensions"
+            - name: COREDNS_CONFIGMAP_NAME
+              value: "che-ws-dns-hosts"
+            - name: SYNC_INTERVAL
+              value: "10s"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-pod-sync
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-pod-sync
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  selector:
+    app.kubernetes.io/name: che-pod-sync
+  ports:
+    - name: http
+      port: 8095
+      targetPort: http
