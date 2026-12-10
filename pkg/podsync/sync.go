@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/copilotproxy"
+	"github.com/elazzi/che-microk8s-extensions/pkg/metrics"
 )
 
 const (
@@ -460,6 +461,13 @@ func (s *Syncer) HTTPHandler() http.Handler {
 	mux.HandleFunc("/v1/state", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(s.State())
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		st := s.State()
+		reg := metrics.NewRegistry()
+		reg.RegisterHelp("che_podsync_workspaces_synced", "gauge", "Number of running DevWorkspace pods currently synced with routable IPv4.")
+		reg.SetGauge("che_podsync_workspaces_synced", nil, float64(len(st.Workspaces)))
+		reg.ServeHTTP(w, r)
 	})
 	return mux
 }
