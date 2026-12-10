@@ -13,9 +13,17 @@ BINARIES := \
 	che-copilot-egress-proxy \
 	che-lifecycle-controller
 
-.PHONY: all build build-windows test vet validate-yaml clean
+.PHONY: all build build-windows test e2e vet validate-yaml lint-scripts check clean
 
-all: vet test build build-windows validate-yaml
+all: check build build-windows
+
+check: vet test validate-yaml lint-scripts
+
+e2e:
+	$(GO) test -v -race ./pkg/e2e/...
+
+lint-scripts:
+	@for s in scripts/*.sh; do bash -n "$$s"; done && echo "Shell scripts syntax OK"
 
 build:
 	@mkdir -p $(BIN_DIR)
