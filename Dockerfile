@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Multi-stage Dockerfile building all 6 clean-room EPL-2.0 Go binaries for
+# Eclipse Che on Ubuntu MicroK8s:
+#   - che-agent
+#   - che-ssh-ca
+#   - che-ssh-auth
+#   - che-policy-webhook
+#   - che-copilot-egress-proxy
+#   - che-lifecycle-controller
+#
+# Build individual runtime images via --target:
+#   docker build --target che-agent -t ghcr.io/elazzi/che-agent:latest .
+#   docker build --target che-ssh-ca -t ghcr.io/elazzi/che-ssh-ca:latest .
+#   docker build --target che-policy-webhook -t ghcr.io/elazzi/che-policy-webhook:latest .
+#   docker build --target che-copilot-egress-proxy -t ghcr.io/elazzi/che-copilot-egress-proxy:latest .
+#   docker build --target che-lifecycle-controller -t ghcr.io/elazzi/che-lifecycle-controller:latest .
+
+FROM golang:1.26-alpine AS builder
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ ./cmd/
+COPY pkg/ ./pkg/
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-agent ./cmd/che-agent \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-ssh-ca ./cmd/che-ssh-ca \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-ssh-auth ./cmd/che-ssh-auth \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-policy-webhook ./cmd/che-policy-webhook \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-copilot-egress-proxy ./cmd/che-copilot-egress-proxy \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-lifecycle-controller ./cmd/che-lifecycle-controller
+
+# Minimal initContainer image for injecting static che-agent into workspace pods
+FROM alpine:3.21 AS che-agent
+RUN adduser -D -u 65532 nonroot
+COPY --from=builder /out/che-agent /usr/local/bin/che-agent
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/che-agent"]
+
+# Minimal distroless runtime for che-ssh-ca
+FROM gcr.io/distroless/static-debian12:nonroot AS che-ssh-ca
+COPY --from=builder /out/che-ssh-ca /usr/local/bin/che-ssh-ca
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/che-ssh-ca"]
+
+# Minimal distroless runtime for che-policy-webhook
+FROM gcr.io/distroless/static-debian12:nonroot AS che-policy-webhook
+COPY --from=builder /out/che-policy-webhook /usr/local/bin/che-policy-webhook
+USER 65532:65532
+EXPOSE 8443
+ENTRYPOINT ["/usr/local/bin/che-policy-webhook"]
+
+# Minimal distroless runtime for che-copilot-egress-proxy
+FROM gcr.io/distroless/static-debian12:nonroot AS che-copilot-egress-proxy
+COPY --from=builder /out/che-copilot-egress-proxy /usr/local/bin/che-copilot-egress-proxy
+USER 65532:65532
+EXPOSE 3128
+ENTRYPOINT ["/usr/local/bin/che-copilot-egress-proxy"]
+
+# Minimal distroless runtime for che-lifecycle-controller
+FROM gcr.io/distroless/static-debian12:nonroot AS che-lifecycle-controller
+COPY --from=builder /out/che-lifecycle-controller /usr/local/bin/che-lifecycle-controller
+USER 65532:65532
+EXPOSE 8090
+ENTRYPOINT ["/usr/local/bin/che-lifecycle-controller"]
+
+# Combined image containing all 6 binaries (default build target)
+FROM gcr.io/distroless/static-debian12:nonroot AS all
+COPY --from=builder /out/ /usr/local/bin/
+USER 65532:65532

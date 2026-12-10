@@ -1,0 +1,31 @@
+# Go build outputs & test artifacts
+bin/
+dist/
+*.exe
+*.out
+*.test
+coverage.txt
+coverage.html
+
+# Local secrets, TLS certificates, and SSH keys
+*.pem
+*.key
+*.crt
+*.csr
+*.pub
+.env
+.env.local
+
+# Python caches
+__pycache__/
+*.pyc
+.venv/
+
+# Editor & OS metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

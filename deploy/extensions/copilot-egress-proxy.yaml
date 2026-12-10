@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# che-copilot-egress-proxy: GitHub Copilot Enterprise-only L7 HTTP CONNECT
+# forward proxy for Eclipse Che workspaces on Ubuntu MicroK8s.
+#
+# Only workspace pods stamped with `ai.che.eclipse.org/copilot-access: "true"`
+# by che-policy-webhook can reach TCP/3128 (enforced by Zero-Trust NetworkPolicy).
+# All third-party LLM APIs and personal github.com endpoints are rejected with
+# HTTP 403 Forbidden and emitted to the compliance audit log.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: che-copilot-egress-policy
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-copilot-egress-proxy
+    app.kubernetes.io/part-of: che-microk8s-extensions
+data:
+  config.yaml: |
+    allowedHosts:
+      - api.githubcopilot.com
+      - copilot-proxy.githubusercontent.com
+      - copilot-telemetry.githubusercontent.com
+    enterpriseDomains:
+      - "<your-org>.ghe.com"
+    enterpriseDomainOnly: true
+    allowPublicGitHubCom: false
+    allowedPorts:
+      - 443
+    deniedHosts:
+      - api.openai.com
+      - "*.openai.com"
+      - "*.openai.azure.com"
+      - api.anthropic.com
+      - "*.anthropic.com"
+      - generativelanguage.googleapis.com
+      - aiplatform.googleapis.com
+      - api.mistral.ai
+      - api.deepseek.com
+      - "bedrock-runtime.*.amazonaws.com"
+      - huggingface.co
+      - "*.huggingface.co"
+      - api.cohere.com
+      - api.groq.com
+      - openrouter.ai
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-copilot-egress-proxy
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-copilot-egress-proxy
+    app.kubernetes.io/component: ai-egress-proxy
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-copilot-egress-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: che-copilot-egress-proxy
+        app.kubernetes.io/component: ai-egress-proxy
+        app.kubernetes.io/part-of: che-microk8s-extensions
+    spec:
+      serviceAccountName: che-copilot-egress-proxy
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: che-copilot-egress-proxy
+          image: ghcr.io/elazzi/che-copilot-egress-proxy:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PROXY_LISTEN_ADDR
+              value: ":3128"
+            - name: COPILOT_PROXY_CONFIG
+              value: "/etc/che-copilot-proxy/config.yaml"
+            - name: AUDIT_REMOTE_URL
+              value: "http://che-lifecycle-controller.che-extensions.svc:8090/v1/audit"
+          ports:
+            - name: proxy
+              containerPort: 3128
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: proxy
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: proxy
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: proxy-config
+              mountPath: /etc/che-copilot-proxy/config.yaml
+              subPath: config.yaml
+              readOnly: true
+      volumes:
+        - name: proxy-config
+          configMap:
+            name: che-copilot-egress-policy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-copilot-egress-proxy
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-copilot-egress-proxy
+    app.kubernetes.io/component: ai-egress-proxy
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: che-copilot-egress-proxy
+  ports:
+    - name: proxy
+      port: 3128
+      targetPort: proxy
+      protocol: TCP

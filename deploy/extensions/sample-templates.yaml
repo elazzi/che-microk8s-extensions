@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Sample Entra ID Group-Scoped DevWorkspaceTemplate catalog in `che-templates`.
+#
+# Annotations enforced by BOTH che-policy-webhook (hard Kubernetes admission)
+# and che-dashboard (UX catalog filtering):
+#   - rbac.che.eclipse.org/allowed-entra-groups: comma-separated Entra group OIDs
+#   - ai.che.eclipse.org/copilot-policy: allowed | denied | group-required
+#   - controller.devfile.io/allow-import-from: "*" (required by devworkspace-operator)
+---
+apiVersion: workspace.devfile.io/v1alpha2
+kind: DevWorkspaceTemplate
+metadata:
+  name: java-backend-copilot
+  namespace: che-templates
+  labels:
+    templates.che.eclipse.org/catalog: "true"
+    app.kubernetes.io/part-of: che-microk8s-extensions
+  annotations:
+    controller.devfile.io/allow-import-from: "*"
+    templates.che.eclipse.org/display-name: "Java 21 Backend (GitHub Copilot Enterprise)"
+    templates.che.eclipse.org/description: "Ubuntu/Java 21/Maven workspace with PowerStore PVC, native Windows Remote-SSH, and GitHub Copilot Enterprise access for authorized Entra ID members."
+    rbac.che.eclipse.org/allowed-entra-groups: "entra-group:<OID-BACKEND-DEVS>,entra-group:<OID-PLATFORM-ADMINS>"
+    ai.che.eclipse.org/copilot-policy: "group-required"
+spec:
+  commands:
+    - id: start-che-agent
+      exec:
+        component: tooling
+        commandLine: "/che-agent/bin/che-agent"
+        workingDir: /projects
+  components:
+    - name: tooling
+      container:
+        image: quay.io/devfile/universal-developer-image:ubi9-latest
+        memoryLimit: 4Gi
+        memoryRequest: 1Gi
+        cpuLimit: "2"
+        cpuRequest: 500m
+        mountSources: true
+        endpoints:
+          - name: che-ssh
+            targetPort: 2222
+            exposure: internal
+            protocol: tcp
+        volumeMounts:
+          - name: che-agent-bin
+            path: /che-agent
+        env:
+          - name: JAVA_TOOL_OPTIONS
+            value: "-XX:MaxRAMPercentage=75.0"
+          - name: CHE_LIFECYCLE_URL
+            value: "http://che-lifecycle-controller.che-extensions.svc:8090"
+    - name: che-agent-bin
+      volume:
+        ephemeral: true
+---
+apiVersion: workspace.devfile.io/v1alpha2
+kind: DevWorkspaceTemplate
+metadata:
+  name: restricted-no-ai-finance
+  namespace: che-templates
+  labels:
+    templates.che.eclipse.org/catalog: "true"
+    app.kubernetes.io/part-of: che-microk8s-extensions
+  annotations:
+    controller.devfile.io/allow-import-from: "*"
+    templates.che.eclipse.org/display-name: "Restricted Finance & PCI (No AI / Offline)"
+    templates.che.eclipse.org/description: "Hardened Python/SQL workspace for regulated finance repositories. AI egress is permanently denied regardless of user Copilot seat."
+    rbac.che.eclipse.org/allowed-entra-groups: "entra-group:<OID-FINANCE-ENG>,entra-group:<OID-PLATFORM-ADMINS>"
+    ai.che.eclipse.org/copilot-policy: "denied"
+spec:
+  commands:
+    - id: start-che-agent
+      exec:
+        component: tooling
+        commandLine: "/che-agent/bin/che-agent"
+        workingDir: /projects
+  components:
+    - name: tooling
+      container:
+        image: quay.io/devfile/universal-developer-image:ubi9-latest
+        memoryLimit: 4Gi
+        memoryRequest: 1Gi
+        cpuLimit: "2"
+        cpuRequest: 500m
+        mountSources: true
+        endpoints:
+          - name: che-ssh
+            targetPort: 2222
+            exposure: internal
+            protocol: tcp
+        volumeMounts:
+          - name: che-agent-bin
+            path: /che-agent
+        env:
+          - name: CHE_LIFECYCLE_URL
+            value: "http://che-lifecycle-controller.che-extensions.svc:8090"
+    - name: che-agent-bin
+      volume:
+        ephemeral: true

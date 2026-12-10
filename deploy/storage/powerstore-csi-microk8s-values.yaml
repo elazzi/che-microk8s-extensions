@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Dell Container Storage Modules (CSM) PowerStore CSI Helm values tailored
+# for Ubuntu MicroK8s.
+#
+# Install:
+#   helm repo add dell https://dell.github.io/helm-charts
+#   helm repo update
+#   kubectl create namespace csi-powerstore
+#   kubectl create secret generic powerstore-config -n csi-powerstore \
+#     --from-file=config=powerstore-arrays.yaml
+#   helm upgrade --install powerstore dell/csi-powerstore \
+#     -n csi-powerstore -f deploy/storage/powerstore-csi-microk8s-values.yaml
+#
+# Ubuntu node prerequisites (run on every MicroK8s worker):
+#   - For NVMe-TCP: sudo modprobe nvme-tcp && echo nvme-tcp | sudo tee /etc/modules-load.d/nvme-tcp.conf
+#   - For iSCSI:    sudo apt-get install -y open-iscsi multipath-tools && sudo systemctl enable --now iscsid multipathd
+
+# CRITICAL FOR UBUNTU MICROK8S:
+# MicroK8s stores kubelet state under /var/snap/microk8s/common/var/lib/kubelet
+# instead of the upstream /var/lib/kubelet default.
+kubeletConfigDir: /var/snap/microk8s/common/var/lib/kubelet
+
+secretName: powerstore-config
+clusterPrefix: mk8s-che
+
+controller:
+  controllerCount: 2
+  volumeNamePrefix: che-ws
+  snapshot:
+    enabled: true
+    snapNamePrefix: che-snap
+  resizer:
+    enabled: true
+  healthMonitor:
+    enabled: true
+  nodeSelector: {}
+  tolerations: []
+
+node:
+  # Prefer NVMe-TCP when PowerStore NVMe/TCP endpoints are configured;
+  # set to ISCSI or auto if using iSCSI + multipathd.
+  storageProtocol: auto
+  healthMonitor:
+    enabled: true
+  kubeletConfigDir: /var/snap/microk8s/common/var/lib/kubelet
+  tolerations: []
+
+connection:
+  # Enable CHAP authentication when using iSCSI transport
+  enableCHAP: false
+
+# Podmon / volume health & metrics defaults
+podmon:
+  enabled: false

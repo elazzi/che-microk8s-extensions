@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# In-cluster Redis session store for Eclipse Che's oauth2-proxy gateway.
+#
+# Azure Entra ID ID tokens with group claims regularly exceed browser 4 KB
+# cookie limits, causing cookie-splitting or HTTP 400 Request Header Too Large
+# errors behind Traefik/Nginx. Storing oauth2-proxy sessions in Redis keeps
+# browser cookies tiny while preserving full Entra ID id_token & groups claims.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-redis
+  namespace: eclipse-che
+  labels:
+    app.kubernetes.io/name: che-redis
+    app.kubernetes.io/component: session-store
+    app.kubernetes.io/part-of: che.eclipse.org
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: che-redis
+        app.kubernetes.io/component: session-store
+        app.kubernetes.io/part-of: che.eclipse.org
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--save"
+            - ""
+            - "--appendonly"
+            - "no"
+            - "--maxmemory"
+            - "256mb"
+            - "--maxmemory-policy"
+            - "allkeys-lru"
+          ports:
+            - name: redis
+              containerPort: 6379
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 320Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            exec:
+              command:
+                - redis-cli
+                - ping
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            exec:
+              command:
+                - redis-cli
+                - ping
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: redis-tmp
+              mountPath: /data
+      volumes:
+        - name: redis-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 300Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-redis
+  namespace: eclipse-che
+  labels:
+    app.kubernetes.io/name: che-redis
+    app.kubernetes.io/component: session-store
+    app.kubernetes.io/part-of: che.eclipse.org
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: che-redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+      protocol: TCP

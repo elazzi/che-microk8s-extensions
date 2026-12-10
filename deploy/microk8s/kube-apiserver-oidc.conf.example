@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Ubuntu MicroK8s kube-apiserver Azure Entra ID OIDC configuration snippet
+#
+# Append these flags to:
+#   /var/snap/microk8s/current/args/kube-apiserver
+# on EVERY MicroK8s control-plane node, then restart MicroK8s:
+#   sudo snap restart microk8s.daemon-kubelite
+#
+# Azure Entra ID App Registration prerequisites:
+#   1. Redirect URI (Web): https://<CHE_HOST>/oauth/callback
+#   2. Redirect URI (Public client / mobile & desktop): http://localhost
+#   3. Token configuration -> Add groups claim -> select ONLY
+#      "Groups assigned to the application" (emit as Group ID / OID in ID token).
+#      Avoid "All groups" to prevent Microsoft's >200 group overage claim
+#      and keep OIDC JWTs compact.
+#   4. Replace <AZURE_ENTRA_TENANT_ID> and <CHE_APP_CLIENT_ID> below.
+
+--oidc-issuer-url=https://login.microsoftonline.com/<AZURE_ENTRA_TENANT_ID>/v2.0
+--oidc-client-id=<CHE_APP_CLIENT_ID>
+--oidc-username-claim=preferred_username
+--oidc-username-prefix=entra:
+--oidc-groups-claim=groups
+--oidc-groups-prefix=entra-group:

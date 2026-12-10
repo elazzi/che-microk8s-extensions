@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# che-ssh-ca: Azure Entra ID OIDC -> Short-Lived OpenSSH User Certificate Authority.
+#
+# Exposes:
+#   - GET  /healthz   (liveness & readiness)
+#   - GET  /ca.pub    (Ed25519 SSH User CA public key in OpenSSH format)
+#   - POST /v1/sign   (validates Entra ID Bearer JWT -> signs 8h OpenSSH cert)
+#
+# Production note:
+#   Pre-create secret `che-ssh-ca-key` containing `ca_ed25519` (Ed25519 PEM)
+#   and mount the corresponding public key into user workspaces via a ConfigMap
+#   labeled `controller.devfile.io/mount-to-devworkspace: "true"`.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-ssh-ca
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-ca
+    app.kubernetes.io/component: ssh-ca
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-ssh-ca
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: che-ssh-ca
+        app.kubernetes.io/component: ssh-ca
+        app.kubernetes.io/part-of: che-microk8s-extensions
+    spec:
+      serviceAccountName: che-ssh-ca
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: che-ssh-ca
+          image: ghcr.io/elazzi/che-ssh-ca:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CHE_SSH_CA_LISTEN
+              value: ":8080"
+            - name: CHE_SSH_CA_KEY_PATH
+              value: "/etc/che-ssh-ca/ca_ed25519"
+            - name: CHE_SSH_CA_AUTO_GENERATE
+              value: "false"
+            - name: CHE_SSH_CA_TTL
+              value: "8h"
+            - name: CHE_SSH_CA_MAX_TTL
+              value: "12h"
+            - name: CHE_SSH_CA_EXTRA_PRINCIPALS
+              value: "dev"
+            - name: ENTRA_TENANT_ID
+              value: "<AZURE_ENTRA_TENANT_ID>"
+            - name: ENTRA_AUDIENCE
+              value: "<CHE_APP_CLIENT_ID>"
+            - name: CHE_AUDIT_URL
+              value: "http://che-lifecycle-controller.che-extensions.svc:8090"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 192Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: ca-key
+              mountPath: /etc/che-ssh-ca
+              readOnly: true
+      volumes:
+        - name: ca-key
+          secret:
+            secretName: che-ssh-ca-key
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-ssh-ca
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-ca
+    app.kubernetes.io/component: ssh-ca
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: che-ssh-ca
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: che-ssh-ca
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-ca
+    app.kubernetes.io/part-of: che-microk8s-extensions
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: public
+  tls:
+    - hosts:
+        - che.<CHE_DOMAIN>
+      secretName: che-tls
+  rules:
+    - host: che.<CHE_DOMAIN>
+      http:
+        paths:
+          - path: /ssh-ca(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: che-ssh-ca
+                port:
+                  number: 8080

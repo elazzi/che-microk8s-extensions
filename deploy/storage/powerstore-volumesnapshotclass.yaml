@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Dell PowerStore CSI VolumeSnapshotClass for instant thin-clone workspace
+# snapshots, backups, and optional prebuild warm-volume cloning.
+#
+# Prerequisite: Kubernetes CSI external-snapshotter CRDs and snapshot-controller
+# must be installed in the MicroK8s cluster.
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: powerstore-snapclass
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+  annotations:
+    snapshot.storage.kubernetes.io/is-default-class: "true"
+driver: csi-powerstore.dellemc.com
+deletionPolicy: Delete
+parameters:
+  # Replace with your Dell PowerStore Global ID
+  arrayID: "<POWERSTORE_GLOBAL_ID>"

@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Alternative to Calico BGP when corporate L3 router BGP peering is unavailable.
+#
+# Attaches a secondary routable corporate VLAN NIC (net1) to workspace pods via
+# Multus CNI + Macvlan + Whereabouts IPAM.
+#
+# Prerequisites on MicroK8s:
+#   1. Install Multus CNI and Whereabouts IPAM DaemonSets.
+#   2. Ensure VLAN subinterface (e.g. eth0.220) exists on every Ubuntu worker node.
+#   3. Deploy this NetworkAttachmentDefinition into each user workspace namespace
+#      (or automate via Kyverno/cluster policy), and annotate workspace pods via
+#      CheCluster spec.devEnvironments.workspacesPodAnnotations:
+#        k8s.v1.cni.cncf.io/networks: che-corp-vlan-routable
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: che-corp-vlan-routable
+  # Apply in each user namespace (e.g., <username>-che) or reference as
+  # <namespace>/che-corp-vlan-routable from k8s.v1.cni.cncf.io/networks.
+  namespace: default
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "che-corp-vlan-routable",
+      "type": "macvlan",
+      "master": "eth0.220",
+      "mode": "bridge",
+      "ipam": {
+        "type": "whereabouts",
+        "range": "10.220.10.0/24",
+        "range_start": "10.220.10.20",
+        "range_end": "10.220.10.240",
+        "exclude": [
+          "10.220.10.0/28"
+        ],
+        "routes": [
+          {
+            "dst": "10.10.0.0/16",
+            "gw": "10.220.10.1"
+          },
+          {
+            "dst": "10.20.0.0/16",
+            "gw": "10.220.10.1"
+          }
+        ]
+      }
+    }

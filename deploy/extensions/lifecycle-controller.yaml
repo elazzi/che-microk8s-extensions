@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# che-lifecycle-controller: Server-side unified activity autostop, cron
+# autostart, and central JSONL compliance audit sink (:8090).
+#
+# Ingests POST /v1/activity heartbeats from che-agent across BOTH native
+# Windows VS Code Remote-SSH sessions and browser che-code (/activity/tick),
+# patches idle DevWorkspaces (spec.started = false with
+# controller.devfile.io/stopped-by: inactivity), enforces compliance
+# MaxDeadline limits, and ingests POST /v1/audit JSONL events for SIEM export.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-lifecycle-controller
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/component: lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-lifecycle-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: che-lifecycle-controller
+        app.kubernetes.io/component: lifecycle-controller
+        app.kubernetes.io/part-of: che-microk8s-extensions
+    spec:
+      serviceAccountName: che-lifecycle-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: che-lifecycle-controller
+          image: ghcr.io/elazzi/che-lifecycle-controller:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: LIFECYCLE_ADDR
+              value: ":8090"
+            - name: LIFECYCLE_DEFAULT_IDLE_TTL
+              value: "30m"
+            - name: LIFECYCLE_MAX_DEADLINE
+              value: "12h"
+            - name: LIFECYCLE_SWEEP_INTERVAL
+              value: "30s"
+            - name: AUDIT_LOG_FILE
+              value: "/var/log/che-audit/audit.jsonl"
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: audit-logs
+              mountPath: /var/log/che-audit
+      volumes:
+        # In production, replace emptyDir with a PowerStore PVC or ship stdout
+        # JSONL directly to Fluent Bit / Vector / SIEM.
+        - name: audit-logs
+          emptyDir:
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-lifecycle-controller
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/component: lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: che-lifecycle-controller
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+      protocol: TCP

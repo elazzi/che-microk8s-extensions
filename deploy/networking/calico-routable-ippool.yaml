@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Calico BGP non-NAT routable IPv4 configuration for Ubuntu MicroK8s.
+#
+# Assigns real, directly routable corporate IPv4 addresses to Eclipse Che
+# workspace pods without IPIP/VXLAN encapsulation or SNAT, enabling Native
+# Windows VS Code Remote-SSH over direct L3 TCP/2222 with zero port-forwarding
+# and zero kubeconfig on developer laptops.
+#
+# Apply with calicoctl (or kubectl if Calico API server is installed):
+#   calicoctl apply -f deploy/networking/calico-routable-ippool.yaml
+#
+# Workspace pods opt into this pool via CheCluster:
+#   spec.devEnvironments.workspacesPodAnnotations:
+#     cni.projectcalico.org/ipv4pools: '["che-workspaces-routable"]'
+---
+apiVersion: projectcalico.org/v3
+kind: IPPool
+metadata:
+  name: che-workspaces-routable
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  # Replace with a dedicated routable corporate IPv4 CIDR allocated for Che pods.
+  cidr: 10.220.0.0/16
+  blockSize: 26
+  ipipMode: Never
+  vxlanMode: Never
+  natOutgoing: false
+  disabled: false
+  nodeSelector: all()
+---
+apiVersion: projectcalico.org/v3
+kind: BGPConfiguration
+metadata:
+  name: default
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  logSeverityScreen: Info
+  # Disable full node-to-node mesh when peering with Top-of-Rack / core routers.
+  nodeToNodeMeshEnabled: false
+  # Private ASN assigned to the MicroK8s cluster nodes.
+  asNumber: 64512
+---
+apiVersion: projectcalico.org/v3
+kind: BGPPeer
+metadata:
+  name: tor-router-primary
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  # Replace with your Top-of-Rack or corporate L3 router BGP neighbor IP and ASN.
+  peerIP: 10.200.0.1
+  asNumber: 64500
+  nodeSelector: all()
+---
+apiVersion: projectcalico.org/v3
+kind: BGPPeer
+metadata:
+  name: tor-router-secondary
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  # Optional redundant BGP peer for high availability.
+  peerIP: 10.200.0.2
+  asNumber: 64500
+  nodeSelector: all()

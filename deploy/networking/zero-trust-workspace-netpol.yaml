@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Zero-Trust Workspace NetworkPolicies for Ubuntu MicroK8s with Routable IPv4.
+#
+# IMPORTANT: On vanilla Kubernetes/MicroK8s, upstream che-operator's built-in
+# networkPolicy creates allow-all-ingress and allow-all-egress rules. With real
+# routable pod IPv4 addresses, that would expose every workspace port directly
+# onto the corporate LAN and allow unrestricted lateral movement.
+#
+# Apply these NetworkPolicies in every user workspace namespace (<username>-che)
+# (for example via Kyverno generate rules or namespace onboarding automation)
+# and set spec.devEnvironments.networking.networkPolicy.enabled: false in CheCluster.
+#
+# Enforcement summary:
+#   - Default-deny ALL ingress and egress on DevWorkspace pods (blocks cross-user
+#     pod-to-pod lateral movement and blocks direct public internet egress).
+#   - Ingress ALLOW: TCP 2222 (che-agent SSH) ONLY from corporate workstation /
+#     VPN CIDRs.
+#   - Ingress ALLOW: TCP 3030, 3100 (che-code / workspace web endpoints) ONLY
+#     from the eclipse-che namespace (che-gateway).
+#   - Egress ALLOW: cluster DNS (kube-dns TCP/UDP 53), che-lifecycle-controller
+#     heartbeat endpoint (:8090 in che-extensions), and internal corporate Git /
+#     artifact registry CIDRs.
+#   - Egress ALLOW (AI RBAC): che-copilot-egress-proxy:3128 in che-extensions
+#     ONLY for workspace pods stamped with immutable label
+#     ai.che.eclipse.org/copilot-access: "true" by che-policy-webhook.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: che-ws-default-deny
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  podSelector:
+    matchExpressions:
+      - key: controller.devfile.io/devworkspace_id
+        operator: Exists
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: che-ws-allow-ingress-ssh-and-gateway
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  podSelector:
+    matchExpressions:
+      - key: controller.devfile.io/devworkspace_id
+        operator: Exists
+  policyTypes:
+    - Ingress
+  ingress:
+    # 1. Native Windows VS Code Remote-SSH (che-agent on TCP 2222)
+    #    restricted strictly to corporate workstation and VPN subnets.
+    - from:
+        - ipBlock:
+            cidr: 10.10.0.0/16
+        - ipBlock:
+            cidr: 10.20.0.0/16
+      ports:
+        - protocol: TCP
+          port: 2222
+    # 2. Browser VS Code (che-code) and Che gateway traffic restricted strictly
+    #    to pods in the eclipse-che namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eclipse-che
+          podSelector:
+            matchLabels:
+              app: che
+              component: che-gateway
+      ports:
+        - protocol: TCP
+          port: 3030
+        - protocol: TCP
+          port: 3100
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: che-ws-allow-egress-core
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  podSelector:
+    matchExpressions:
+      - key: controller.devfile.io/devworkspace_id
+        operator: Exists
+  policyTypes:
+    - Egress
+  egress:
+    # 1. Cluster DNS resolution (CoreDNS / kube-dns in kube-system)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # 2. Activity heartbeats from che-agent to che-lifecycle-controller
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: che-extensions
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: che-lifecycle-controller
+      ports:
+        - protocol: TCP
+          port: 8090
+    # 3. Internal corporate Git, package mirrors, and private container registries
+    #    (replace CIDR with your internal engineering infrastructure subnet).
+    - to:
+        - ipBlock:
+            cidr: 10.50.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 22
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: che-ws-allow-egress-copilot-proxy
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  # ONLY workspace pods stamped with ai.che.eclipse.org/copilot-access="true"
+  # by che-policy-webhook can reach the GitHub Copilot Enterprise egress proxy.
+  # Pods labeled "false" are denied at L3/L4 and have no direct internet route.
+  podSelector:
+    matchLabels:
+      ai.che.eclipse.org/copilot-access: "true"
+    matchExpressions:
+      - key: controller.devfile.io/devworkspace_id
+        operator: Exists
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: che-extensions
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: che-copilot-egress-proxy
+      ports:
+        - protocol: TCP
+          port: 3128

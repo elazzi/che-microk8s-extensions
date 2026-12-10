@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Namespaces, ServiceAccounts, and minimal least-privilege RBAC for the
+# Eclipse Che Ubuntu MicroK8s extensions suite:
+#   - che-policy-webhook        (Validating + Mutating Admission Webhook)
+#   - che-ssh-ca                (Entra ID OIDC -> OpenSSH User CA)
+#   - che-copilot-egress-proxy  (GitHub Copilot Enterprise-only L7 forward proxy)
+#   - che-lifecycle-controller  (Server-side unified activity autostop & audit)
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: che-templates
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+    templates.che.eclipse.org/catalog: "true"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-policy-webhook
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/part-of: che-microk8s-extensions
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-ssh-ca
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-ca
+    app.kubernetes.io/part-of: che-microk8s-extensions
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-copilot-egress-proxy
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-copilot-egress-proxy
+    app.kubernetes.io/part-of: che-microk8s-extensions
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-lifecycle-controller
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+---
+# Minimal RBAC for che-policy-webhook: read-only access to catalog templates
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: che-policy-webhook
+  labels:
+    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: ["workspace.devfile.io"]
+    resources: ["devworkspacetemplates"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: che-policy-webhook
+  labels:
+    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/part-of: che-microk8s-extensions
+subjects:
+  - kind: ServiceAccount
+    name: che-policy-webhook
+    namespace: che-extensions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: che-policy-webhook
+---
+# Minimal RBAC for che-lifecycle-controller: read/patch DevWorkspaces for
+# server-side idle autostop and weekday cron autostart.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: che-lifecycle-controller
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: ["workspace.devfile.io"]
+    resources: ["devworkspaces"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: che-lifecycle-controller
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+subjects:
+  - kind: ServiceAccount
+    name: che-lifecycle-controller
+    namespace: che-extensions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: che-lifecycle-controller
+---
+# Minimal RBAC for che-copilot-egress-proxy: read-only pod IP -> workspace
+# correlation for enterprise AI egress audit logging.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: che-copilot-egress-proxy
+  labels:
+    app.kubernetes.io/name: che-copilot-egress-proxy
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: che-copilot-egress-proxy
+  labels:
+    app.kubernetes.io/name: che-copilot-egress-proxy
+    app.kubernetes.io/part-of: che-microk8s-extensions
+subjects:
+  - kind: ServiceAccount
+    name: che-copilot-egress-proxy
+    namespace: che-extensions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: che-copilot-egress-proxy
+---
+# Minimal RBAC for che-ssh-ca: read-only access to publish/sync CA pubkey ConfigMap
+# in che-extensions (optional) without any cluster-wide write privileges.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: che-ssh-ca
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-ca
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: che-ssh-ca
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-ca
+    app.kubernetes.io/part-of: che-microk8s-extensions
+subjects:
+  - kind: ServiceAccount
+    name: che-ssh-ca
+    namespace: che-extensions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: che-ssh-ca
+---
+# Allow authenticated Entra ID developers to read approved catalog templates
+# in che-templates so che-dashboard can display group-filtered catalog cards.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: che-templates-catalog-reader
+  namespace: che-templates
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: ["workspace.devfile.io"]
+    resources: ["devworkspacetemplates"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: che-templates-catalog-reader
+  namespace: che-templates
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+subjects:
+  - kind: Group
+    name: system:authenticated
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: che-templates-catalog-reader

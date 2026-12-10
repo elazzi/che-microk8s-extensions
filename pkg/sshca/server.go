@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: EPL-2.0
+
+package sshca
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+const maxSignRequestBytes = 64 << 10 // 64 KiB
+
+// ServerConfig configures the che-ssh-ca HTTP API server.
+type ServerConfig struct {
+	CA         *CA
+	Verifier   *OIDCVerifier
+	AuditURL   string
+	HTTPClient *http.Client
+	Logger     *log.Logger
+}
+
+// SignHTTPRequest is the JSON body accepted by POST /v1/sign.
+type SignHTTPRequest struct {
+	PublicKey  string `json:"public_key"`
+	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+}
+
+// Server exposes the che-ssh-ca HTTP endpoints (/healthz, /ca.pub, /v1/sign).
+type Server struct {
+	ca         *CA
+	verifier   *OIDCVerifier
+	auditURL   string
+	httpClient *http.Client
+	logger     *log.Logger
+	mux        *http.ServeMux
+}
+
+// NewServer constructs an HTTP handler for che-ssh-ca.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	if cfg.CA == nil {
+		return nil, errors.New("CA is required")
+	}
+	if cfg.Verifier == nil {
+		return nil, errors.New("OIDCVerifier is required")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+
+	s := &Server{
+		ca:         cfg.CA,
+		verifier:   cfg.Verifier,
+		auditURL:   strings.TrimRight(strings.TrimSpace(cfg.AuditURL), "/"),
+		httpClient: client,
+		logger:     logger,
+		mux:        http.NewServeMux(),
+	}
+
+	s.mux.HandleFunc("/healthz", s.handleHealthz)
+	s.mux.HandleFunc("/ca.pub", s.handleCAPub)
+	s.mux.HandleFunc("/v1/sign", s.handleSign)
+
+	return s, nil
+}
+
+// ServeHTTP dispatches HTTP requests to the che-ssh-ca routes.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":         "ok",
+		"ca_fingerprint": s.ca.FingerprintSHA256(),
+	})
+}
+
+func (s *Server) handleCAPub(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = io.WriteString(w, s.ca.AuthorizedPublicKey()+"\n")
+	}
+}
+
+func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	token, ok := extractBearerToken(r.Header.Get("Authorization"))
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "missing or invalid Authorization Bearer token")
+		return
+	}
+
+	claims, err := s.verifier.Verify(r.Context(), token)
+	if err != nil {
+		s.logger.Printf("ssh-ca: rejected JWT from %s: %v", r.RemoteAddr, err)
+		s.emitAudit(r.Context(), auditPayload{
+			Action:   "ssh.cert.denied",
+			SourceIP: r.RemoteAddr,
+			Outcome:  "denied",
+			Reason:   err.Error(),
+		})
+		writeJSONError(w, http.StatusUnauthorized, fmt.Sprintf("token verification failed: %v", err))
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxSignRequestBytes))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+
+	var req SignHTTPRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	if strings.TrimSpace(req.PublicKey) == "" {
+		writeJSONError(w, http.StatusBadRequest, "public_key is required")
+		return
+	}
+
+	userPubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(req.PublicKey))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid SSH public key: %v", err))
+		return
+	}
+
+	var requestedTTL time.Duration
+	if req.TTLSeconds > 0 {
+		requestedTTL = time.Duration(req.TTLSeconds) * time.Second
+	}
+
+	result, err := s.ca.SignUserCert(claims, userPubKey, requestedTTL)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("failed to sign certificate: %v", err))
+		return
+	}
+
+	s.logger.Printf("ssh-ca: issued cert serial=%d key_id=%s principals=%v valid_before=%s",
+		result.Serial, result.KeyID, result.Principals, result.ValidBefore.Format(time.RFC3339))
+
+	s.emitAudit(r.Context(), auditPayload{
+		Action:   "ssh.cert.issued",
+		Actor:    claims.Principal(),
+		Groups:   claims.Groups,
+		SourceIP: r.RemoteAddr,
+		Outcome:  "allowed",
+		Details: map[string]any{
+			"serial":       result.Serial,
+			"key_id":       result.KeyID,
+			"principals":   result.Principals,
+			"valid_before": result.ValidBefore.Format(time.RFC3339),
+		},
+	})
+
+	writeJSON(w, http.StatusOK, result)
+}
+
+type auditPayload struct {
+	Timestamp time.Time      `json:"timestamp"`
+	Action    string         `json:"action"`
+	Actor     string         `json:"actor,omitempty"`
+	Groups    []string       `json:"groups,omitempty"`
+	SourceIP  string         `json:"source_ip,omitempty"`
+	Outcome   string         `json:"outcome"`
+	Reason    string         `json:"reason,omitempty"`
+	Details   map[string]any `json:"details,omitempty"`
+}
+
+func (s *Server) emitAudit(ctx context.Context, ev auditPayload) {
+	if s.auditURL == "" {
+		return
+	}
+	ev.Timestamp = time.Now().UTC()
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	postCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, s.auditURL+"/v1/audit", bytes.NewReader(data))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		s.logger.Printf("ssh-ca: audit emit warning: %v", err)
+		return
+	}
+	_ = resp.Body.Close()
+}
+
+func extractBearerToken(authHeader string) (string, bool) {
+	if authHeader == "" {
+		return "", false
+	}
+	parts := strings.SplitN(strings.TrimSpace(authHeader), " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return "", false
+	}
+	tok := strings.TrimSpace(parts[1])
+	return tok, tok != ""
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

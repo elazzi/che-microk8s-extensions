@@ -1,0 +1,33 @@
+{
+  "$comment": "SPDX-License-Identifier: EPL-2.0 — Windows Intune / GPO Visual Studio Code Enterprise Policy. Enforces GitHub Copilot Enterprise ONLY while permitting Remote-SSH to MicroK8s workspaces and blocking unauthorized third-party AI coding extensions.",
+  "extensions.allowed": {
+    "github.copilot": true,
+    "github.copilot-chat": true,
+    "ms-vscode-remote.remote-ssh": true,
+    "ms-vscode-remote.remote-ssh-edit": true,
+    "ms-vscode.remote-explorer": true,
+    "continue.continue": false,
+    "saoudrizwan.claude-dev": false,
+    "rooveterinaryinc.roo-cline": false,
+    "tabnine.tabnine-vscode": false,
+    "codeium.codeium": false,
+    "sourcegraph.cody-ai": false,
+    "amazonwebservices.amazon-q-vscode": false,
+    "supermaven.supermaven": false,
+    "blackboxapp.blackbox": false,
+    "google.geminicodeassist": false,
+    "*": false
+  },
+  "github-enterprise.uri": "https://<your-org>.ghe.com",
+  "github.copilot.advanced": {
+    "authProvider": "github-enterprise"
+  },
+  "github.copilot.enable": {
+    "*": true
+  },
+  "remote.SSH.useLocalServer": false,
+  "remote.SSH.enableDynamicForwarding": true,
+  "remote.SSH.remotePlatform": {},
+  "extensions.autoCheckUpdates": true,
+  "telemetry.telemetryLevel": "off"
+}

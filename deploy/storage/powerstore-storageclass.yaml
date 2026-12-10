@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Dell PowerStore CSI StorageClass for Eclipse Che per-workspace RWO block PVCs.
+# Supports dynamic ext4 block provisioning, WaitForFirstConsumer topology binding,
+# and online PVC expansion without recreating workspaces.
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: powerstore-ext4
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "false"
+provisioner: csi-powerstore.dellemc.com
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters:
+  # Replace with your Dell PowerStore Global ID (from PowerStore Manager)
+  arrayID: "<POWERSTORE_GLOBAL_ID>"
+  csi.storage.k8s.io/fstype: ext4

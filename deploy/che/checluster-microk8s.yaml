@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Production-hardened Eclipse Che (org.eclipse.che/v2 CheCluster) configuration
+# for Ubuntu MicroK8s with:
+#   - Calico BGP non-NAT routable IPv4 workspace pods
+#   - Dell PowerStore CSI per-workspace RWO block storage + persistent /home/user
+#   - Azure Entra ID OIDC (id_token) + Redis-backed oauth2-proxy session store
+#   - Global che-agent initContainer injection (native SSH/SFTP + unified activity)
+#   - GitHub Copilot Enterprise-only AI policy + Entra group template catalog
+#
+# Prerequisites before applying:
+#   1. Create secret `che-entra-oidc-secret` in namespace `eclipse-che`:
+#        kubectl create secret generic che-entra-oidc-secret -n eclipse-che \
+#          --from-literal=oAuthSecret='<AZURE_ENTRA_CLIENT_SECRET>'
+#        kubectl label secret che-entra-oidc-secret -n eclipse-che \
+#          app.kubernetes.io/part-of=che.eclipse.org
+#   2. Deploy Redis session store:
+#        kubectl apply -f deploy/che/redis-session-store.yaml
+#   3. Deploy extensions & admission webhook:
+#        kubectl apply -k deploy/extensions/
+#   4. Replace placeholder tokens (<CHE_DOMAIN>, <AZURE_ENTRA_TENANT_ID>,
+#      <CHE_APP_CLIENT_ID>, <OID-COPILOT-ENTERPRISE>).
+---
+apiVersion: org.eclipse.che/v2
+kind: CheCluster
+metadata:
+  name: eclipse-che
+  namespace: eclipse-che
+  labels:
+    app.kubernetes.io/part-of: che.eclipse.org
+spec:
+  components:
+    pluginRegistry:
+      disableInternalRegistry: true
+    devfileRegistry:
+      disableInternalRegistry: true
+    dashboard:
+      logLevel: INFO
+      deployment:
+        containers:
+          - name: che-dashboard
+            # Forked dashboard with Entra ID group template filter, Copilot-only
+            # AI config guard, and one-click "Open in Windows VS Code (Remote-SSH)"
+            image: ghcr.io/elazzi/che-dashboard:microk8s-enterprise
+            env:
+              - name: CHE_AI_COPILOT_ENTERPRISE_ONLY
+                value: "true"
+              - name: CHE_TEMPLATES_NAMESPACE
+                value: "che-templates"
+              - name: CHE_REQUIRE_TEMPLATE_GROUP_RBAC
+                value: "true"
+              - name: CHE_COPILOT_ENTRA_GROUPS
+                value: "entra-group:<OID-COPILOT-ENTERPRISE>"
+  devEnvironments:
+    defaultNamespace:
+      template: <username>-che
+      autoProvision: true
+    # Disable in-pod che-machine-exec self-idling; server-side che-lifecycle-controller
+    # tracks unified activity across BOTH browser che-code and native Windows Remote-SSH.
+    secondsOfInactivityBeforeIdling: -1
+    secondsOfRunBeforeIdling: -1
+    startTimeoutSeconds: 300
+    maxNumberOfRunningWorkspacesPerUser: 3
+    storage:
+      pvcStrategy: per-workspace
+      perWorkspaceStrategyPvcConfig:
+        storageClass: powerstore-ext4
+        claimSize: 30Gi
+        storageAccessMode:
+          - ReadWriteOnce
+    persistUserHome:
+      enabled: true
+    security:
+      podSecurityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+    # Assign workspace pods directly from the Calico BGP routable IPv4 IPPool.
+    # If using Multus instead of Calico BGP, replace with:
+    #   k8s.v1.cni.cncf.io/networks: che-corp-vlan-routable
+    workspacesPodAnnotations:
+      cni.projectcalico.org/ipv4pools: '["che-workspaces-routable"]'
+    # Disable Che's vanilla K8s allow-all NetworkPolicy; enforce Zero-Trust
+    # policies from deploy/networking/zero-trust-workspace-netpol.yaml instead.
+    networking:
+      networkPolicy:
+        enabled: false
+    # Global che-agent initContainer injection (uses upstream CheCluster & DWO
+    # initContainers seam — zero devworkspace-operator fork required).
+    initContainers:
+      - name: che-agent-injector
+        image: ghcr.io/elazzi/che-agent:latest
+        imagePullPolicy: IfNotPresent
+        command:
+          - /bin/sh
+          - -ec
+          - |
+            mkdir -p /che-agent/bin
+            cp /usr/local/bin/che-agent /che-agent/bin/che-agent
+            chmod 0755 /che-agent/bin/che-agent
+        volumeMounts:
+          - name: che-agent-bin
+            mountPath: /che-agent
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+  networking:
+    domain: <CHE_DOMAIN>
+    hostname: che.<CHE_DOMAIN>
+    ingressClassName: public
+    tlsSecretName: che-tls
+    auth:
+      identityProviderURL: https://login.microsoftonline.com/<AZURE_ENTRA_TENANT_ID>/v2.0
+      oAuthClientName: <CHE_APP_CLIENT_ID>
+      oAuthSecret: che-entra-oidc-secret
+      # REQUIRED so MicroK8s kube-apiserver validates Entra ID JWTs & group claims
+      identityToken: id_token
+      oAuthScope: "openid profile email"
+      gateway:
+        deployment:
+          containers:
+            - name: oauth-proxy
+              env:
+                - name: OAUTH2_PROXY_SESSION_STORE_TYPE
+                  value: "redis"
+                - name: OAUTH2_PROXY_REDIS_CONNECTION_URL
+                  value: "redis://che-redis.eclipse-che.svc:6379"
+    networkPolicy:
+      enabled: false
+  containerRegistry: {}
+  gitServices: {}

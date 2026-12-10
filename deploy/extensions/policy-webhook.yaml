@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# che-policy-webhook: Validating + Mutating Admission Webhook targeting
+# workspace.devfile.io/v1alpha2 DevWorkspaces on Ubuntu MicroK8s.
+#
+# Enforces:
+#   1. Entra ID group-based template RBAC (UserInfo.Groups vs allowedEntraGroups)
+#   2. GitHub Copilot Enterprise-only AI RBAC (immutable ai.che.eclipse.org/copilot-access
+#      pod label + HMAC policy stamp + rejection of spoofed labels & BYO LLM keys)
+#   3. Typed Devfile v2 template parameter validation & expansion
+#   4. Automatic injection of CHE_WORKSPACE_OWNER_UPN and copilot egress proxy env vars
+#
+# TLS prerequisite:
+#   Provision Secret `che-policy-webhook-tls` in `che-extensions` (e.g. via
+#   cert-manager) and set `caBundle` (base64 PEM CA cert) on both webhook
+#   configurations below, or enable cert-manager.io/inject-ca-from.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: che-policy-catalog
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/part-of: che-microk8s-extensions
+data:
+  policy.yaml: |
+    requireCatalogTemplate: true
+    templateAnnotationKey: che.eclipse.org/template-name
+    copilotEntraGroups:
+      - "entra-group:<OID-COPILOT-ENTERPRISE>"
+    copilotProxyURL: "http://che-copilot-egress-proxy.che-extensions.svc:3128"
+    noProxy: "localhost,127.0.0.1,.svc,.cluster.local,10.50.0.0/16"
+    forbiddenEnvVars:
+      - OPENAI_API_KEY
+      - ANTHROPIC_API_KEY
+      - GEMINI_API_KEY
+      - AZURE_OPENAI_API_KEY
+      - COHERE_API_KEY
+      - MISTRAL_API_KEY
+    templates:
+      java-backend-copilot:
+        allowedEntraGroups:
+          - "entra-group:<OID-BACKEND-DEVS>"
+          - "entra-group:<OID-PLATFORM-ADMINS>"
+        copilotPolicy: "group-required"
+        parameters:
+          jdkVersion:
+            type: string
+            required: false
+            default: "21"
+            options:
+              - "17"
+              - "21"
+          memoryGi:
+            type: number
+            required: false
+            default: "4"
+            min: 2
+            max: 16
+      restricted-no-ai-finance:
+        allowedEntraGroups:
+          - "entra-group:<OID-FINANCE-ENG>"
+          - "entra-group:<OID-PLATFORM-ADMINS>"
+        copilotPolicy: "denied"
+        parameters:
+          pythonVersion:
+            type: string
+            required: false
+            default: "3.12"
+            options:
+              - "3.11"
+              - "3.12"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-policy-webhook
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/component: policy-webhook
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-policy-webhook
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: che-policy-webhook
+        app.kubernetes.io/component: policy-webhook
+        app.kubernetes.io/part-of: che-microk8s-extensions
+    spec:
+      serviceAccountName: che-policy-webhook
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: che-policy-webhook
+          image: ghcr.io/elazzi/che-policy-webhook:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POLICY_WEBHOOK_ADDR
+              value: ":8443"
+            - name: POLICY_TLS_CERT
+              value: "/etc/che-policy/tls/tls.crt"
+            - name: POLICY_TLS_KEY
+              value: "/etc/che-policy/tls/tls.key"
+            - name: POLICY_CONFIG_PATH
+              value: "/etc/che-policy/policy.yaml"
+            - name: AUDIT_REMOTE_URL
+              value: "http://che-lifecycle-controller.che-extensions.svc:8090/v1/audit"
+            - name: POLICY_STAMP_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: che-policy-webhook-stamp
+                  key: stamp-secret
+                  optional: true
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 192Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: policy-config
+              mountPath: /etc/che-policy/policy.yaml
+              subPath: policy.yaml
+              readOnly: true
+            - name: tls-certs
+              mountPath: /etc/che-policy/tls
+              readOnly: true
+      volumes:
+        - name: policy-config
+          configMap:
+            name: che-policy-catalog
+        - name: tls-certs
+          secret:
+            secretName: che-policy-webhook-tls
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-policy-webhook
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/component: policy-webhook
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: che-policy-webhook
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: che-policy-webhook-mutating
+  labels:
+    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/part-of: che-microk8s-extensions
+  annotations:
+    cert-manager.io/inject-ca-from: che-extensions/che-policy-webhook-tls
+webhooks:
+  - name: mutate.policy.che.eclipse.org
+    admissionReviewVersions:
+      - v1
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    reinvocationPolicy: IfNeeded
+    clientConfig:
+      service:
+        namespace: che-extensions
+        name: che-policy-webhook
+        path: /mutate
+        port: 443
+    rules:
+      - apiGroups:
+          - workspace.devfile.io
+        apiVersions:
+          - v1alpha2
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - devworkspaces
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - che-extensions
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: che-policy-webhook-validating
+  labels:
+    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/part-of: che-microk8s-extensions
+  annotations:
+    cert-manager.io/inject-ca-from: che-extensions/che-policy-webhook-tls
+webhooks:
+  - name: validate.policy.che.eclipse.org
+    admissionReviewVersions:
+      - v1
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      service:
+        namespace: che-extensions
+        name: che-policy-webhook
+        path: /validate
+        port: 443
+    rules:
+      - apiGroups:
+          - workspace.devfile.io
+        apiVersions:
+          - v1alpha2
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - devworkspaces
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - che-extensions
