@@ -242,6 +242,20 @@ verify_all() {
   sleep 0.3
   echo "  Recent audit events:"
   curl -fsS "http://127.0.0.1:${LIFECYCLE_PORT}/v1/audit?limit=10" | jq -c '.events[] | {action, actor, workspace, outcome}'
+
+  echo "[6] Coder-Parity Live Checks (che-ssh-auth stat, immutable templates, MCP tools/list, port-share ACL):"
+  "${BIN_DIR}/che-ssh-auth" stat --agent-url "http://127.0.0.1:${AGENT_HTTP_PORT}"
+  curl -fsS -X POST "http://127.0.0.1:${LIFECYCLE_PORT}/v1/templates/publish" -H "Content-Type: application/json" \
+    -d '{"template_name":"local-dev-copilot","version":"v1.0.0","allowed_entra_groups":["local-devs"],"copilot_policy":"group-required","presets":[{"name":"standard","default":true,"parameters":{"CPU":"4"}}]}' >/dev/null 2>&1 || true
+  mcp_tools="$(curl -fsS -X POST "http://127.0.0.1:${LIFECYCLE_PORT}/mcp" -H "Content-Type: application/json" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq -r '.result.tools | map(.name) | join(", ")')"
+  echo "  MCP tools exposed for Windows VS Code Copilot Agent Mode: ${mcp_tools}"
+  curl -fsS -X POST "http://127.0.0.1:${LIFECYCLE_PORT}/v1/shares" -H "Content-Type: application/json" \
+    -d '{"id":"local-health","workspace":"'"${WORKSPACE_NAME}"'","namespace":"local-che","owner_upn":"'"${LOCAL_USER}"'","target_ip":"127.0.0.1","target_port":'"${AGENT_HTTP_PORT}"',"visibility":"group","allowed_entra_groups":["local-devs"]}' >/dev/null
+  share_deny="$(curl -s -o /dev/null -w '%{http_code}' -H "X-Forwarded-Email: guest@localhost" -H "X-Forwarded-Groups: guests" "http://127.0.0.1:${LIFECYCLE_PORT}/share/local-health/healthz")"
+  share_allow="$(curl -s -o /dev/null -w '%{http_code}' -H "X-Forwarded-Email: peer@localhost" -H "X-Forwarded-Groups: local-devs" "http://127.0.0.1:${LIFECYCLE_PORT}/share/local-health/healthz")"
+  echo "  Port-share ACL proxy: non-member=${share_deny} (expect 403), Entra group member=${share_allow} (expect 200)"
+  test "${share_deny}" = "403" && test "${share_allow}" = "200"
   echo "=== ALL LOCAL DEPLOYMENT CHECKS PASSED ==="
 }
 

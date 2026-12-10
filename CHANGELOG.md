@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.4.0 (2026-12-11)
+
+Full Coder-parity clean-room EPL-2.0 feature expansion for Ubuntu MicroK8s:
+
+- **Immutable Template Versioning & Curated Presets (`pkg/templates`):**
+  - Immutable `TemplateVersion` publishing, active-version promotion, outdated-workspace detection, and curated `Preset` parameter resolution (`GET /v1/templates`, `POST /v1/templates/publish`, `POST /v1/templates/promote`, `GET /v1/templates/versions`), mounted live in `che-lifecycle-controller`.
+- **DAG Startup Scripts & Live Workspace Telemetry (`pkg/agent/scripts_telemetry.go`):**
+  - Topological DAG startup script runner with cycle detection, timeouts, and `start_blocks_login` readiness gating before opening SSH (`--startup-scripts-file`).
+  - Live container CPU/load/memory & TCP port health telemetry (`GET /telemetry` and `GET /scripts/status` in `che-agent`).
+- **Workspace App/Port Sharing with Entra ID ACLs (`pkg/portshare`):**
+  - Clean-room share grant manager (`GET/POST/DELETE /v1/shares`) and reverse HTTP proxy (`/share/<id>/...`) enforcing `owner`, `group` (Azure Entra ID group membership), and `authenticated` visibility with SIEM audit logging.
+- **GitHub Copilot Enterprise Agent Mode MCP Server (`pkg/mcpserver`):**
+  - Streamable HTTP JSON-RPC 2.0 MCP endpoint (`POST /mcp` on `che-lifecycle-controller`) exposing `che_list_templates`, `che_template_versions`, `che_workspace_status`, `che_prebuild_status`, `che_list_shares`, and `che_audit_recent` directly to Native Windows VS Code Copilot Enterprise Agent Mode.
+- **Cross-Platform CLI Parity (`cmd/che-ssh-auth` — Windows `.exe` & Linux):**
+  - Added `che-ssh-auth port-forward -L <local>:<remote>` (multi-port TCP forwarding over Entra-cert SSH `direct-tcpip`, matching `coder port-forward`).
+  - Added `che-ssh-auth stat --agent-url <url>` (live workspace CPU/RAM/load/endpoint health readout, matching `coder stat`).
+
 ## v0.3.0 (2026-12-10)
 
 Complete Phase 1–4 production release for Ubuntu MicroK8s:

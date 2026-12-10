@@ -44,6 +44,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runConfigSSH(args[1:], stdout)
 	case "uri":
 		return runURI(args[1:], stdout)
+	case "port-forward":
+		return runPortForward(args[1:], stdout, stderr)
+	case "stat":
+		return runStat(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -57,9 +61,11 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: che-ssh-auth <subcommand> [flags]
 
 Subcommands:
-  login       Authenticate with Azure Entra ID and fetch a short-lived OpenSSH user certificate from che-ssh-ca
-  config-ssh  Write an idempotent managed Host block into ~/.ssh/config for Native Windows/Linux VS Code Remote-SSH
-  uri         Print a vscode://vscode-remote/ssh-remote+che.<workspace><folder> URI`)
+  login         Authenticate with Azure Entra ID and fetch a short-lived OpenSSH user certificate from che-ssh-ca
+  config-ssh    Write an idempotent managed Host block into ~/.ssh/config for Native Windows/Linux VS Code Remote-SSH
+  uri           Print a vscode://vscode-remote/ssh-remote+che.<workspace><folder> URI
+  port-forward  Forward one or more local TCP ports to a workspace over Entra-cert SSH (-L local:remoteHost:remotePort)
+  stat          Display live workspace CPU, load, memory, port health, and startup script status from che-agent`)
 }
 
 type signRequest struct {
