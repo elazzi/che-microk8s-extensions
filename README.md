@@ -250,20 +250,15 @@ Developers can also click **"Open in Windows VS Code (Remote-SSH)"** directly fr
   ```bash
   ./scripts/generate-webhook-certs.sh
   ```
-- **One-Command MicroK8s Install Helper:**
+- **One-Command MicroK8s Install & PowerStore Snapshot Helpers:**
   ```bash
   ./scripts/install-microk8s.sh
+  ./scripts/snapshot-workspace.sh alice-che java-api-dev
   ```
-- **Run Full Cross-Service E2E, Race Tests, Manifest Validation & Shell Lint:**
-  ```bash
-  make check      # go vet + go test -race (including pkg/e2e) + validate-yaml + bash -n
-  make e2e        # live cross-service Entra -> Webhook -> SSH CA -> Agent -> Copilot Proxy -> Autostop E2E
-  make build build-windows
-  ```
-- **GitHub Actions CI Template:** [`ci/github-actions-ci.yml`](ci/github-actions-ci.yml) (copy to `.github/workflows/ci.yml` once `workflow` token scope is enabled via `gh auth refresh -s workflow`) runs clean-room license/import checks, `make check`, 6 Linux binary builds, and `windows/amd64` `che-ssh-auth.exe` cross-compilation on every push and PR.
-- **Companion Fork Pull Requests:**
-  - `elazzi/che-dashboard`: https://github.com/elazzi/che-dashboard/pull/1
-  - `elazzi/che-operator`: https://github.com/elazzi/che-operator/pull/1
+- **Live Routable IPv4 Pod Sync (`che-pod-sync`):** Watches running `DevWorkspace` pods (Calico BGP `status.podIP` or Multus `network-status` IPv4), patches `ssh.che.eclipse.org/*` annotations onto `DevWorkspace` CRs (lighting up the **"Open in Windows VS Code"** action in `elazzi/che-dashboard`), updates the CoreDNS hosts ConfigMap (`che-ws-dns-hosts`), and pushes live `podIP -> {workspace, actor}` mappings to `che-copilot-egress-proxy` for SIEM audit attribution.
+- **Companion Fork Pull Requests (Merged to `main`):**
+  - `elazzi/che-dashboard`: https://github.com/elazzi/che-dashboard/pull/1 (merged)
+  - `elazzi/che-operator`: https://github.com/elazzi/che-operator/pull/1 (merged)
 
 ---
 

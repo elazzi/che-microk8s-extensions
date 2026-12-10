@@ -34,7 +34,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-ssh-auth ./cmd/che-ssh-auth \
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-policy-webhook ./cmd/che-policy-webhook \
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-copilot-egress-proxy ./cmd/che-copilot-egress-proxy \
- && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-lifecycle-controller ./cmd/che-lifecycle-controller
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-lifecycle-controller ./cmd/che-lifecycle-controller \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/che-pod-sync ./cmd/che-pod-sync
 
 # Minimal initContainer image for injecting static che-agent into workspace pods
 FROM alpine:3.21 AS che-agent
@@ -71,7 +72,14 @@ USER 65532:65532
 EXPOSE 8090
 ENTRYPOINT ["/usr/local/bin/che-lifecycle-controller"]
 
-# Combined image containing all 6 binaries (default build target)
+# Minimal distroless runtime for che-pod-sync
+FROM gcr.io/distroless/static-debian12:nonroot AS che-pod-sync
+COPY --from=builder /out/che-pod-sync /usr/local/bin/che-pod-sync
+USER 65532:65532
+EXPOSE 8095
+ENTRYPOINT ["/usr/local/bin/che-pod-sync"]
+
+# Combined image containing all 7 binaries (default build target)
 FROM gcr.io/distroless/static-debian12:nonroot AS all
 COPY --from=builder /out/ /usr/local/bin/
 USER 65532:65532
