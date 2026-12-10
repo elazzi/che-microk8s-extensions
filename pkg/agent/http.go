@@ -12,7 +12,15 @@ import (
 //   - POST /activity/tick   (backward-compatible with Eclipse Che che-code's che-activity-tracker)
 //   - GET  /healthz         (liveness/readiness probe)
 //   - GET  /activity/status (current ActivitySnapshot)
+//   - GET  /telemetry       (host/container CPU, load, memory, and endpoint health probes)
+//   - GET  /scripts/status  (workspace DAG startup script execution statuses)
 func NewHTTPHandler(tracker *ActivityTracker) http.Handler {
+	return NewHTTPHandlerWithOptions(tracker, nil, nil)
+}
+
+// NewHTTPHandlerWithOptions constructs the che-agent HTTP API with optional DAG ScriptRunner
+// and TCP probe ports reported via GET /telemetry and GET /scripts/status.
+func NewHTTPHandlerWithOptions(tracker *ActivityTracker, runner *ScriptRunner, probePorts map[string]int) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/activity/tick", func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +59,34 @@ func NewHTTPHandler(tracker *ActivityTracker) http.Handler {
 			return
 		}
 		writeAgentJSON(w, http.StatusOK, tracker.Snapshot())
+	})
+
+	mux.HandleFunc("/telemetry", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeAgentJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		snap := tracker.Snapshot()
+		writeAgentJSON(w, http.StatusOK, map[string]any{
+			"workspace":          snap.Workspace,
+			"namespace":          snap.Namespace,
+			"owner":              snap.Owner,
+			"active_connections": snap.ActiveConnections,
+			"last_activity":      snap.LastActivity.Format(time.RFC3339),
+			"system":             CollectTelemetry(probePorts),
+		})
+	})
+
+	mux.HandleFunc("/scripts/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeAgentJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if runner == nil {
+			writeAgentJSON(w, http.StatusOK, map[string]ScriptStatus{})
+			return
+		}
+		writeAgentJSON(w, http.StatusOK, runner.Statuses())
 	})
 
 	return mux

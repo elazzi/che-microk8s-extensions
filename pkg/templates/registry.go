@@ -207,9 +207,31 @@ func (r *Registry) ListVersions(templateName string) []TemplateVersion {
 	return out
 }
 
-// HTTPHandler serves /v1/templates/publish, /v1/templates/promote, and /v1/templates/versions?name=<tpl>.
+// ListTemplates returns the currently active version for every registered template sorted by name.
+func (r *Registry) ListTemplates() []TemplateVersion {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]TemplateVersion, 0, len(r.active))
+	for name, ver := range r.active {
+		if tv := r.versions[name][ver]; tv != nil {
+			out = append(out, cloneTV(*tv))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TemplateName < out[j].TemplateName })
+	return out
+}
+
+// HTTPHandler serves /v1/templates, /v1/templates/publish, /v1/templates/promote, and /v1/templates/versions?name=<tpl>.
 func (r *Registry) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/templates", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(r.ListTemplates())
+	})
 	mux.HandleFunc("/v1/templates/publish", func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

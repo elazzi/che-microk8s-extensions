@@ -15,7 +15,10 @@ import (
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
+	"github.com/elazzi/che-microk8s-extensions/pkg/mcpserver"
+	"github.com/elazzi/che-microk8s-extensions/pkg/portshare"
 	"github.com/elazzi/che-microk8s-extensions/pkg/prebuild"
+	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
 )
 
 func main() {
@@ -82,9 +85,19 @@ func main() {
 	}
 
 	prebuildPool := prebuild.NewPool(auditLogger, nil)
+	templateReg := templates.NewRegistry(nil)
+	shareMgr := portshare.NewManager(auditLogger, nil)
+	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.4.0")
+	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, auditLogger)
+
 	rootMux := http.NewServeMux()
 	rootMux.Handle("/v1/prebuilds", prebuildPool.HTTPHandler())
 	rootMux.Handle("/v1/prebuilds/", prebuildPool.HTTPHandler())
+	rootMux.Handle("/v1/templates", templateReg.HTTPHandler())
+	rootMux.Handle("/v1/templates/", templateReg.HTTPHandler())
+	rootMux.Handle("/v1/shares", shareMgr.HTTPHandler())
+	rootMux.Handle("/share/", shareMgr.HTTPHandler())
+	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 
 	httpServer := &http.Server{
@@ -112,6 +125,79 @@ func main() {
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("lifecycle server error: %v", err)
 	}
+}
+
+func registerMCPTools(
+	srv *mcpserver.Server,
+	ctrl *lifecycle.Controller,
+	tplReg *templates.Registry,
+	pool *prebuild.Pool,
+	shares *portshare.Manager,
+	auditLog *audit.Logger,
+) {
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_list_templates",
+		Description: "List active DevWorkspace templates, Entra ID group ACLs, Copilot policy, and curated presets.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(_ context.Context, _ map[string]any) (any, error) {
+		return tplReg.ListTemplates(), nil
+	})
+
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_template_versions",
+		Description: "List all immutable versions registered for a named DevWorkspace template.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"name": map[string]any{"type": "string", "description": "Template name"}},
+			"required":   []string{"name"},
+		},
+	}, func(_ context.Context, args map[string]any) (any, error) {
+		name, _ := args["name"].(string)
+		return tplReg.ListVersions(name), nil
+	})
+
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_workspace_status",
+		Description: "List tracked DevWorkspaces with owner, last activity, idle TTL, and hard compliance deadline.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(_ context.Context, _ map[string]any) (any, error) {
+		return ctrl.Workspaces(), nil
+	})
+
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_prebuild_status",
+		Description: "List available warm Dell PowerStore CSI VolumeSnapshot prebuilds ready for instant thin-clone.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(_ context.Context, _ map[string]any) (any, error) {
+		return pool.Available(), nil
+	})
+
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_list_shares",
+		Description: "List active workspace port/app share grants and their Entra ID visibility ACLs (owner, group, authenticated).",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(_ context.Context, _ map[string]any) (any, error) {
+		return shares.List(), nil
+	})
+
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_audit_recent",
+		Description: "Query recent structured SIEM audit events (SSH certs, template RBAC, Copilot egress, lifecycle).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"limit":  map[string]any{"type": "number", "description": "Maximum number of events (default 20)"},
+				"action": map[string]any{"type": "string", "description": "Optional action filter"},
+			},
+		},
+	}, func(_ context.Context, args map[string]any) (any, error) {
+		limit := 20
+		if v, ok := args["limit"].(float64); ok && v > 0 {
+			limit = int(v)
+		}
+		action, _ := args["action"].(string)
+		return auditLog.Recent(limit, audit.Filter{Action: action}), nil
+	})
 }
 
 func envFirstOrDefault(keys []string, fallback string) string {
