@@ -17,6 +17,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/metrics"
 )
 
 const (
@@ -552,10 +553,20 @@ func (c *Controller) HTTPHandler() http.Handler {
 	mux.HandleFunc("/v1/schedules", c.handleSchedules)
 	mux.HandleFunc("/healthz", c.handleHealth)
 	mux.HandleFunc("/readyz", c.handleHealth)
+	mux.HandleFunc("/metrics", c.handleMetrics)
 	if c.auditHandler != nil {
 		mux.HandleFunc("/v1/audit", c.auditHandler)
 	}
 	return mux
+}
+
+func (c *Controller) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	reg := metrics.NewRegistry()
+	reg.RegisterHelp("che_lifecycle_workspaces_tracked", "gauge", "Number of DevWorkspaces currently tracked for activity-aware autostop.")
+	reg.RegisterHelp("che_lifecycle_schedules_total", "gauge", "Number of registered cron autostart schedules.")
+	reg.SetGauge("che_lifecycle_workspaces_tracked", nil, float64(len(c.Workspaces())))
+	reg.SetGauge("che_lifecycle_schedules_total", nil, float64(len(c.Schedules())))
+	reg.ServeHTTP(w, r)
 }
 
 func (c *Controller) handleHealth(w http.ResponseWriter, _ *http.Request) {

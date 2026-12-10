@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/elazzi/che-microk8s-extensions/pkg/metrics"
 )
 
 const maxSignRequestBytes = 64 << 10 // 64 KiB
@@ -41,6 +43,7 @@ type Server struct {
 	auditURL   string
 	httpClient *http.Client
 	logger     *log.Logger
+	metrics    *metrics.Registry
 	mux        *http.ServeMux
 }
 
@@ -61,18 +64,22 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		logger = log.Default()
 	}
 
+	reg := metrics.NewRegistry()
+	reg.RegisterHelp("che_ssh_ca_sign_requests_total", "counter", "Total OpenSSH user certificate sign requests handled by che-ssh-ca.")
 	s := &Server{
 		ca:         cfg.CA,
 		verifier:   cfg.Verifier,
 		auditURL:   strings.TrimRight(strings.TrimSpace(cfg.AuditURL), "/"),
 		httpClient: client,
 		logger:     logger,
+		metrics:    reg,
 		mux:        http.NewServeMux(),
 	}
 
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/ca.pub", s.handleCAPub)
 	s.mux.HandleFunc("/v1/sign", s.handleSign)
+	s.mux.Handle("/metrics", s.metrics)
 
 	return s, nil
 }
@@ -120,6 +127,7 @@ func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
 	claims, err := s.verifier.Verify(r.Context(), token)
 	if err != nil {
 		s.logger.Printf("ssh-ca: rejected JWT from %s: %v", r.RemoteAddr, err)
+		s.metrics.IncCounter("che_ssh_ca_sign_requests_total", map[string]string{"outcome": "denied"})
 		s.emitAudit(r.Context(), auditPayload{
 			Action:   "ssh.cert.denied",
 			SourceIP: r.RemoteAddr,
@@ -166,6 +174,7 @@ func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
 	s.logger.Printf("ssh-ca: issued cert serial=%d key_id=%s principals=%v valid_before=%s",
 		result.Serial, result.KeyID, result.Principals, result.ValidBefore.Format(time.RFC3339))
 
+	s.metrics.IncCounter("che_ssh_ca_sign_requests_total", map[string]string{"outcome": "allowed"})
 	s.emitAudit(r.Context(), auditPayload{
 		Action:   "ssh.cert.issued",
 		Actor:    claims.Principal(),

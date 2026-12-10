@@ -626,6 +626,23 @@ templates:
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+	// --- 9. Verify Prometheus /metrics endpoints across all extension servers ---
+	for name, url := range map[string]string{
+		"che-policy-webhook":       webhookSrv.URL + "/metrics",
+		"che-ssh-ca":               sshCASrv.URL + "/metrics",
+		"che-copilot-egress-proxy": proxySrv.URL + "/metrics",
+		"che-lifecycle-controller": lcSrv.URL + "/metrics",
+	} {
+		resp, err := http.Get(url)
+		if err != nil {
+			t.Fatalf("GET %s (%s): %v", name, url, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "# TYPE che_") {
+			t.Fatalf("unexpected /metrics response from %s: status=%d body=%q", name, resp.StatusCode, string(raw))
+		}
+	}
 }
 
 func mustSSHServerHandler(t *testing.T, ca *sshca.CA, verifier *sshca.OIDCVerifier) http.Handler {
