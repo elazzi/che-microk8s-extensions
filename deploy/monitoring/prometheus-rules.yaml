@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: EPL-2.0
+# PrometheusRule alerting on unauthorized AI egress attempts, Entra group
+# template denials, SSH CA auth failures, and extension service downtime.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: che-microk8s-extensions-alerts
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  groups:
+    - name: che-microk8s-security-and-ops
+      interval: 30s
+      rules:
+        - alert: CheCopilotProxyThirdPartyAIBlockedSpike
+          expr: sum(increase(che_copilot_egress_total{decision="denied"}[10m])) > 10
+          for: 2m
+          labels:
+            severity: warning
+            component: che-copilot-egress-proxy
+          annotations:
+            summary: "Spike in blocked non-Copilot AI egress attempts"
+            description: "More than 10 blocked egress CONNECT attempts occurred in the last 10m. Inspect JSONL audit logs for pod/user attribution."
+        - alert: ChePolicyWebhookTemplateDenialSpike
+          expr: sum(increase(che_policy_admissions_total{decision="denied"}[15m])) > 10
+          for: 2m
+          labels:
+            severity: warning
+            component: che-policy-webhook
+          annotations:
+            summary: "Elevated DevWorkspace admission denials (Entra group RBAC or BYO AI key policy)"
+            description: "More than 10 DevWorkspace admission requests were denied in 15m."
+        - alert: CheSSHCACertDeniedSpike
+          expr: sum(increase(che_ssh_ca_sign_requests_total{outcome="denied"}[10m])) > 5
+          for: 2m
+          labels:
+            severity: warning
+            component: che-ssh-ca
+          annotations:
+            summary: "Repeated rejected Entra ID JWTs at che-ssh-ca"
+            description: "More than 5 SSH certificate sign requests were rejected in 10m."
+        - alert: CheExtensionServiceDown
+          expr: up{namespace="che-extensions"} == 0
+          for: 3m
+          labels:
+            severity: critical
+            component: che-extensions
+          annotations:
+            summary: "Eclipse Che MicroK8s extension target down ({{ $labels.job }})"
+            description: "Prometheus cannot scrape /metrics for {{ $labels.instance }} in namespace che-extensions for >3m."
