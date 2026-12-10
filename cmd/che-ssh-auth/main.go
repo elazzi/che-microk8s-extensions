@@ -491,8 +491,12 @@ func acquireEntraDeviceCodeToken(
 	tenantID, clientID, scope string,
 	out io.Writer,
 ) (string, error) {
-	dcEndpoint := fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/devicecode", url.PathEscape(tenantID))
-	tokenEndpoint := fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", url.PathEscape(tenantID))
+	authBase := strings.TrimRight(strings.TrimSpace(os.Getenv("ENTRA_AUTH_BASE_URL")), "/")
+	if authBase == "" {
+		authBase = "https://login.microsoftonline.com"
+	}
+	dcEndpoint := fmt.Sprintf("%s/%s/oauth2/v2.0/devicecode", authBase, url.PathEscape(tenantID))
+	tokenEndpoint := fmt.Sprintf("%s/%s/oauth2/v2.0/token", authBase, url.PathEscape(tenantID))
 
 	form := url.Values{}
 	form.Set("client_id", clientID)
