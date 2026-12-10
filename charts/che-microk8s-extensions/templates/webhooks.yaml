@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: EPL-2.0
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: che-policy-webhook
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+webhooks:
+  - name: mutate.policy.che.eclipse.org
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      service:
+        name: che-policy-webhook
+        namespace: {{ .Values.namespace }}
+        path: /mutate
+        port: 443
+    rules:
+      - apiGroups: ["workspace.devfile.io"]
+        apiVersions: ["v1alpha2"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["devworkspaces"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: che-policy-webhook
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+webhooks:
+  - name: validate.policy.che.eclipse.org
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      service:
+        name: che-policy-webhook
+        namespace: {{ .Values.namespace }}
+        path: /validate
+        port: 443
+    rules:
+      - apiGroups: ["workspace.devfile.io"]
+        apiVersions: ["v1alpha2"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["devworkspaces"]

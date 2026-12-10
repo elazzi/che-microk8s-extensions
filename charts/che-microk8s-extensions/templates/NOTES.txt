@@ -1,0 +1,9 @@
+Eclipse Che Clean-Room MicroK8s Extensions ({{ .Chart.Version }}) installed in namespace {{ .Values.namespace }}.
+
+Next steps:
+1. Generate TLS & Ed25519 SSH User CA secrets and patch webhook caBundle:
+     ./scripts/generate-webhook-certs.sh
+2. Verify extension pods are healthy:
+     microk8s kubectl -n {{ .Values.namespace }} get pods,svc
+3. Onboard Windows developers with che-ssh-auth.exe (release v0.1.0):
+     .\deploy\windows\setup-windows-ssh.ps1 -EntraTenantId "{{ .Values.entraID.tenantID }}" -EntraClientId "{{ .Values.entraID.clientID }}"
