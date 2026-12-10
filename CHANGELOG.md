@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.0 (2026-12-10)
+
+Complete Phase 1–4 production release for Ubuntu MicroK8s:
+
+- **Phase 4 FinOps & PowerStore Prebuilds:**
+  - Two-stage dormancy reconciler (`pkg/lifecycle/dormancy.go`) with pre-delete Dell PowerStore CSI `VolumeSnapshot` backup and `workspace.dormant` / `workspace.autodelete` audit logging.
+  - Dell PowerStore CSI `VolumeSnapshot` warm prebuild pool (`pkg/prebuild/pool.go`), mounted directly into `che-lifecycle-controller` at `GET/POST /v1/prebuilds` and `POST /v1/prebuilds/claim` with atomic claim guarantees and thin-clone PVC generation.
+- **Enterprise Operations & Hardening:**
+  - Grafana Dashboard JSON (`deploy/monitoring/grafana-dashboard-che-microk8s.json`) + `PrometheusRule` alerts (`deploy/monitoring/prometheus-rules.yaml` and Helm chart parity).
+  - Zero-downtime TLS & SSH CA rotation script (`scripts/rotate-certs.sh`), post-deploy live cluster verification (`scripts/verify-live-cluster.sh`), and Day-2 Operations Runbook (`docs/RUNBOOK.md`).
+  - Azure sovereign cloud (`ENTRA_AUTH_BASE_URL`) device-code support + live device-code & ConfigMap hot-reload tests.
+
 ## v0.2.0 (2026-12-10)
 
 Production operational hardening, Helm chart completion, and observability release:

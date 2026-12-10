@@ -15,6 +15,7 @@ import (
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
+	"github.com/elazzi/che-microk8s-extensions/pkg/prebuild"
 )
 
 func main() {
@@ -80,9 +81,15 @@ func main() {
 		}
 	}
 
+	prebuildPool := prebuild.NewPool(auditLogger, nil)
+	rootMux := http.NewServeMux()
+	rootMux.Handle("/v1/prebuilds", prebuildPool.HTTPHandler())
+	rootMux.Handle("/v1/prebuilds/", prebuildPool.HTTPHandler())
+	rootMux.Handle("/", ctrl.HTTPHandler())
+
 	httpServer := &http.Server{
 		Addr:              *addr,
-		Handler:           ctrl.HTTPHandler(),
+		Handler:           rootMux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
