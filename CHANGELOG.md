@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.5.0 (2026-12-11)
+
+Persistent control-plane state, live build log streaming, full single-CLI parity, and dashboard parity helpers:
+
+- **Workspace Build & Startup-Script Log Streaming (`pkg/buildlog`):**
+  - Clean-room bounded per-workspace log store with REST append/query (`POST /v1/builds/log`, `GET /v1/builds/logs?workspace=...`) and live Server-Sent Events streaming (`GET /v1/builds/stream?workspace=...`), plus MCP tool `che_build_logs` (7 MCP tools total).
+- **Persistent Controller State (`--state-dir`):**
+  - Atomic JSON persistence for immutable `templates.json` (`pkg/templates`) and `shares.json` (`pkg/portshare`) across `che-lifecycle-controller` restarts (local disk or Kubernetes PVC/ConfigMap mount).
+- **Full Single-CLI Parity (`cmd/che-ssh-auth` — Windows `.exe` & Linux):**
+  - Added `che-ssh-auth list` (`coder list`), `che-ssh-auth templates <list|push|promote>` (`coder templates`), `che-ssh-auth shares <list|create|delete>` (`coder port-share`), `che-ssh-auth logs` (`coder logs`), and `che-ssh-auth ssh <workspace>` (`coder ssh`).
+- **Dashboard Parity (`elazzi/che-dashboard`):**
+  - Added clean-room EPL-2.0 `workspaceParityHelpers.ts` for Outdated Template Version banners, curated Preset selection, Entra port-share URLs, and one-click Native Windows VS Code `.vscode/mcp.json` generation.
+
 ## v0.4.0 (2026-12-11)
 
 Full Coder-parity clean-room EPL-2.0 feature expansion for Ubuntu MicroK8s:

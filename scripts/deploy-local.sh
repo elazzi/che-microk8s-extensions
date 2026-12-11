@@ -118,6 +118,7 @@ EOF
     --addr "127.0.0.1:${LIFECYCLE_PORT}" \
     --dry-run \
     --default-idle-ttl 30m \
+    --state-dir "${STORAGE_DIR}/state" \
     --audit-file "${STORAGE_DIR}/audit.jsonl"
   wait_http "http://127.0.0.1:${LIFECYCLE_PORT}/healthz"
 
@@ -256,6 +257,16 @@ verify_all() {
   share_allow="$(curl -s -o /dev/null -w '%{http_code}' -H "X-Forwarded-Email: peer@localhost" -H "X-Forwarded-Groups: local-devs" "http://127.0.0.1:${LIFECYCLE_PORT}/share/local-health/healthz")"
   echo "  Port-share ACL proxy: non-member=${share_deny} (expect 403), Entra group member=${share_allow} (expect 200)"
   test "${share_deny}" = "403" && test "${share_allow}" = "200"
+
+  echo "[7] Single-CLI Parity (list, templates, shares, build logs) & Persistent State Files:"
+  curl -fsS -X POST "http://127.0.0.1:${LIFECYCLE_PORT}/v1/builds/log" -H "Content-Type: application/json" \
+    -d '{"workspace":"'"${WORKSPACE_NAME}"'","stage":"startup-script","message":"local workspace ready"}' >/dev/null
+  "${BIN_DIR}/che-ssh-auth" list --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}"
+  "${BIN_DIR}/che-ssh-auth" templates list --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}"
+  "${BIN_DIR}/che-ssh-auth" shares list --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}"
+  "${BIN_DIR}/che-ssh-auth" logs --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}" --workspace "${WORKSPACE_NAME}"
+  test -f "${STORAGE_DIR}/state/templates.json" && test -f "${STORAGE_DIR}/state/shares.json"
+  echo "  Verified persistent state files: ${STORAGE_DIR}/state/{templates.json,shares.json}"
   echo "=== ALL LOCAL DEPLOYMENT CHECKS PASSED ==="
 }
 

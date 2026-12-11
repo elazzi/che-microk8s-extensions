@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
 	"github.com/elazzi/che-microk8s-extensions/pkg/mcpserver"
 	"github.com/elazzi/che-microk8s-extensions/pkg/portshare"
@@ -28,6 +30,7 @@ func main() {
 		defaultMaxLifetime = flag.Duration("default-max-lifetime", envFirstDuration([]string{"LIFECYCLE_MAX_DEADLINE", "LIFECYCLE_MAX_LIFETIME"}, lifecycle.DefaultMaxLifetime), "Default hard compliance deadline for running workspaces")
 		checkInterval      = flag.Duration("check-interval", envFirstDuration([]string{"LIFECYCLE_SWEEP_INTERVAL", "LIFECYCLE_CHECK_INTERVAL"}, lifecycle.DefaultCheckInterval), "Sweep interval for autostop and cron autostart evaluation")
 		auditFile          = flag.String("audit-file", os.Getenv("AUDIT_LOG_FILE"), "Path to append-only JSONL SIEM audit log file")
+		stateDir           = flag.String("state-dir", os.Getenv("LIFECYCLE_STATE_DIR"), "Optional directory for persistent templates.json and shares.json across restarts")
 		schedulesFile      = flag.String("schedules-file", os.Getenv("LIFECYCLE_SCHEDULES_FILE"), "Optional YAML file defining cron autostart schedules")
 		kubeAPIURL         = flag.String("kube-api-url", os.Getenv("KUBE_API_URL"), "Optional explicit Kubernetes API server URL (defaults to in-cluster ServiceAccount config)")
 		kubeBearerToken    = flag.String("kube-token", os.Getenv("KUBE_BEARER_TOKEN"), "Optional bearer token when --kube-api-url is specified")
@@ -87,8 +90,17 @@ func main() {
 	prebuildPool := prebuild.NewPool(auditLogger, nil)
 	templateReg := templates.NewRegistry(nil)
 	shareMgr := portshare.NewManager(auditLogger, nil)
-	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.4.0")
-	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, auditLogger)
+	buildLogs := buildlog.NewStore(500, nil)
+	if *stateDir != "" {
+		if err := templateReg.SetStateFile(filepath.Join(*stateDir, "templates.json")); err != nil {
+			log.Fatalf("load template registry state: %v", err)
+		}
+		if err := shareMgr.SetStateFile(filepath.Join(*stateDir, "shares.json")); err != nil {
+			log.Fatalf("load portshare state: %v", err)
+		}
+	}
+	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.5.0")
+	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, auditLogger)
 
 	rootMux := http.NewServeMux()
 	rootMux.Handle("/v1/prebuilds", prebuildPool.HTTPHandler())
@@ -97,6 +109,7 @@ func main() {
 	rootMux.Handle("/v1/templates/", templateReg.HTTPHandler())
 	rootMux.Handle("/v1/shares", shareMgr.HTTPHandler())
 	rootMux.Handle("/share/", shareMgr.HTTPHandler())
+	rootMux.Handle("/v1/builds/", buildLogs.HTTPHandler())
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 
@@ -133,6 +146,7 @@ func registerMCPTools(
 	tplReg *templates.Registry,
 	pool *prebuild.Pool,
 	shares *portshare.Manager,
+	buildLogs *buildlog.Store,
 	auditLog *audit.Logger,
 ) {
 	srv.RegisterTool(mcpserver.ToolDefinition{
@@ -178,6 +192,19 @@ func registerMCPTools(
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 	}, func(_ context.Context, _ map[string]any) (any, error) {
 		return shares.List(), nil
+	})
+
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_build_logs",
+		Description: "Fetch recent workspace build, PowerStore prebuild, and startup-script logs.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"workspace": map[string]any{"type": "string", "description": "Workspace name"}},
+			"required":   []string{"workspace"},
+		},
+	}, func(_ context.Context, args map[string]any) (any, error) {
+		ws, _ := args["workspace"].(string)
+		return buildLogs.List(ws, 0), nil
 	})
 
 	srv.RegisterTool(mcpserver.ToolDefinition{

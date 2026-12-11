@@ -48,6 +48,16 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runPortForward(args[1:], stdout, stderr)
 	case "stat":
 		return runStat(args[1:], stdout, stderr)
+	case "list":
+		return runList(args[1:], stdout, stderr)
+	case "templates":
+		return runTemplates(args[1:], stdout, stderr)
+	case "shares":
+		return runShares(args[1:], stdout, stderr)
+	case "logs":
+		return runLogs(args[1:], stdout, stderr)
+	case "ssh":
+		return runSSH(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -64,8 +74,13 @@ Subcommands:
   login         Authenticate with Azure Entra ID and fetch a short-lived OpenSSH user certificate from che-ssh-ca
   config-ssh    Write an idempotent managed Host block into ~/.ssh/config for Native Windows/Linux VS Code Remote-SSH
   uri           Print a vscode://vscode-remote/ssh-remote+che.<workspace><folder> URI
+  ssh           Open an interactive/exec OpenSSH session to che.<workspace> using your Entra certificate
   port-forward  Forward one or more local TCP ports to a workspace over Entra-cert SSH (-L local:remoteHost:remotePort)
-  stat          Display live workspace CPU, load, memory, port health, and startup script status from che-agent`)
+  stat          Display live workspace CPU, load, memory, port health, and startup script status from che-agent
+  list          List tracked workspaces and their autostop/deadline state from che-lifecycle-controller
+  templates     Manage immutable DevWorkspace templates and presets (list, push, promote)
+  shares        Manage workspace port/app shares with Entra ID ACLs (list, create, delete)
+  logs          Fetch workspace build and startup-script logs from che-lifecycle-controller`)
 }
 
 type signRequest struct {
