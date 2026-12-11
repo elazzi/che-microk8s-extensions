@@ -12,7 +12,8 @@ BINARIES := \
 	che-policy-webhook \
 	che-copilot-egress-proxy \
 	che-lifecycle-controller \
-	che-pod-sync
+	che-pod-sync \
+	che-console
 
 .PHONY: all build build-windows test e2e vet validate-yaml lint-scripts check clean
 

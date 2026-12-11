@@ -1,0 +1,411 @@
+<!-- SPDX-License-Identifier: EPL-2.0 -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Eclipse Che Enterprise — MicroK8s Developer Console</title>
+<style>
+  :root {
+    --bg: #0b0e14; --surface: #111622; --surface2: #171e2e; --border: #252f44;
+    --text: #e6edf7; --muted: #8b99b5; --accent: #3b82f6; --accent-h: #2563eb;
+    --green: #22c55e; --amber: #f59e0b; --red: #ef4444; --purple: #a855f7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  .topbar { height: 56px; background: var(--surface); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; padding: 0 24px; position: sticky; top: 0; z-index: 30; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .logo { width: 26px; height: 26px; border-radius: 6px; background: linear-gradient(135deg, #3b82f6, #8b5cf6); display: grid; place-items: center; font-weight: 800; font-size: 13px; }
+  .nav { display: flex; gap: 4px; margin-left: 24px; }
+  .nav button { background: transparent; border: none; color: var(--muted); padding: 8px 13px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .nav button:hover { color: var(--text); background: var(--surface2); }
+  .nav button.active { color: #fff; background: rgba(59,130,246,0.18); border: 1px solid rgba(59,130,246,0.4); }
+  .user-chip { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+  .avatar { width: 26px; height: 26px; border-radius: 50%; background: #1e293b; border: 1px solid var(--border); display: grid; place-items: center; color: #93c5fd; font-weight: 700; }
+  main { max-width: 1260px; margin: 24px auto; padding: 0 24px 48px; }
+  .page-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+  .page-head h1 { margin: 0; font-size: 22px; font-weight: 700; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 3px; }
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; }
+  .panel h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 18px; }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .kpi .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+  .kpi .v { font-size: 24px; font-weight: 700; margin-top: 6px; }
+  .kpi .d { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); font-weight: 600; }
+  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .pill-green { background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(34,197,94,0.3); }
+  .pill-blue { background: rgba(59,130,246,0.14); color: #93c5fd; border: 1px solid rgba(59,130,246,0.3); }
+  .pill-amber { background: rgba(245,158,11,0.14); color: #fbbf24; border: 1px solid rgba(245,158,11,0.3); }
+  .pill-red { background: rgba(239,68,68,0.14); color: #f87171; border: 1px solid rgba(239,68,68,0.3); }
+  .pill-purple { background: rgba(168,85,247,0.14); color: #d8b4fe; border: 1px solid rgba(168,85,247,0.3); }
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; text-decoration: none; cursor: pointer; border: 1px solid var(--border); background: var(--surface2); color: var(--text); }
+  .btn:hover { background: #1e283d; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-h); }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .view { display: none; }
+  .view.active { display: block; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .form-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+  label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.4px; }
+  input, select { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; }
+  pre { background: #070a0f; border: 1px solid var(--border); color: #c7d5eb; padding: 12px 14px; border-radius: 8px; font-size: 12px; overflow-x: auto; margin: 0; line-height: 1.5; }
+  .bar-track { height: 10px; background: var(--bg); border-radius: 99px; overflow: hidden; border: 1px solid var(--border); margin-top: 6px; }
+  .bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #3b82f6, #8b5cf6); }
+  .overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65); align-items: center; justify-content: center; z-index: 60; }
+  .overlay.open { display: flex; }
+  .modal { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; width: 520px; max-width: 92vw; padding: 22px 24px; }
+  .drawer { display: none; position: fixed; top: 0; right: 0; bottom: 0; width: 560px; max-width: 92vw; background: var(--surface); border-left: 1px solid var(--border); padding: 22px 24px; z-index: 70; overflow-y: auto; }
+  .drawer.open { display: block; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #93c5fd; }
+  .banner { background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; padding: 10px 14px; border-radius: 8px; font-size: 12px; margin-bottom: 16px; display: none; align-items: center; justify-content: space-between; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div style="display:flex;align-items:center">
+    <div class="brand"><div class="logo">C</div><span>Eclipse Che Enterprise</span><span class="pill pill-blue">MicroK8s v0.9.0</span></div>
+    <nav class="nav">
+      <button id="tab-workspaces" class="active" onclick="showTab('workspaces')">Workspaces</button>
+      <button id="tab-templates" onclick="showTab('templates')">Templates</button>
+      <button id="tab-insights" onclick="showTab('insights')">Insights &amp; MCP</button>
+      <button id="tab-audit" onclick="showTab('audit')">Audit Logs</button>
+      <button id="tab-quotas" onclick="showTab('quotas')">Quotas &amp; SCIM</button>
+    </nav>
+  </div>
+  <div class="user-chip">
+    <span class="pill pill-purple">GitHub Copilot Enterprise</span>
+    <div class="avatar">U</div>
+    <span><strong>user@localhost</strong> (local-devs)</span>
+  </div>
+</header>
+
+<main>
+  <!-- 1. WORKSPACES VIEW -->
+  <section id="view-workspaces" class="view active">
+    <div class="page-head">
+      <div><h1>Workspaces</h1><div class="sub">Direct routable IPv4 SSH (Entra Ed25519 CA) &bull; Dell PowerStore CSI &bull; Zero-Trust Copilot Egress</div></div>
+      <div class="btn-row">
+        <button class="btn" onclick="refreshAll()">Refresh Live State</button>
+        <button id="btn-top-share" class="btn btn-primary" onclick="openShareModal()">+ Share Workspace Port</button>
+      </div>
+    </div>
+
+    <div id="outdated-banner" class="banner">
+      <span id="outdated-text"></span>
+      <span class="pill pill-amber">Template Update Available</span>
+    </div>
+
+    <div class="kpis" id="ws-kpis"></div>
+
+    <div class="panel">
+      <h2>Active DevWorkspaces</h2>
+      <table>
+        <thead><tr><th>Workspace</th><th>Status</th><th>Agent Telemetry</th><th>SSH &amp; AI Policy</th><th>Connect &amp; Manage</th></tr></thead>
+        <tbody id="ws-table"></tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <h2>Active Workspace Port Shares (Entra ID ACL Proxy)</h2>
+      <table>
+        <thead><tr><th>Share ID</th><th>Workspace</th><th>Target IPv4:Port</th><th>Visibility ACL</th><th>Allowed Entra Groups</th><th>Proxy Path</th></tr></thead>
+        <tbody id="shares-table"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 2. TEMPLATES & PRESETS VIEW -->
+  <section id="view-templates" class="view">
+    <div class="page-head">
+      <div><h1>Templates &amp; Curated Presets</h1><div class="sub">Immutable DevWorkspaceTemplate versioning, Entra ID group ACLs, and PowerStore prebuild presets</div></div>
+    </div>
+    <div class="panel">
+      <h2>Publish New Immutable Template Version</h2>
+      <div class="form-row">
+        <div><label>Template Name</label><input id="tpl-name" value="local-dev-copilot"/></div>
+        <div><label>Version</label><input id="tpl-ver" value="v1.1.0"/></div>
+        <div><label>Allowed Entra Groups</label><input id="tpl-groups" value="local-devs"/></div>
+        <div><label>Copilot Policy</label><select id="tpl-copilot"><option value="group-required">group-required</option><option value="allowed">allowed</option><option value="denied">denied</option></select></div>
+      </div>
+      <button id="btn-publish-tpl" class="btn btn-primary" onclick="publishTemplate()">Publish &amp; Promote Version</button>
+      <span id="tpl-msg" style="margin-left:12px;font-size:12px;color:#4ade80"></span>
+    </div>
+    <div class="panel">
+      <h2>Registered Templates (Active Versions)</h2>
+      <table>
+        <thead><tr><th>Template</th><th>Active Version</th><th>Copilot Policy</th><th>Allowed Entra Groups</th><th>Presets</th></tr></thead>
+        <tbody id="templates-table"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 3. INSIGHTS & MCP VIEW -->
+  <section id="view-insights" class="view">
+    <div class="page-head">
+      <div><h1>Deployment Insights &amp; Copilot Enterprise MCP</h1><div class="sub">FinOps utilization analytics, IDE adoption mix, and Windows VS Code Agent Mode MCP configuration</div></div>
+    </div>
+    <div class="kpis" id="insights-kpis"></div>
+    <div class="grid2">
+      <div class="panel">
+        <h2>IDE &amp; Enterprise Feature Adoption</h2>
+        <div id="insights-bars"></div>
+      </div>
+      <div class="panel">
+        <h2>Windows VS Code Copilot Agent Mode (<code>.vscode/mcp.json</code>)</h2>
+        <pre id="mcp-config-pre"></pre>
+        <div style="margin-top:12px;font-size:12px;color:var(--muted)" id="mcp-tools-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. SIEM AUDIT LOGS VIEW -->
+  <section id="view-audit" class="view">
+    <div class="page-head">
+      <div><h1>SIEM Audit Log Explorer</h1><div class="sub">Live append-only JSONL compliance stream from che-ssh-ca, che-policy-webhook, che-copilot-egress-proxy &amp; lifecycle</div></div>
+      <input id="audit-filter" placeholder="Filter by action, actor, or outcome..." style="width:280px" oninput="renderAudit()"/>
+    </div>
+    <div class="panel">
+      <table>
+        <thead><tr><th>Timestamp</th><th>Action</th><th>Actor</th><th>Workspace</th><th>Outcome</th><th>Reason</th></tr></thead>
+        <tbody id="audit-table"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 5. QUOTAS & SCIM VIEW -->
+  <section id="view-quotas" class="view">
+    <div class="page-head">
+      <div><h1>Entra ID Quotas, Notifications &amp; SCIM 2.0 Directory</h1><div class="sub">Per-group resource budgets, Teams/Slack notification test, and synchronized Entra ID users &amp; groups</div></div>
+      <button id="btn-test-notify" class="btn btn-primary" onclick="testNotify()">Send Test Notification</button>
+    </div>
+    <div id="notify-msg" style="margin-bottom:12px;font-size:12px;color:#4ade80"></div>
+    <div class="panel">
+      <h2>Entra ID Group Quotas</h2>
+      <div class="form-row">
+        <div><label>Entra Group</label><input id="q-group" value="grp-platform"/></div>
+        <div><label>Max Workspaces</label><input id="q-ws" type="number" value="5"/></div>
+        <div><label>Max vCPU</label><input id="q-cpu" type="number" value="32"/></div>
+        <div><label>Max PowerStore GiB</label><input id="q-stor" type="number" value="200"/></div>
+      </div>
+      <button id="btn-save-quota" class="btn btn-primary" onclick="saveQuota()" style="margin-bottom:14px">Save Entra Group Quota</button>
+      <table>
+        <thead><tr><th>Entra Group</th><th>Max Workspaces</th><th>Max vCPU</th><th>Max RAM</th><th>Max PowerStore PVC</th></tr></thead>
+        <tbody id="quotas-table"></tbody>
+      </table>
+    </div>
+    <div class="grid2">
+      <div class="panel">
+        <h2>SCIM 2.0 Provisioned Users</h2>
+        <table><thead><tr><th>UserName (UPN)</th><th>Display Name</th><th>Status</th></tr></thead><tbody id="scim-users-table"></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>SCIM 2.0 Synced Security Groups</h2>
+        <table><thead><tr><th>Group</th><th>ID</th><th>Members</th></tr></thead><tbody id="scim-groups-table"></tbody></table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Port Share Modal -->
+<div id="share-modal" class="overlay">
+  <div class="modal">
+    <h2 style="margin-top:0">Share Workspace Port (Entra ID ACL)</h2>
+    <div style="margin-bottom:10px"><label>Share ID</label><input id="s-id" value="console-share"/></div>
+    <div style="margin-bottom:10px"><label>Target Port</label><input id="s-port" type="number" value="13333"/></div>
+    <div style="margin-bottom:10px"><label>Visibility ACL</label><select id="s-vis"><option value="group">Entra ID Group</option><option value="owner">Owner Only</option><option value="authenticated">Authenticated Entra Users</option></select></div>
+    <div style="margin-bottom:14px"><label>Allowed Entra Groups</label><input id="s-groups" value="local-devs"/></div>
+    <div class="btn-row">
+      <button id="btn-submit-share" class="btn btn-primary" onclick="submitShare()">Create Share</button>
+      <button class="btn" onclick="closeShareModal()">Close</button>
+    </div>
+    <div id="share-msg" style="margin-top:10px;font-size:12px;color:#4ade80"></div>
+  </div>
+</div>
+
+<!-- Build Log Drawer -->
+<aside id="log-drawer" class="drawer">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+    <h2 style="margin:0">Workspace Build &amp; Startup Logs — local-dev</h2>
+    <button class="btn" onclick="closeLogs()">Close</button>
+  </div>
+  <div class="sub" style="margin-bottom:12px">Live from <code>/v1/builds/logs?workspace=local-dev</code> (SSE <code>/v1/builds/stream</code>)</div>
+  <pre id="logs-pre" style="min-height:340px">Loading...</pre>
+</aside>
+
+<script>
+const VSCODE_WEB = "__VSCODE_WEB_URL__";
+const VSCODE_SSH = "__VSCODE_SSH_URI__";
+const MCP_URL = "__MCP_PUBLIC_URL__";
+let auditCache = [];
+
+function showTab(name) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.nav button').forEach(b => b.classList.remove('active'));
+  document.getElementById('view-' + name).classList.add('active');
+  document.getElementById('tab-' + name).classList.add('active');
+}
+
+async function getJSON(url, fallback) {
+  try { const r = await fetch(url); return r.ok ? await r.json() : fallback; } catch { return fallback; }
+}
+
+async function refreshAll() {
+  const [wsDoc, tel, templates, shares, insights, auditDoc, quotas, scimUsers, scimGroups, mcpRes] = await Promise.all([
+    getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
+    getJSON('/api/agent/telemetry', { system: {} }),
+    getJSON('/api/lifecycle/v1/templates', []),
+    getJSON('/api/lifecycle/v1/shares', []),
+    getJSON('/api/lifecycle/v1/insights/summary', {}),
+    getJSON('/api/lifecycle/v1/audit?limit=50', { events: [] }),
+    getJSON('/api/lifecycle/v1/quotas', []),
+    getJSON('/api/lifecycle/scim/v2/Users', { Resources: [] }),
+    getJSON('/api/lifecycle/scim/v2/Groups', { Resources: [] }),
+    fetch('/api/lifecycle/mcp', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+    }).then(r => r.json()).catch(() => ({ result: { tools: [] } }))
+  ]);
+
+  const sys = tel.system || {};
+  const wss = wsDoc.workspaces || [];
+  const activeTpl = templates.find(t => t.template_name === 'local-dev-copilot');
+  if (activeTpl && activeTpl.version && activeTpl.version !== 'v1.0.0') {
+    document.getElementById('outdated-banner').style.display = 'flex';
+    document.getElementById('outdated-text').textContent = `Workspace local-dev is pinned to v1.0.0; active template version is ${activeTpl.version}.`;
+  }
+
+  document.getElementById('ws-kpis').innerHTML = `
+    <div class="kpi"><div class="k">Running Workspaces</div><div class="v">${wss.length || 1}</div><div class="d">Routable IPv4 + PowerStore CSI</div></div>
+    <div class="kpi"><div class="k">Host Compute</div><div class="v">${sys.num_cpu || 0} vCPU</div><div class="d">Load 1m: ${(sys.load_1m || 0).toFixed(2)}</div></div>
+    <div class="kpi"><div class="k">Memory Available</div><div class="v">${sys.mem_avail_mib || 0} MiB</div><div class="d">of ${sys.mem_total_mib || 0} MiB total</div></div>
+    <div class="kpi"><div class="k">MCP Agent Tools</div><div class="v">${(mcpRes.result?.tools || []).length}</div><div class="d">Copilot Enterprise Agent Mode</div></div>`;
+
+  const rowList = wss.length ? wss : [{ workspace: 'local-dev', namespace: 'local-che', actor: 'user@localhost', stopped: false, active_connections: 0 }];
+  document.getElementById('ws-table').innerHTML = rowList.map(w => `
+    <tr>
+      <td><strong>${w.workspace}</strong><br/><span class="sub">${w.namespace} &bull; ${w.actor || 'user@localhost'}</span></td>
+      <td><span class="pill ${w.stopped ? 'pill-amber' : 'pill-green'}">${w.stopped ? 'Stopped' : 'Running'}</span></td>
+      <td><code>${sys.num_cpu || 0} CPU</code> &bull; <code>${sys.mem_avail_mib || 0} MiB free</code><br/><span class="sub">SSH sessions: ${w.active_connections || 0}</span></td>
+      <td><code>127.0.0.1:2222</code><br/><span class="pill pill-purple" style="margin-top:4px">Copilot Enterprise Only</span></td>
+      <td><div class="btn-row">
+        <a class="btn btn-primary" href="${VSCODE_SSH}">Open in Windows VS Code</a>
+        <a class="btn" href="${VSCODE_WEB}">Open in Browser</a>
+        <button class="btn" onclick="openShareModal()">Port Share</button>
+        <button id="btn-open-logs" class="btn" onclick="openLogs()">Build Logs</button>
+      </div></td>
+    </tr>`).join('');
+
+  document.getElementById('shares-table').innerHTML = shares.map(s => `
+    <tr><td><code>${s.id}</code></td><td>${s.workspace}</td><td><code>${s.target_ip}:${s.target_port}</code></td>
+    <td><span class="pill pill-blue">${s.visibility}</span></td><td><code>${(s.allowed_entra_groups||[]).join(', ') || '—'}</code></td>
+    <td><code>/share/${s.id}/</code></td></tr>`).join('') || '<tr><td colspan="6" class="sub">No active port shares</td></tr>';
+
+  document.getElementById('templates-table').innerHTML = templates.map(t => `
+    <tr><td><strong>${t.template_name}</strong></td><td><span class="pill pill-green">${t.version}</span></td>
+    <td><span class="pill pill-purple">${t.copilot_policy}</span></td><td><code>${(t.allowed_entra_groups||[]).join(', ')}</code></td>
+    <td>${(t.presets||[]).map(p => `<span class="pill pill-blue">${p.name}</span>`).join(' ') || '<span class="sub">default</span>'}</td></tr>`).join('');
+
+  document.getElementById('insights-kpis').innerHTML = `
+    <div class="kpi"><div class="k">Unique Active Users</div><div class="v">${insights.unique_active_users || 0}</div></div>
+    <div class="kpi"><div class="k">Total Active Minutes</div><div class="v">${Number(insights.total_active_minutes || 0).toFixed(1)}</div></div>
+    <div class="kpi"><div class="k">Copilot Enterprise</div><div class="v">${insights.copilot_enterprise_sessions || 0}</div></div>
+    <div class="kpi"><div class="k">PowerStore Prebuilds</div><div class="v">${insights.powerstore_prebuild_hits || 0}</div></div>`;
+
+  const tot = Math.max(1, insights.total_samples || 1);
+  const bars = [
+    ['Windows VS Code Remote-SSH (Primary)', insights.windows_vscode_sessions || 0],
+    ['GitHub Copilot Enterprise Sessions', insights.copilot_enterprise_sessions || 0],
+    ['Dell PowerStore Prebuild Thin-Clones', insights.powerstore_prebuild_hits || 0],
+    ['Browser che-code Sessions (Secondary)', insights.browser_che_code_sessions || 0],
+  ];
+  document.getElementById('insights-bars').innerHTML = bars.map(([lbl, val]) => `
+    <div style="margin-bottom:14px"><div style="display:flex;justify-content:space-between;font-size:12px"><span>${lbl}</span><strong>${val} / ${tot}</strong></div>
+    <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, Math.round((val/tot)*100))}%"></div></div></div>`).join('');
+
+  document.getElementById('mcp-config-pre').textContent = JSON.stringify({
+    servers: { "che-microk8s": { type: "http", url: MCP_URL } }
+  }, null, 2);
+  document.getElementById('mcp-tools-list').innerHTML = '<strong>Exposed MCP Tools:</strong> ' +
+    (mcpRes.result?.tools || []).map(t => `<code>${t.name}</code>`).join(' &bull; ');
+
+  auditCache = (auditDoc.events || []).slice().reverse();
+  renderAudit();
+
+  document.getElementById('quotas-table').innerHTML = quotas.map(q => `
+    <tr><td><code>${q.entra_group}</code></td><td>${q.max_workspaces}</td><td>${q.max_cpu}</td><td>${q.max_memory_gib} GiB</td><td>${q.max_storage_gib} GiB</td></tr>`).join('');
+  document.getElementById('scim-users-table').innerHTML = (scimUsers.Resources || []).map(u => `
+    <tr><td><code>${u.userName}</code></td><td>${u.displayName || ''}</td><td><span class="pill ${u.active ? 'pill-green' : 'pill-red'}">${u.active ? 'active' : 'inactive'}</span></td></tr>`).join('');
+  document.getElementById('scim-groups-table').innerHTML = (scimGroups.Resources || []).map(g => `
+    <tr><td><strong>${g.displayName}</strong></td><td><code>${g.id}</code></td><td>${(g.members||[]).length}</td></tr>`).join('');
+}
+
+function renderAudit() {
+  const q = (document.getElementById('audit-filter').value || '').toLowerCase();
+  const rows = auditCache.filter(e => !q || JSON.stringify(e).toLowerCase().includes(q));
+  document.getElementById('audit-table').innerHTML = rows.map(e => `
+    <tr><td><code>${(e.timestamp||'').replace('T',' ').slice(0,19)}</code></td><td><code>${e.action}</code></td>
+    <td>${e.actor || '—'}</td><td>${e.workspace || '—'}</td>
+    <td><span class="pill ${e.outcome === 'denied' ? 'pill-red' : 'pill-green'}">${e.outcome}</span></td>
+    <td class="sub">${e.reason || ''}</td></tr>`).join('');
+}
+
+async function publishTemplate() {
+  const body = {
+    template_name: document.getElementById('tpl-name').value,
+    version: document.getElementById('tpl-ver').value,
+    allowed_entra_groups: document.getElementById('tpl-groups').value.split(',').map(s=>s.trim()).filter(Boolean),
+    copilot_policy: document.getElementById('tpl-copilot').value,
+    active: true,
+    presets: [{ name: 'standard-4cpu', default: true, parameters: { CPU: '4', RAM: '8Gi' } }, { name: 'large-16cpu', parameters: { CPU: '16', RAM: '32Gi' } }]
+  };
+  const r = await fetch('/api/lifecycle/v1/templates/publish', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  document.getElementById('tpl-msg').textContent = r.ok ? `Published ${body.template_name}@${body.version} as active!` : `HTTP ${r.status}`;
+  await refreshAll();
+}
+
+async function saveQuota() {
+  const body = {
+    entra_group: document.getElementById('q-group').value,
+    max_workspaces: Number(document.getElementById('q-ws').value),
+    max_cpu: Number(document.getElementById('q-cpu').value),
+    max_memory_gib: Number(document.getElementById('q-cpu').value) * 2,
+    max_storage_gib: Number(document.getElementById('q-stor').value)
+  };
+  await fetch('/api/lifecycle/v1/quotas', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  await refreshAll();
+}
+
+async function testNotify() {
+  const r = await fetch('/api/lifecycle/v1/notifications/test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ title: 'Console Test', message: 'Triggered from Eclipse Che Enterprise Console' }) });
+  document.getElementById('notify-msg').textContent = r.ok ? 'Notification delivered via che-lifecycle-controller (/v1/notifications/test)!' : 'Failed';
+}
+
+function openShareModal() { document.getElementById('share-modal').classList.add('open'); }
+function closeShareModal() { document.getElementById('share-modal').classList.remove('open'); }
+async function submitShare() {
+  const body = {
+    id: document.getElementById('s-id').value, workspace: 'local-dev', namespace: 'local-che', owner_upn: 'user@localhost',
+    target_ip: '127.0.0.1', target_port: Number(document.getElementById('s-port').value),
+    visibility: document.getElementById('s-vis').value,
+    allowed_entra_groups: document.getElementById('s-groups').value.split(',').map(s=>s.trim()).filter(Boolean)
+  };
+  const r = await fetch('/api/lifecycle/v1/shares', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  if (r.ok) { document.getElementById('share-msg').textContent = `Share "${body.id}" live at /share/${body.id}/`; await refreshAll(); }
+}
+
+async function openLogs() {
+  document.getElementById('log-drawer').classList.add('open');
+  const logs = await getJSON('/api/lifecycle/v1/builds/logs?workspace=local-dev', []);
+  document.getElementById('logs-pre').textContent = logs.map(e => `${e.timestamp} [${e.stage}/${e.level}] ${e.message}`).join('\n');
+}
+function closeLogs() { document.getElementById('log-drawer').classList.remove('open'); }
+
+refreshAll();
+</script>
+</body>
+</html>
