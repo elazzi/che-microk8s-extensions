@@ -7,10 +7,13 @@ package portshare
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -54,10 +57,53 @@ type Identity struct {
 // Manager stores active ShareGrants and serves both the management API (/v1/shares)
 // and the ACL-enforcing reverse proxy (/share/<id>/...).
 type Manager struct {
-	mu     sync.RWMutex
-	grants map[string]*ShareGrant
-	audit  audit.Recorder
-	clock  func() time.Time
+	mu        sync.RWMutex
+	grants    map[string]*ShareGrant
+	stateFile string
+	audit     audit.Recorder
+	clock     func() time.Time
+}
+
+// SetStateFile loads any persisted share grants from path and writes future changes atomically.
+func (m *Manager) SetStateFile(path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stateFile = strings.TrimSpace(path)
+	if m.stateFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(m.stateFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var grants map[string]*ShareGrant
+	if err := json.Unmarshal(raw, &grants); err != nil {
+		return fmt.Errorf("decode shares state %q: %w", m.stateFile, err)
+	}
+	if grants != nil {
+		m.grants = grants
+	}
+	return nil
+}
+
+func (m *Manager) persistLocked() {
+	if m.stateFile == "" {
+		return
+	}
+	if dir := filepath.Dir(m.stateFile); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o750)
+	}
+	raw, err := json.MarshalIndent(m.grants, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := m.stateFile + ".tmp"
+	if os.WriteFile(tmp, raw, 0o640) == nil {
+		_ = os.Rename(tmp, m.stateFile)
+	}
 }
 
 // NewManager creates a workspace port-sharing Manager.
@@ -102,6 +148,7 @@ func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
 	cp := cloneGrant(g)
 	m.mu.Lock()
 	m.grants[cp.ID] = &cp
+	m.persistLocked()
 	m.mu.Unlock()
 
 	if m.audit != nil {
@@ -131,6 +178,7 @@ func (m *Manager) Delete(id string) bool {
 		return false
 	}
 	delete(m.grants, id)
+	m.persistLocked()
 	return true
 }
 

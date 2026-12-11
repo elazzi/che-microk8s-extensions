@@ -4,8 +4,11 @@ package templates
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -41,10 +44,62 @@ type TemplateVersion struct {
 // Registry manages immutable DevWorkspaceTemplate versions, active promotion,
 // preset resolution, and outdated-workspace checks.
 type Registry struct {
-	mu       sync.RWMutex
-	versions map[string]map[string]*TemplateVersion // templateName -> version -> record
-	active   map[string]string                      // templateName -> active version
-	clock    func() time.Time
+	mu        sync.RWMutex
+	versions  map[string]map[string]*TemplateVersion // templateName -> version -> record
+	active    map[string]string                      // templateName -> active version
+	stateFile string
+	clock     func() time.Time
+}
+
+// SetStateFile loads any persisted template versions from path and persists future mutations atomically.
+func (r *Registry) SetStateFile(path string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stateFile = strings.TrimSpace(path)
+	if r.stateFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(r.stateFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var snap struct {
+		Versions map[string]map[string]*TemplateVersion `json:"versions"`
+		Active   map[string]string                      `json:"active"`
+	}
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return fmt.Errorf("decode templates state %q: %w", r.stateFile, err)
+	}
+	if snap.Versions != nil {
+		r.versions = snap.Versions
+	}
+	if snap.Active != nil {
+		r.active = snap.Active
+	}
+	return nil
+}
+
+func (r *Registry) persistLocked() {
+	if r.stateFile == "" {
+		return
+	}
+	if dir := filepath.Dir(r.stateFile); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o750)
+	}
+	raw, err := json.MarshalIndent(map[string]any{
+		"versions": r.versions,
+		"active":   r.active,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := r.stateFile + ".tmp"
+	if os.WriteFile(tmp, raw, 0o640) == nil {
+		_ = os.Rename(tmp, r.stateFile)
+	}
 }
 
 // NewRegistry creates an empty TemplateVersion Registry.
@@ -93,6 +148,7 @@ func (r *Registry) Publish(tv TemplateVersion) (*TemplateVersion, error) {
 		r.active[name] = ver
 	}
 	r.versions[name][ver] = &copyTV
+	r.persistLocked()
 	out := cloneTV(copyTV)
 	return &out, nil
 }
@@ -114,6 +170,7 @@ func (r *Registry) Promote(templateName, version string) (*TemplateVersion, erro
 	}
 	vers[version].Active = true
 	r.active[templateName] = version
+	r.persistLocked()
 	out := cloneTV(*vers[version])
 	return &out, nil
 }
