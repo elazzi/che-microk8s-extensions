@@ -281,6 +281,19 @@ verify_all() {
   "${BIN_DIR}/che-ssh-auth" insights --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}"
   test -f "${STORAGE_DIR}/state/insights.json"
   echo "  Verified persistent insights state: ${STORAGE_DIR}/state/insights.json"
+
+  echo "[10] Entra ID SCIM 2.0 Provisioning & GitHub Enterprise External Auth Broker (v0.8.0):"
+  curl -fsS -X POST "http://127.0.0.1:${LIFECYCLE_PORT}/scim/v2/Users" -H "Content-Type: application/scim+json" \
+    -d '{"userName":"'"${LOCAL_USER}"'","displayName":"Local Dev","active":true}' >/dev/null
+  curl -fsS -X POST "http://127.0.0.1:${LIFECYCLE_PORT}/scim/v2/Groups" -H "Content-Type: application/scim+json" \
+    -d '{"displayName":"local-devs","members":[{"value":"usr-1","display":"Local Dev"}]}' >/dev/null
+  test -f "${STORAGE_DIR}/state/scim.json"
+  curl -fsS -X POST "http://127.0.0.1:${LIFECYCLE_PORT}/v1/extauth/tokens" -H "Content-Type: application/json" \
+    -d '{"user_upn":"'"${LOCAL_USER}"'","host":"corp.ghe.com","token":"ghu_local_enterprise"}' >/dev/null
+  ghe_code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${LIFECYCLE_PORT}/v1/extauth/git-credential?user=${LOCAL_USER}&host=corp.ghe.com")"
+  pub_code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${LIFECYCLE_PORT}/v1/extauth/git-credential?user=${LOCAL_USER}&host=github.com")"
+  echo "  SCIM state persisted (scim.json); External Git Auth: corp.ghe.com=${ghe_code} (expect 200), github.com=${pub_code} (expect 403)"
+  test "${ghe_code}" = "200" && test "${pub_code}" = "403"
   echo "=== ALL LOCAL DEPLOYMENT CHECKS PASSED ==="
 }
 

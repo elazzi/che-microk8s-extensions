@@ -3,8 +3,8 @@ apiVersion: v2
 name: che-microk8s-extensions
 description: Clean-room EPL-2.0 Eclipse Che extensions for Ubuntu MicroK8s (routable IPv4 native SSH, Entra ID group template RBAC, Dell PowerStore CSI, GitHub Copilot Enterprise-only AI RBAC)
 type: application
-version: 0.7.0
-appVersion: "0.7.0"
+version: 0.8.0
+appVersion: "0.8.0"
 home: https://github.com/elazzi/che-microk8s-extensions
 sources:
   - https://github.com/elazzi/che-microk8s-extensions

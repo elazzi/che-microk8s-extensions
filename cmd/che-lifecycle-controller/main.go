@@ -16,6 +16,7 @@ import (
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
 	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
+	"github.com/elazzi/che-microk8s-extensions/pkg/extauth"
 	"github.com/elazzi/che-microk8s-extensions/pkg/insights"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
 	"github.com/elazzi/che-microk8s-extensions/pkg/mcpserver"
@@ -23,6 +24,7 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/portshare"
 	"github.com/elazzi/che-microk8s-extensions/pkg/prebuild"
 	"github.com/elazzi/che-microk8s-extensions/pkg/quotas"
+	"github.com/elazzi/che-microk8s-extensions/pkg/scim"
 	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
 )
 
@@ -35,6 +37,7 @@ func main() {
 		auditFile          = flag.String("audit-file", os.Getenv("AUDIT_LOG_FILE"), "Path to append-only JSONL SIEM audit log file")
 		stateDir           = flag.String("state-dir", os.Getenv("LIFECYCLE_STATE_DIR"), "Optional directory for persistent templates.json, shares.json, and quotas.json across restarts")
 		notifyWebhookURL   = flag.String("notify-webhook-url", os.Getenv("NOTIFY_WEBHOOK_URL"), "Optional webhook URL (Teams/Slack/generic) for lifecycle and security notifications")
+		scimBearerToken    = flag.String("scim-token", os.Getenv("SCIM_BEARER_TOKEN"), "Optional bearer token protecting Azure Entra ID /scim/v2/* provisioning endpoints")
 		schedulesFile      = flag.String("schedules-file", os.Getenv("LIFECYCLE_SCHEDULES_FILE"), "Optional YAML file defining cron autostart schedules")
 		kubeAPIURL         = flag.String("kube-api-url", os.Getenv("KUBE_API_URL"), "Optional explicit Kubernetes API server URL (defaults to in-cluster ServiceAccount config)")
 		kubeBearerToken    = flag.String("kube-token", os.Getenv("KUBE_BEARER_TOKEN"), "Optional bearer token when --kube-api-url is specified")
@@ -98,6 +101,15 @@ func main() {
 	quotaMgr := quotas.NewManager(quotas.GroupQuota{})
 	notifier := notify.NewDispatcher(*notifyWebhookURL, nil)
 	insightStore := insights.NewStore(nil)
+	scimStore := scim.NewStore(*scimBearerToken, func(userName string) {
+		_ = auditLogger.Record(audit.Event{
+			Action:  "scim.user.deprovisioned",
+			Actor:   userName,
+			Outcome: "allowed",
+			Reason:  "Entra ID SCIM deactivated user",
+		})
+	})
+	gitAuth := extauth.NewBroker(nil, true, nil)
 	if *stateDir != "" {
 		if err := templateReg.SetStateFile(filepath.Join(*stateDir, "templates.json")); err != nil {
 			log.Fatalf("load template registry state: %v", err)
@@ -111,9 +123,12 @@ func main() {
 		if err := insightStore.SetStateFile(filepath.Join(*stateDir, "insights.json")); err != nil {
 			log.Fatalf("load insights state: %v", err)
 		}
+		if err := scimStore.SetStateFile(filepath.Join(*stateDir, "scim.json")); err != nil {
+			log.Fatalf("load scim state: %v", err)
+		}
 	}
-	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.7.0")
-	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, auditLogger)
+	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.8.0")
+	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, scimStore, auditLogger)
 
 	rootMux := http.NewServeMux()
 	rootMux.Handle("/v1/prebuilds", prebuildPool.HTTPHandler())
@@ -127,6 +142,8 @@ func main() {
 	rootMux.Handle("/v1/quotas/", quotaMgr.HTTPHandler())
 	rootMux.Handle("/v1/notifications/", notifier.HTTPHandler())
 	rootMux.Handle("/v1/insights/", insightStore.HTTPHandler())
+	rootMux.Handle("/scim/v2/", scimStore.HTTPHandler())
+	rootMux.Handle("/v1/extauth/", gitAuth.HTTPHandler())
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 
@@ -166,6 +183,7 @@ func registerMCPTools(
 	buildLogs *buildlog.Store,
 	quotaMgr *quotas.Manager,
 	insightStore *insights.Store,
+	scimStore *scim.Store,
 	auditLog *audit.Logger,
 ) {
 	srv.RegisterTool(mcpserver.ToolDefinition{
@@ -240,6 +258,14 @@ func registerMCPTools(
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 	}, func(_ context.Context, _ map[string]any) (any, error) {
 		return insightStore.Summarize(), nil
+	})
+
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_scim_groups",
+		Description: "List Azure Entra ID security groups synchronized via SCIM 2.0.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(_ context.Context, _ map[string]any) (any, error) {
+		return scimStore.ListGroups(), nil
 	})
 
 	srv.RegisterTool(mcpserver.ToolDefinition{
