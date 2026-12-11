@@ -16,6 +16,7 @@ import (
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
 	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
+	"github.com/elazzi/che-microk8s-extensions/pkg/insights"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
 	"github.com/elazzi/che-microk8s-extensions/pkg/mcpserver"
 	"github.com/elazzi/che-microk8s-extensions/pkg/notify"
@@ -96,6 +97,7 @@ func main() {
 	buildLogs := buildlog.NewStore(500, nil)
 	quotaMgr := quotas.NewManager(quotas.GroupQuota{})
 	notifier := notify.NewDispatcher(*notifyWebhookURL, nil)
+	insightStore := insights.NewStore(nil)
 	if *stateDir != "" {
 		if err := templateReg.SetStateFile(filepath.Join(*stateDir, "templates.json")); err != nil {
 			log.Fatalf("load template registry state: %v", err)
@@ -106,9 +108,12 @@ func main() {
 		if err := quotaMgr.SetStateFile(filepath.Join(*stateDir, "quotas.json")); err != nil {
 			log.Fatalf("load quotas state: %v", err)
 		}
+		if err := insightStore.SetStateFile(filepath.Join(*stateDir, "insights.json")); err != nil {
+			log.Fatalf("load insights state: %v", err)
+		}
 	}
-	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.6.0")
-	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, auditLogger)
+	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.7.0")
+	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, auditLogger)
 
 	rootMux := http.NewServeMux()
 	rootMux.Handle("/v1/prebuilds", prebuildPool.HTTPHandler())
@@ -121,6 +126,7 @@ func main() {
 	rootMux.Handle("/v1/quotas", quotaMgr.HTTPHandler())
 	rootMux.Handle("/v1/quotas/", quotaMgr.HTTPHandler())
 	rootMux.Handle("/v1/notifications/", notifier.HTTPHandler())
+	rootMux.Handle("/v1/insights/", insightStore.HTTPHandler())
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 
@@ -159,6 +165,7 @@ func registerMCPTools(
 	shares *portshare.Manager,
 	buildLogs *buildlog.Store,
 	quotaMgr *quotas.Manager,
+	insightStore *insights.Store,
 	auditLog *audit.Logger,
 ) {
 	srv.RegisterTool(mcpserver.ToolDefinition{
@@ -225,6 +232,14 @@ func registerMCPTools(
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 	}, func(_ context.Context, _ map[string]any) (any, error) {
 		return quotaMgr.ListQuotas(), nil
+	})
+
+	srv.RegisterTool(mcpserver.ToolDefinition{
+		Name:        "che_usage_insights",
+		Description: "Return deployment-wide FinOps analytics: active users, Windows VS Code vs browser sessions, Copilot Enterprise usage, and PowerStore prebuild hits.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(_ context.Context, _ map[string]any) (any, error) {
+		return insightStore.Summarize(), nil
 	})
 
 	srv.RegisterTool(mcpserver.ToolDefinition{

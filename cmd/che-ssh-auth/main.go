@@ -60,6 +60,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runQuotas(args[1:], stdout, stderr)
 	case "notify":
 		return runNotify(args[1:], stdout, stderr)
+	case "insights":
+		return runInsights(args[1:], stdout, stderr)
 	case "ssh":
 		return runSSH(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
@@ -86,6 +88,7 @@ Subcommands:
   shares        Manage workspace port/app shares with Entra ID ACLs (list, create, delete)
   quotas        Manage per-Entra-group workspace/CPU/RAM/PowerStore storage quotas (list, set)
   notify        Test and inspect lifecycle/security notifications (test)
+  insights      Display deployment usage, Copilot Enterprise utilization, and PowerStore prebuild insights
   logs          Fetch workspace build and startup-script logs from che-lifecycle-controller`)
 }
 
