@@ -11,7 +11,9 @@ import (
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
+	"github.com/elazzi/che-microk8s-extensions/pkg/notify"
 	"github.com/elazzi/che-microk8s-extensions/pkg/portshare"
+	"github.com/elazzi/che-microk8s-extensions/pkg/quotas"
 	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
 )
 
@@ -28,6 +30,8 @@ func TestCLI_ControlPlaneTemplatesSharesListAndLogs(t *testing.T) {
 	tplReg := templates.NewRegistry(nil)
 	shares := portshare.NewManager(nil, nil)
 	logs := buildlog.NewStore(100, nil)
+	quotaMgr := quotas.NewManager(quotas.GroupQuota{})
+	notifier := notify.NewDispatcher("", nil)
 	_, _ = logs.Append(buildlog.Entry{Workspace: "ws-java", Stage: "prebuild", Message: "PowerStore thin clone ready"})
 
 	mux := http.NewServeMux()
@@ -35,6 +39,8 @@ func TestCLI_ControlPlaneTemplatesSharesListAndLogs(t *testing.T) {
 	mux.Handle("/v1/templates/", tplReg.HTTPHandler())
 	mux.Handle("/v1/shares", shares.HTTPHandler())
 	mux.Handle("/v1/builds/", logs.HTTPHandler())
+	mux.Handle("/v1/quotas", quotaMgr.HTTPHandler())
+	mux.Handle("/v1/notifications/", notifier.HTTPHandler())
 	mux.Handle("/", ctrl.HTTPHandler())
 
 	srv := httptest.NewServer(mux)
@@ -85,5 +91,22 @@ func TestCLI_ControlPlaneTemplatesSharesListAndLogs(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "PowerStore thin clone ready") {
 		t.Fatalf("unexpected logs output:\n%s", out.String())
+	}
+
+	// 5. quotas set/list + notify test
+	out.Reset()
+	if err := run([]string{"quotas", "set", "--lifecycle-url", srv.URL, "--group", "grp-backend", "--max-workspaces", "4", "--max-cpu", "32"}, &out, &errBuf); err != nil {
+		t.Fatalf("quotas set failed: %v", err)
+	}
+	out.Reset()
+	if err := run([]string{"quotas", "list", "--lifecycle-url", srv.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("quotas list failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "grp-backend") || !strings.Contains(out.String(), "32") {
+		t.Fatalf("unexpected quotas list:\n%s", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"notify", "test", "--lifecycle-url", srv.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("notify test failed: %v", err)
 	}
 }

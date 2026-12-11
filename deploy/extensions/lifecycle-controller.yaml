@@ -55,6 +55,10 @@ spec:
               value: "30s"
             - name: AUDIT_LOG_FILE
               value: "/var/log/che-audit/audit.jsonl"
+            - name: LIFECYCLE_STATE_DIR
+              value: "/var/lib/che-lifecycle"
+            - name: NOTIFY_WEBHOOK_URL
+              value: ""
           ports:
             - name: http
               containerPort: 8090
@@ -87,12 +91,33 @@ spec:
           volumeMounts:
             - name: audit-logs
               mountPath: /var/log/che-audit
+            - name: state-data
+              mountPath: /var/lib/che-lifecycle
       volumes:
         # In production, replace emptyDir with a PowerStore PVC or ship stdout
         # JSONL directly to Fluent Bit / Vector / SIEM.
         - name: audit-logs
           emptyDir:
             sizeLimit: 1Gi
+        - name: state-data
+          persistentVolumeClaim:
+            claimName: che-lifecycle-state
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: che-lifecycle-state
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: powerstore-ext4
+  resources:
+    requests:
+      storage: 2Gi
 ---
 apiVersion: v1
 kind: Service

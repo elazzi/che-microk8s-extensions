@@ -267,6 +267,13 @@ verify_all() {
   "${BIN_DIR}/che-ssh-auth" logs --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}" --workspace "${WORKSPACE_NAME}"
   test -f "${STORAGE_DIR}/state/templates.json" && test -f "${STORAGE_DIR}/state/shares.json"
   echo "  Verified persistent state files: ${STORAGE_DIR}/state/{templates.json,shares.json}"
+
+  echo "[8] Entra Group Quotas & Notification Dispatcher (v0.6.0):"
+  "${BIN_DIR}/che-ssh-auth" quotas set --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}" --group local-devs --max-workspaces 3 --max-cpu 16 --max-memory-gib 32 --max-storage-gib 100
+  "${BIN_DIR}/che-ssh-auth" quotas list --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}"
+  "${BIN_DIR}/che-ssh-auth" notify test --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}"
+  test -f "${STORAGE_DIR}/state/quotas.json"
+  echo "  Verified persistent quota state: ${STORAGE_DIR}/state/quotas.json"
   echo "=== ALL LOCAL DEPLOYMENT CHECKS PASSED ==="
 }
 
