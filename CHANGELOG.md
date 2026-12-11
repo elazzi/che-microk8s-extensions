@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.0 (2026-12-12)
+
+Full Coder-Enterprise-style Developer Console (`cmd/che-console`):
+
+- **Clean-Room EPL-2.0 Enterprise Developer Console (`cmd/che-console`):**
+  - Single-binary embedded dark-slate SPA + reverse proxy (`che-console`, ~8 MiB RAM) covering all 5 top-level Coder Enterprise views backed live by `che-lifecycle-controller` and `che-agent`:
+    1. **Workspaces:** live CPU/RAM/Load telemetry pills, Outdated Template Version banner, `Open in Windows VS Code` (primary) + `Open in Browser`, interactive **Port Share Modal** (`POST /v1/shares`), and **Build Log Drawer** (`/v1/builds/logs` + SSE).
+    2. **Templates & Presets:** immutable version publish/promote UI with curated preset chips (`standard-4cpu`, `large-16cpu`).
+    3. **Deployment Insights & MCP:** FinOps KPIs, adoption progress bars, `.vscode/mcp.json` snippet, and live listing of all **10 MCP tools**.
+    4. **SIEM Audit Explorer:** live filterable audit log stream (`/v1/audit`).
+    5. **Entra Quotas, Notifications & SCIM 2.0:** inline Entra group quota editor, live notification tester, and SCIM 2.0 Users & Groups tables.
+
 ## v0.8.0 (2026-12-11)
 
 Azure Entra ID SCIM 2.0 automatic user/group provisioning and GitHub Enterprise-only external Git credential brokering:

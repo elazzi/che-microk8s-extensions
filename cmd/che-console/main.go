@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: EPL-2.0
+
+// Command che-console serves a clean-room EPL-2.0 Coder-Enterprise-style developer
+// console SPA backed live by che-lifecycle-controller and che-agent APIs.
+package main
+
+import (
+	"embed"
+	"flag"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+//go:embed ui/index.html
+var uiFS embed.FS
+
+func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string) http.Handler {
+	mux := http.NewServeMux()
+
+	if u, err := url.Parse(strings.TrimRight(lifecycleURL, "/")); err == nil && u.Host != "" {
+		lp := httputil.NewSingleHostReverseProxy(u)
+		mux.Handle("/api/lifecycle/", http.StripPrefix("/api/lifecycle", lp))
+	}
+	if u, err := url.Parse(strings.TrimRight(agentURL, "/")); err == nil && u.Host != "" {
+		ap := httputil.NewSingleHostReverseProxy(u)
+		mux.Handle("/api/agent/", http.StripPrefix("/api/agent", ap))
+	}
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok","component":"che-console"}`)
+	})
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := uiFS.ReadFile("ui/index.html")
+		if err != nil {
+			http.Error(w, "ui missing", http.StatusInternalServerError)
+			return
+		}
+		html := string(raw)
+		html = strings.ReplaceAll(html, "__VSCODE_WEB_URL__", vscodeWebURL)
+		html = strings.ReplaceAll(html, "__VSCODE_SSH_URI__", vscodeSSHURI)
+		html = strings.ReplaceAll(html, "__MCP_PUBLIC_URL__", strings.TrimRight(lifecycleURL, "/")+"/mcp")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, html)
+	})
+	return mux
+}
+
+func envOr(k, fb string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return fb
+}
+
+func main() {
+	addr := flag.String("addr", envOr("CHE_CONSOLE_ADDR", "127.0.0.1:18088"), "HTTP listen address")
+	lifecycleURL := flag.String("lifecycle-url", envOr("CHE_LIFECYCLE_URL", "http://127.0.0.1:18090"), "che-lifecycle-controller base URL")
+	agentURL := flag.String("agent-url", envOr("CHE_AGENT_URL", "http://127.0.0.1:13333"), "che-agent HTTP base URL")
+	vscodeWebURL := flag.String("vscode-web-url", envOr("CHE_VSCODE_WEB_URL", "http://127.0.0.1:13100/?folder=/home/user/Projects/elazzi-che/local-deploy/storage/workspaces/local-dev/projects"), "Browser VS Code Web URL")
+	vscodeSSHURI := flag.String("vscode-ssh-uri", envOr("CHE_VSCODE_SSH_URI", "vscode://vscode-remote/ssh-remote+che.local-dev/home/user/Projects/elazzi-che/local-deploy/storage/workspaces/local-dev/projects"), "Native Windows VS Code Remote-SSH URI")
+	flag.Parse()
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           newConsoleHandler(*lifecycleURL, *agentURL, *vscodeWebURL, *vscodeSSHURI),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Printf("che-console listening on %s (lifecycle=%s agent=%s)", *addr, *lifecycleURL, *agentURL)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatalf("che-console error: %v", err)
+	}
+}
