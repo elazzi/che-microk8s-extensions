@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.8.0 (2026-12-11)
+
+Azure Entra ID SCIM 2.0 automatic user/group provisioning and GitHub Enterprise-only external Git credential brokering:
+
+- **Azure Entra ID SCIM 2.0 Provisioning (`pkg/scim`):**
+  - Clean-room RFC 7643 / 7644 `/scim/v2/Users` & `/scim/v2/Groups` receiver with constant-time bearer token auth (`SCIM_BEARER_TOKEN`), automatic `scim.user.deprovisioned` SIEM audit hook on user deactivation/deletion, persistent `scim.json`, and MCP tool `che_scim_groups` (**10 MCP tools total**).
+- **GitHub Enterprise External Auth Credential Broker (`pkg/extauth`):**
+  - Short-lived workspace Git credential endpoint (`POST /v1/extauth/tokens`, `GET /v1/extauth/git-credential`) permitting `*.ghe.com` enterprise hosts and returning `HTTP 403` for personal `github.com`.
+- **Live Verification (`scripts/deploy-local.sh`):**
+  - Added Stage `[10]` proving live SCIM 2.0 user/group sync + `scim.json` persistence and GitHub Enterprise-only (`200` on `corp.ghe.com` vs `403` on `github.com`) credential brokering.
+
 ## v0.7.0 (2026-12-11)
 
 Deployment usage & FinOps analytics capstone completing the full Coder feature parity matrix for Ubuntu MicroK8s:
