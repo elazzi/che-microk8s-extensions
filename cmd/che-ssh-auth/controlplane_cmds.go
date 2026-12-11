@@ -453,6 +453,44 @@ func runNotify(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// runInsights implements `che-ssh-auth insights` (parity with Coder Deployment Insights).
+func runInsights(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("insights", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	lifecycleURL := fs.String("lifecycle-url", "", "che-lifecycle-controller base URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	base, err := lifecycleBaseURL(*lifecycleURL)
+	if err != nil {
+		return err
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(base + "/v1/insights/summary")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var sum struct {
+		TotalSamples        int     `json:"total_samples"`
+		UniqueActiveUsers   int     `json:"unique_active_users"`
+		TotalActiveMinutes  float64 `json:"total_active_minutes"`
+		WindowsVSCodeShares int     `json:"windows_vscode_sessions"`
+		BrowserCheCodeCount int     `json:"browser_che_code_sessions"`
+		CopilotSessions     int     `json:"copilot_enterprise_sessions"`
+		PrebuildHits        int     `json:"powerstore_prebuild_hits"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&sum); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Deployment Insights (samples=%d, unique_users=%d, active_minutes=%.1f)\n",
+		sum.TotalSamples, sum.UniqueActiveUsers, sum.TotalActiveMinutes)
+	fmt.Fprintf(stdout, "  IDE Mix:   windows-vscode-ssh=%d, browser-che-code=%d\n",
+		sum.WindowsVSCodeShares, sum.BrowserCheCodeCount)
+	fmt.Fprintf(stdout, "  Enterprise: copilot_sessions=%d, powerstore_prebuild_hits=%d\n",
+		sum.CopilotSessions, sum.PrebuildHits)
+	return nil
+}
+
 // runSSH implements `che-ssh-auth ssh <workspace> [-- command...]` (parity with `coder ssh`).
 func runSSH(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("ssh", flag.ContinueOnError)

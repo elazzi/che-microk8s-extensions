@@ -274,6 +274,13 @@ verify_all() {
   "${BIN_DIR}/che-ssh-auth" notify test --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}"
   test -f "${STORAGE_DIR}/state/quotas.json"
   echo "  Verified persistent quota state: ${STORAGE_DIR}/state/quotas.json"
+
+  echo "[9] Deployment Usage & FinOps Insights (v0.7.0):"
+  curl -fsS -X POST "http://127.0.0.1:${LIFECYCLE_PORT}/v1/insights/record" -H "Content-Type: application/json" \
+    -d '{"user_upn":"'"${LOCAL_USER}"'","template_name":"local-dev-copilot","workspace":"'"${WORKSPACE_NAME}"'","ide":"windows-vscode-ssh","copilot_enabled":true,"prebuild_used":true,"active_minutes":25}' >/dev/null
+  "${BIN_DIR}/che-ssh-auth" insights --lifecycle-url "http://127.0.0.1:${LIFECYCLE_PORT}"
+  test -f "${STORAGE_DIR}/state/insights.json"
+  echo "  Verified persistent insights state: ${STORAGE_DIR}/state/insights.json"
   echo "=== ALL LOCAL DEPLOYMENT CHECKS PASSED ==="
 }
 

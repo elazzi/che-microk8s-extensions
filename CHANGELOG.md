@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.7.0 (2026-12-11)
+
+Deployment usage & FinOps analytics capstone completing the full Coder feature parity matrix for Ubuntu MicroK8s:
+
+- **Deployment Usage & FinOps Insights (`pkg/insights`):**
+  - Clean-room analytics store tracking active users, active minutes, Windows VS Code SSH vs browser `che-code` IDE mix, GitHub Copilot Enterprise sessions, and Dell PowerStore prebuild hits (`POST /v1/insights/record`, `GET /v1/insights/summary`, persistent `insights.json`, plus MCP tool `che_usage_insights` — **9 live MCP tools total**).
+- **CLI Parity (`cmd/che-ssh-auth`):**
+  - Added `che-ssh-auth insights --lifecycle-url <url>` (12-subcommand unified CLI for Linux and Windows `.exe`).
+- **Live Verification (`scripts/deploy-local.sh`):**
+  - Added Stage `[9]` verifying live insights recording, CLI reporting, and `insights.json` persistence on disk.
+
 ## v0.6.0 (2026-12-11)
 
 Enterprise Entra ID multi-tenant quotas, webhook/Teams/Slack notifications, and PowerStore PVC persistence for control-plane state:
