@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.0 (2026-12-11)
+
+Enterprise Entra ID multi-tenant quotas, webhook/Teams/Slack notifications, and PowerStore PVC persistence for control-plane state:
+
+- **Per-Entra-Group Workspace & Resource Quotas (`pkg/quotas`):**
+  - Clean-room enforcement of `max_workspaces`, `max_cpu`, `max_memory_gib`, and `max_storage_gib` (Dell PowerStore PVC GiB) per Azure Entra ID group (`GET/POST /v1/quotas`, `POST /v1/quotas/check`, persistent `quotas.json`, plus MCP tool `che_quota_status` — 8 MCP tools total).
+- **Enterprise Notification Engine (`pkg/notify`):**
+  - Clean-room Webhook / Microsoft Teams / Slack JSON notification dispatcher (`NOTIFY_WEBHOOK_URL`, `POST /v1/notifications/test`, `GET /v1/notifications/history`).
+- **CLI Parity (`cmd/che-ssh-auth` — Windows `.exe` & Linux):**
+  - Added `che-ssh-auth quotas <list|set>` and `che-ssh-auth notify test`.
+- **MicroK8s Production Persistence (`deploy/extensions/lifecycle-controller.yaml`):**
+  - Added `powerstore-ext4` `PersistentVolumeClaim` (`che-lifecycle-state`, 2Gi) mounted at `LIFECYCLE_STATE_DIR=/var/lib/che-lifecycle` for `templates.json`, `shares.json`, and `quotas.json`.
+
 ## v0.5.0 (2026-12-11)
 
 Persistent control-plane state, live build log streaming, full single-CLI parity, and dashboard parity helpers:

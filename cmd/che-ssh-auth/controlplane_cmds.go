@@ -340,6 +340,119 @@ func runLogs(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// runQuotas implements `che-ssh-auth quotas <list|set>`.
+func runQuotas(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("quotas subcommand required (list, set)")
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("quotas list", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		lifecycleURL := fs.String("lifecycle-url", "", "che-lifecycle-controller base URL")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		base, err := lifecycleBaseURL(*lifecycleURL)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Get(base + "/v1/quotas")
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		var list []struct {
+			EntraGroup    string `json:"entra_group"`
+			MaxWorkspaces int    `json:"max_workspaces"`
+			MaxCPU        int    `json:"max_cpu"`
+			MaxMemoryGiB  int    `json:"max_memory_gib"`
+			MaxStorageGiB int    `json:"max_storage_gib"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "%-24s %-10s %-8s %-10s %s\n", "ENTRA_GROUP", "MAX_WS", "MAX_CPU", "MAX_RAM", "MAX_POWERSTORE")
+		for _, q := range list {
+			fmt.Fprintf(stdout, "%-24s %-10d %-8d %-10s %dGi\n",
+				q.EntraGroup, q.MaxWorkspaces, q.MaxCPU, fmt.Sprintf("%dGi", q.MaxMemoryGiB), q.MaxStorageGiB)
+		}
+		return nil
+
+	case "set":
+		fs := flag.NewFlagSet("quotas set", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		lifecycleURL := fs.String("lifecycle-url", "", "che-lifecycle-controller base URL")
+		group := fs.String("group", "", "Azure Entra ID group name or object ID")
+		maxWS := fs.Int("max-workspaces", 3, "Max running workspaces per user")
+		maxCPU := fs.Int("max-cpu", 16, "Max vCPU per user")
+		maxMem := fs.Int("max-memory-gib", 32, "Max RAM GiB per user")
+		maxStorage := fs.Int("max-storage-gib", 100, "Max PowerStore PVC GiB per user")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		base, err := lifecycleBaseURL(*lifecycleURL)
+		if err != nil {
+			return err
+		}
+		body, _ := json.Marshal(map[string]any{
+			"entra_group":     strings.TrimSpace(*group),
+			"max_workspaces":  *maxWS,
+			"max_cpu":         *maxCPU,
+			"max_memory_gib":  *maxMem,
+			"max_storage_gib": *maxStorage,
+		})
+		resp, err := client.Post(base+"/v1/quotas", "application/json", bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+			return fmt.Errorf("set quota failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		fmt.Fprintf(stdout, "Updated quota for %s (ws=%d cpu=%d ram=%dGi storage=%dGi)\n", *group, *maxWS, *maxCPU, *maxMem, *maxStorage)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown quotas subcommand %q (expected list, set)", args[0])
+	}
+}
+
+// runNotify implements `che-ssh-auth notify test`.
+func runNotify(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] != "test" {
+		return errors.New("notify subcommand required (test)")
+	}
+	fs := flag.NewFlagSet("notify test", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	lifecycleURL := fs.String("lifecycle-url", "", "che-lifecycle-controller base URL")
+	title := fs.String("title", "CLI Notification Test", "Notification title")
+	message := fs.String("message", "Test event triggered from che-ssh-auth", "Notification message")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	base, err := lifecycleBaseURL(*lifecycleURL)
+	if err != nil {
+		return err
+	}
+	body, _ := json.Marshal(map[string]string{
+		"title":   *title,
+		"message": *message,
+	})
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(base+"/v1/notifications/test", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("notify test failed (HTTP %d)", resp.StatusCode)
+	}
+	fmt.Fprintln(stdout, "Notification delivered")
+	return nil
+}
+
 // runSSH implements `che-ssh-auth ssh <workspace> [-- command...]` (parity with `coder ssh`).
 func runSSH(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("ssh", flag.ContinueOnError)

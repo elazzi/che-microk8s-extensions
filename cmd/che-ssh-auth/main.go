@@ -56,6 +56,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runShares(args[1:], stdout, stderr)
 	case "logs":
 		return runLogs(args[1:], stdout, stderr)
+	case "quotas":
+		return runQuotas(args[1:], stdout, stderr)
+	case "notify":
+		return runNotify(args[1:], stdout, stderr)
 	case "ssh":
 		return runSSH(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
@@ -80,6 +84,8 @@ Subcommands:
   list          List tracked workspaces and their autostop/deadline state from che-lifecycle-controller
   templates     Manage immutable DevWorkspace templates and presets (list, push, promote)
   shares        Manage workspace port/app shares with Entra ID ACLs (list, create, delete)
+  quotas        Manage per-Entra-group workspace/CPU/RAM/PowerStore storage quotas (list, set)
+  notify        Test and inspect lifecycle/security notifications (test)
   logs          Fetch workspace build and startup-script logs from che-lifecycle-controller`)
 }
 
