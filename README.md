@@ -1,71 +1,63 @@
 <!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Eclipse Che Extensions for Ubuntu MicroK8s
+# Eclipse Che Enterprise Extensions for Ubuntu MicroK8s (`v1.6.0`)
 
-Clean-room, **Eclipse Public License 2.0 (EPL-2.0)** extensions and production deployment manifests tailoring **Eclipse Che** for an on-premises **Ubuntu MicroK8s** enterprise platform with:
+Clean-room, **Eclipse Public License 2.0 (EPL-2.0)** enterprise control plane, developer portal, SSH CA/relay, storage provisioner, and security policy suite extending **Eclipse Che** to full **Enterprise CDE** operational parity on **Ubuntu MicroK8s**—with zero AGPL dependencies:
 
-- **Direct Routable IPv4 Workspace Pods** (Calico BGP non-NAT IPPool, or optional Multus Macvlan + Whereabouts IPAM)
-- **Zero-Trust Workspace NetworkPolicies** (replacing Che's vanilla Kubernetes `allow-all` defaults)
-- **Dell PowerStore CSI Storage** (`per-workspace` RWO NVMe-TCP / iSCSI block PVCs + persistent `/home/user` + `VolumeSnapshot` thin clones)
-- **Azure Entra ID OIDC** (`kube-apiserver` group claims + Redis-backed `oauth2-proxy` session store to prevent 4 KB cookie overflow)
-- **Dual VS Code Experience** — **Browser (`che-code`)** AND **Native Windows VS Code (`Remote - SSH`)** sharing the same running MicroK8s workspace pod & PowerStore PVC with short-lived Entra ID OpenSSH certificates (zero `kubeconfig`, zero `PermitEmptyPasswords`)
-- **Entra ID Group-Scoped Template RBAC** (hard admission webhook + Dashboard catalog filtering)
-- **GitHub Copilot Enterprise-Only AI RBAC** (4-layer unbypassable enforcement: Entra ID SCIM/EMU -> Admission Webhook immutable pod label & BYO LLM key blocking -> Zero-Trust NetworkPolicy -> L7 `CONNECT` egress proxy + Windows Intune/GPO VS Code policy)
-- **Server-Side Activity Autostop & Compliance Audit Log** (tracking BOTH Native SSH and Browser `che-code` activity)
+- **Enterprise Developer & Admin Console (`che-console`)** — Fixed-sidebar enterprise portal (`v1.6.0`) with strict Admin vs. Developer role gating, white-label `/login`, TLS 1.3 support, template/preset wizard, quotas, groups, SAML/OIDC settings, and SIEM audit views.
+- **Dedicated Per-Workspace `ReadWriteOnce` Storage & Per-User Quotas** — Automatic per-user Kubernetes Namespace (`<user>-che`, `PodSecurity=restricted`), `ResourceQuota` (`user-storage-quota`), dedicated per-workspace RWO `PersistentVolumeClaim` (`ws-<name>-pvc` on **Dell PowerStore CSI** `powerstore-ext4` or `microk8s-hostpath`), isolated non-root `Pod` (`UID 10001`), retained storage quota while `Stopped` (`SuspendCompute`), and per-group + per-user quota overrides.
+- **Microsoft Entra ID OIDC (`PKCE S256`), SAML 2.0 SP, SCIM 2.0 & Enterprise Groups** — Full Authorization Code + RFC 7636 PKCE (`S256`) + RS256 JWKS (`oidc.enc`), zero-dependency SAML 2.0 SP (`saml.enc`, XMLDSig RSA-SHA256/SHA1, 5m `InResponseTo` replay guard), bearer-protected `/scim/v2/*` with instant active-session revocation, and idempotent IdP group-to-team sync.
+- **Short-Lived OpenSSH Certificates + High-Throughput Wildcard SSH Relay** — Entra ID OIDC JWT -> 8-hour Ed25519 SSH user certificates (`che-ssh-ca`), persistent per-workspace SSH host keys (`che-agent --host-key-file`), direct routable IPv4 SSH (Calico BGP / Multus) **and** token-authenticated wildcard SSH relay (`che.<workspace>` over `/v1/ssh-relay/<ws>` via `che-ssh-auth stdio`, tuned with `TCP_NODELAY` + `64 KiB` `sync.Pool` buffers at `~76 MiB/s`).
+- **Dual VS Code Experience with Owner-Gated Browser IDE Proxy** — One-click **Native Windows/Linux VS Code (`Remote - SSH`)** (`vscode://vscode-remote/ssh-remote+che.<ws>/...`) with full official GitHub Copilot Enterprise, plus **Browser VS Code** bound strictly to loopback and served through the authenticated, workspace-owner-checked `/ide/<workspace>/` HTTP + WebSocket proxy.
+- **4-Layer GitHub Copilot Enterprise-Only AI RBAC** — Default-deny `che-policy-webhook` (`--require-catalog-template=true`) + BYO AI key rejection + immutable `ai.che.eclipse.org/copilot-access` pod label & HMAC stamp + zero-trust `NetworkPolicy` + `che-copilot-egress-proxy` (`enterprise_domain_only`).
+- **Unified Lifecycle, Audit & 10 MCP Tools** — Idle autostop, cron autostart, `VolumeSnapshot` thin-clone prebuilds, port sharing, persistent build & SSH session logs, Prometheus `/metrics`, JSONL SIEM audit sink, and JSON-RPC 2.0 MCP endpoint (`/v1/mcp`).
+
+Read **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** for the one-page current-state contract (live-verified scope vs. physical SAN/BGP/Entra site gates) and **[AGENTS.md](AGENTS.md)** for architectural rules and engineering invariants.
 
 ---
 
 ## Ecosystem Repositories (`elazzi/*`)
 
-| Repository | Role | Branch / Notes |
+| Repository | Role | Status |
 | :--- | :--- | :--- |
-| **[elazzi/che-microk8s-extensions](https://github.com/elazzi/che-microk8s-extensions)** | 6 EPL-2.0 Go binaries (`che-agent`, `che-ssh-ca`, `che-ssh-auth`, `che-policy-webhook`, `che-copilot-egress-proxy`, `che-lifecycle-controller`), MicroK8s/Calico/PowerStore/Che manifests, Windows scripts | `main` (this repository) |
-| **[elazzi/che-dashboard](https://github.com/elazzi/che-dashboard)** | Entra ID group-filtered template catalog API, `CHE_AI_COPILOT_ENTERPRISE_ONLY` guard on AI config endpoints, one-click **"Open in Windows VS Code (Remote-SSH)"** workspace action | `feat/entra-group-templates-and-windows-vscode` |
-| **[elazzi/che-operator](https://github.com/elazzi/che-operator)** | Production `CheCluster` sample profile for Ubuntu MicroK8s + Dell PowerStore CSI + Azure Entra ID | `feat/microk8s-enterprise-profile` |
-| **[elazzi/devworkspace-operator](https://github.com/elazzi/devworkspace-operator)** | Core DevWorkspace reconciler (**zero code forks required** — integrates cleanly via `initContainers` and `controller.devfile.io/*` seams) | Upstream-compatible |
-| **[elazzi/che-code](https://github.com/elazzi/che-code)** | Browser VS Code (Code-OSS) editor serving `:3100` behind `che-gateway` and reporting activity ticks to `che-agent` (`127.0.0.1:3333/activity/tick`) | Upstream-compatible |
+| **[elazzi/che-microk8s-extensions](https://github.com/elazzi/che-microk8s-extensions)** | 9 clean-room `EPL-2.0` Go binaries (`cmd/*`), 25 library/E2E packages (`pkg/*`), Helm chart, Kustomize manifests, Windows scripts | `v1.6.0` (`main`) |
+| **[elazzi/che-dashboard](https://github.com/elazzi/che-dashboard)** | Entra ID group-filtered template catalog API, `CHE_AI_COPILOT_ENTERPRISE_ONLY` guard, Quotas/Insights/Port-Share/Build-Log views, **"Open in Windows VS Code"** deep-link | Merged (`main`) |
+| **[elazzi/che-operator](https://github.com/elazzi/che-operator)** | Production `CheCluster` sample profile for Ubuntu MicroK8s + Dell PowerStore CSI + Azure Entra ID (`config/samples/microk8s-enterprise/`) | Merged (`main`) |
+| **[elazzi/devworkspace-operator](https://github.com/elazzi/devworkspace-operator)** | Upstream DevWorkspace reconciler (zero code forks required — integrates via `initContainers` and `controller.devfile.io/*` seams) | Upstream-compatible |
+| **[elazzi/che](https://github.com/elazzi/che)** | Umbrella architecture & enterprise stack entrypoint (`MICROK8S_ENTERPRISE.md`) | `main` |
 
 ---
 
-## Architecture Overview
+## Architecture Overview (`v1.6.0`)
 
 ```mermaid
 flowchart TD
-    WinUser["Windows Developer (Native VS Code Remote-SSH + Browser)"]
-    Entra["Azure Entra ID (OIDC + Group OIDs + SCIM/EMU)"]
-    GHE["GitHub Copilot Enterprise (api.githubcopilot.com / *.ghe.com)"]
+    Dev["Developer Workstation\nNative VS Code Remote-SSH (che-ssh-auth) + Browser"]
+    IdP["Microsoft Entra ID / SAML 2.0 IdP\nOIDC PKCE S256 + SAML ACS + SCIM 2.0"]
+    GHE["GitHub Copilot Enterprise\napi.githubcopilot.com / *.ghe.com"]
 
-    subgraph MicroK8s["Ubuntu MicroK8s Cluster (Calico BGP Non-NAT Routable IPv4)"]
-        APISrv["MicroK8s kube-apiserver (Entra ID OIDC + groups claim)"]
-        CheGW["che-gateway (oauth2-proxy + Redis -> Traefik -> kube-rbac-proxy)"]
-        CheDash["elazzi/che-dashboard (Entra Group Templates + Open in Windows VS Code)"]
-        DWO["devworkspace-operator (Upstream)"]
+    subgraph MicroK8s["Ubuntu MicroK8s Cluster (Calico BGP Routable IPv4 / Private VPN)"]
+        Console["che-console (:18088 / TLS 1.3)\nPortal + OIDC/SAML + Owner-Gated /ide/<ws>/ Proxy"]
+        SSHCA["che-ssh-ca (:8080)\nOIDC JWT -> 8h Ed25519 SSH User Cert"]
+        LifeCtrl["che-lifecycle-controller (:18090)\nWorkspaces, K8s PVC Provisioner, Quotas,\nWildcard SSH Relay, SCIM, Groups, Audit, 10 MCP Tools"]
+        PolicyWH["che-policy-webhook (:8443)\nDefault-Deny Catalog RBAC + Copilot Label + BYO AI Block"]
+        CopilotProxy["che-copilot-egress-proxy (:3128)\nCopilot Enterprise-Only L7 CONNECT Proxy"]
+        PodSync["che-pod-sync\nRoutable IPv4 -> DevWorkspace + CoreDNS + Proxy Attribution"]
 
-        subgraph CheExt["che-extensions Namespace"]
-            PolicyWH["che-policy-webhook (:8443)\nEntra Group RBAC + Immutable Copilot Label"]
-            SSHCA["che-ssh-ca (:8080)\nEntra ID JWT -> 8h OpenSSH User Cert"]
-            LifeCtrl["che-lifecycle-controller (:8090)\nUnified SSH + Browser Autostop & Audit"]
-            CopilotProxy["che-copilot-egress-proxy (:3128)\nCopilot Enterprise-Only L7 CONNECT Proxy"]
-        end
-
-        subgraph UserNS["User Namespace (<username>-che) + Zero-Trust NetworkPolicy"]
-            WSPod["Workspace Pod (Routable IPv4, e.g. 10.220.42.17)\nche-code (:3100) + vscode-server + che-agent SSH (:2222)"]
-            PVC["Dell PowerStore CSI PVC (powerstore-ext4, 30Gi RWO)"]
+        subgraph UserNS["Per-User Namespace (<user>-che)\nPodSecurity=restricted + ResourceQuota (user-storage-quota) + Zero-Trust NetworkPolicy"]
+            WSPod["Isolated Non-Root Workspace Pod (UID 10001)\nche-agent SSH + Loopback Browser IDE (127.0.0.1:13100)"]
+            PVC["Dedicated Per-Workspace RWO PVC (ws-<name>-pvc)\npowerstore-ext4 / microk8s-hostpath (Retained on Stop)"]
         end
     end
 
-    WinUser -->|"1. HTTPS Browser"| CheGW
-    WinUser -->|"2. OIDC -> 8h SSH Cert"| SSHCA
-    WinUser -->|"3. Direct L3 IPv4 TCP/2222"| WSPod
-    CheGW <-->|"OIDC id_token"| Entra
-    SSHCA <-->|"Verify RS256 JWKS"| Entra
-    APISrv <-->|"Validate id_token"| Entra
-    CheDash -->|"Caller Bearer Token"| APISrv
-    APISrv -->|"Mutate/Validate DevWorkspace"| PolicyWH
-    DWO -->|"Reconcile Pod + PVC"| WSPod
+    Dev -->|"HTTPS Portal & /ide/<ws>/"| Console
+    Dev -->|"OIDC -> 8h SSH Cert"| SSHCA
+    Dev -->|"Direct IPv4 SSH or Relay (/v1/ssh-relay/<ws>)"| LifeCtrl
+    LifeCtrl -->|"Multiplexed SSH / Heartbeats"| WSPod
+    Console <-->|"OIDC PKCE / SAML 2.0"| IdP
+    IdP -->|"SCIM 2.0 Bearer + Instant Revoke"| LifeCtrl
+    LifeCtrl -->|"Ensure NS + ResourceQuota + RWO PVC + Pod"| UserNS
     WSPod --- PVC
-    WSPod -->|"Unified Activity Heartbeats"| LifeCtrl
-    LifeCtrl -->|"Idle Autostop PATCH"| APISrv
     WSPod -->|"Only if copilot-access=true"| CopilotProxy
     CopilotProxy -->|"Enterprise Allowlist Only"| GHE
 ```
@@ -76,208 +68,76 @@ flowchart TD
 
 ```text
 .
+├── AGENTS.md                      # Canonical agent context, architecture invariants & lessons learned
+├── GEMINI.md                      # Antigravity workspace rule entrypoint
+├── CLAUDE.md                      # Claude Code rule entrypoint
+├── .agents/
+│   ├── rules/                     # Always-on contextual rules (che-enterprise-context.md)
+│   └── skills/                    # Progressive-disclosure runbooks (architecture, identity, storage/SSH, AWS lab)
 ├── cmd/
 │   ├── che-agent/                 # In-workspace static SSH/SFTP server + unified activity tracker
+│   ├── che-console/               # Enterprise portal, OIDC PKCE, SAML 2.0 SP, local/SCIM auth & /ide/<ws>/ proxy
 │   ├── che-copilot-egress-proxy/  # GitHub Copilot Enterprise-only L7 CONNECT proxy
-│   ├── che-lifecycle-controller/  # Server-side idle autostop, cron autostart & JSONL audit sink
-│   ├── che-policy-webhook/        # Validating & Mutating Admission Webhook for DevWorkspaces
-│   ├── che-ssh-auth/              # Cross-platform Windows/Linux developer CLI (che-ssh-auth.exe)
-│   └── che-ssh-ca/                # Entra ID OIDC -> short-lived OpenSSH User CA
-├── pkg/                           # Clean-room EPL-2.0 Go packages + unit/race tests
-├── deploy/
-│   ├── microk8s/                  # kube-apiserver Azure Entra ID OIDC flags
-│   ├── networking/                # Calico BGP IPPool, Multus VLAN NAD, Zero-Trust NetworkPolicies
-│   ├── storage/                   # Dell PowerStore CSI MicroK8s Helm values, StorageClass, VolumeSnapshotClass
-│   ├── che/                       # Redis oauth2-proxy session store & complete CheCluster CR
-│   ├── extensions/                # Kustomize bundle (RBAC, webhook, SSH CA, Copilot proxy, lifecycle, templates)
-│   └── windows/                   # VS Code Intune/GPO policy JSON & PowerShell Remote-SSH onboarding script
-├── scripts/
-│   └── validate-manifests.py      # YAML/JSON syntax & required K8s field validator
-├── Dockerfile                     # Multi-stage Go builder + minimal distroless/Alpine runtime targets
-├── Makefile                       # build, build-windows, test, vet, validate-yaml, clean
-└── LICENSE                        # Official Eclipse Public License 2.0
+│   ├── che-lifecycle-controller/  # Workspaces, K8s PVC provisioner, quotas, SSH relay, SCIM, groups, MCP, audit
+│   ├── che-local-oidc/            # Local RS256 OIDC test IdP for offline/local deployments
+│   ├── che-pod-sync/              # Live pod IPv4 -> DevWorkspace annotation, CoreDNS & proxy sync
+│   ├── che-policy-webhook/        # Default-deny Validating & Mutating Admission Webhook
+│   ├── che-ssh-auth/              # Cross-platform Windows/Linux CLI (OIDC SSH cert + stdio relay tunnel)
+│   └── che-ssh-ca/                # Entra ID OIDC -> 8h Ed25519 OpenSSH User CA
+├── pkg/                           # 25 clean-room EPL-2.0 packages (agent, audit, buildlog, copilotproxy, e2e,
+│                                  #   enterprise, extauth, groups, insights, lifecycle, mcpserver, metrics,
+│                                  #   notify, podsync, policy, portshare, prebuild, quotas, samlsp, scim,
+│                                  #   sshca, sshrelay, templates, workspaces)
+├── charts/che-microk8s-extensions/# Helm chart (v1.6.0)
+├── deploy/                        # MicroK8s OIDC, Calico/Multus/NetPol, PowerStore CSI, CheCluster, Windows GPO
+├── docs/                          # CURRENT_STATE.md, RUNBOOK.md, VERIFICATION_PROOF_REPORT.md
+└── scripts/                       # Turnkey local/MicroK8s/cert/snapshot scripts & manifest validator
 ```
 
 ---
 
-## Building & Validating Locally
+## Building & Validating Offline
 
 ```bash
-# Run Go static checks and race-enabled unit tests
-make vet
-make test
+# Run Go vet, all 26 race-enabled package test suites, and K8s YAML/JSON validation
+GOPROXY=off make check
 
-# Build all 6 Linux static binaries into bin/
-make build
-
-# Cross-compile Windows developer CLI (bin/che-ssh-auth.exe)
-make build-windows
-
-# Validate all YAML & JSON manifests under deploy/
-make validate-yaml
-```
-
-Build individual container images using the multi-stage `Dockerfile`:
-
-```bash
-for svc in che-agent che-ssh-ca che-policy-webhook che-copilot-egress-proxy che-lifecycle-controller; do
-  docker build --target "${svc}" -t "ghcr.io/elazzi/${svc}:latest" .
-done
+# Build all Linux binaries (bin/*) + Windows CLI (bin/che-ssh-auth.exe)
+GOPROXY=off make all
 ```
 
 ---
 
-## End-to-End Deployment Guide (Ubuntu MicroK8s)
+## Dedicated Per-Workspace Storage & Quota Model (`v1.6.0`)
 
-### Step 1: Configure Azure Entra ID OIDC on MicroK8s
-
-1. Create an Azure Entra ID App Registration:
-   - **Web Redirect URI:** `https://che.<CHE_DOMAIN>/oauth/callback`
-   - **Public Client Redirect URI:** `http://localhost` (and enable Public Client / Device Code flow for `che-ssh-auth.exe`)
-   - **Token Configuration -> Add groups claim:** Select **Groups assigned to the application** (emit **Group ID / OID** in the ID token). Do **not** emit "All groups" to avoid Microsoft's >200 group overage omission.
-2. Append the flags from [`deploy/microk8s/kube-apiserver-oidc.conf.example`](deploy/microk8s/kube-apiserver-oidc.conf.example) to `/var/snap/microk8s/current/args/kube-apiserver` on every MicroK8s control-plane node and restart MicroK8s:
-
-   ```bash
-   sudo snap restart microk8s.daemon-kubelite
-   ```
-
-### Step 2: Configure Routable IPv4 Pod Networking
-
-**Option A — Calico BGP (Recommended):**
-Edit the IP pool CIDR and Top-of-Rack BGP peer IPs/ASNs in [`deploy/networking/calico-routable-ippool.yaml`](deploy/networking/calico-routable-ippool.yaml) and apply:
-
-```bash
-calicoctl apply -f deploy/networking/calico-routable-ippool.yaml
-```
-
-**Option B — Multus Macvlan + Whereabouts IPAM (if BGP peering is unavailable):**
-Customize VLAN interface and subnet in [`deploy/networking/multus-vlan-nad.yaml`](deploy/networking/multus-vlan-nad.yaml) and apply per workspace namespace.
-
-### Step 3: Install Dell PowerStore CSI on MicroK8s
-
-1. Prepare Ubuntu MicroK8s worker nodes (`nvme-tcp` kernel module or `open-iscsi` + `multipath-tools`).
-2. Create the `powerstore-config` secret in namespace `csi-powerstore` and install Dell's Helm chart using [`deploy/storage/powerstore-csi-microk8s-values.yaml`](deploy/storage/powerstore-csi-microk8s-values.yaml) (which explicitly sets `kubeletConfigDir: /var/snap/microk8s/common/var/lib/kubelet`):
-
-   ```bash
-   helm repo add dell https://dell.github.io/helm-charts
-   helm repo update
-   helm upgrade --install powerstore dell/csi-powerstore \
-     -n csi-powerstore --create-namespace \
-     -f deploy/storage/powerstore-csi-microk8s-values.yaml
-   ```
-
-3. Replace `<POWERSTORE_GLOBAL_ID>` and apply the `StorageClass` and `VolumeSnapshotClass`:
-
-   ```bash
-   kubectl apply -f deploy/storage/powerstore-storageclass.yaml
-   kubectl apply -f deploy/storage/powerstore-volumesnapshotclass.yaml
-   ```
-
-### Step 4: Deploy Redis Session Store & Eclipse Che (`CheCluster`)
-
-1. Create the Entra ID OIDC client secret in `eclipse-che`:
-
-   ```bash
-   kubectl create namespace eclipse-che
-   kubectl create secret generic che-entra-oidc-secret -n eclipse-che \
-     --from-literal=oAuthSecret='<AZURE_ENTRA_CLIENT_SECRET>'
-   kubectl label secret che-entra-oidc-secret -n eclipse-che \
-     app.kubernetes.io/part-of=che.eclipse.org
-   ```
-
-2. Deploy the Redis session store so `oauth2-proxy` stores Entra ID JWT sessions server-side:
-
-   ```bash
-   kubectl apply -f deploy/che/redis-session-store.yaml
-   ```
-
-3. Customize placeholders (`<CHE_DOMAIN>`, `<AZURE_ENTRA_TENANT_ID>`, `<CHE_APP_CLIENT_ID>`, `<OID-COPILOT-ENTERPRISE>`) in [`deploy/che/checluster-microk8s.yaml`](deploy/che/checluster-microk8s.yaml) (also mirrored in `elazzi/che-operator/config/samples/microk8s-enterprise/`) and apply:
-
-   ```bash
-   kubectl apply -f deploy/che/checluster-microk8s.yaml
-   ```
-
-### Step 5: Deploy the MicroK8s Extensions Suite (`che-extensions`)
-
-1. Provision the Ed25519 SSH User CA secret (`che-ssh-ca-key`) and webhook TLS certificate (`che-policy-webhook-tls`) in namespace `che-extensions`, and distribute the CA public key to workspace pods via a ConfigMap labeled `controller.devfile.io/mount-to-devworkspace: "true"`.
-2. Customize Entra ID group OIDs and enterprise GitHub domains across `deploy/extensions/*.yaml`, then deploy via Kustomize:
-
-   ```bash
-   kubectl apply -k deploy/extensions/
-   ```
-
-### Step 6: Enforce Zero-Trust Workspace NetworkPolicies
-
-Apply [`deploy/networking/zero-trust-workspace-netpol.yaml`](deploy/networking/zero-trust-workspace-netpol.yaml) to every provisioned user namespace (`<username>-che`) via namespace automation (e.g., Kyverno generate rule):
-
-```bash
-kubectl apply -n alice-che -f deploy/networking/zero-trust-workspace-netpol.yaml
-```
-
-This enforces:
-- **Ingress:** TCP `2222` (`che-agent` SSH) ONLY from corporate workstation/VPN CIDRs; TCP `3030`/`3100` ONLY from `eclipse-che` (`che-gateway`); zero cross-user pod lateral traffic.
-- **Egress:** Cluster DNS, `che-lifecycle-controller:8090`, internal corporate Git/artifact CIDRs, and `che-copilot-egress-proxy:3128` **ONLY** for pods stamped `ai.che.eclipse.org/copilot-access: "true"` by `che-policy-webhook`. Direct internet LLM egress is blocked at L3/L4.
+1. **Per-User Isolated Namespace (`<user>-che`):** Deterministically derived from the authenticated UPN (`ubuntu@corp.internal` -> `ubuntu-corp-internal-che`) and labeled `pod-security.kubernetes.io/enforce=restricted`.
+2. **Per-User Kubernetes `ResourceQuota` (`user-storage-quota`):** Automatically upserted via `PATCH` (`application/merge-patch+json`) to enforce the user's effective `requests.storage`, `persistentvolumeclaims`, `limits.cpu`, and `limits.memory`.
+3. **Dedicated Per-Workspace `ReadWriteOnce` PVC (`ws-<name>-pvc`):** Provisioned on `--workspace-storage-class` (`powerstore-ext4` in production or `microk8s-hostpath` in single-node labs) and mounted at `/projects` inside non-root `Pod/ws-<name>` (`UID 10001`).
+4. **Stopped vs. Deleted Storage Accounting:**
+   - **`Stop` (`POST /v1/ws/<name>/stop`):** Deletes `Pod/ws-<name>` (`?gracePeriodSeconds=0`) and calls `Quotas.SuspendCompute()`, freeing vCPU and RAM immediately while **keeping `ws-<name>-pvc` `Bound` on disk and keeping its `StorageGiB` counted** against the user's storage quota.
+   - **`Start` (`POST /v1/ws/<name>/start`):** Re-checks compute quota and spawns a fresh non-root Pod re-attaching the existing `ws-<name>-pvc`.
+   - **`Delete` (`DELETE /v1/ws/<name>`):** Deletes both Pod and PVC and calls `Quotas.Release()` to free `StorageGiB`.
+5. **Quota Precedence:** Explicit **Per-User Quota Override** (`POST /v1/quotas/users`) > highest matching **Entra/SAML Group Quota** (`POST /v1/quotas`) > conservative `_default` fallback.
 
 ---
 
-## Windows Developer Onboarding (Dual VS Code + Copilot Enterprise)
+## Deployment & Operations Guides
 
-### IT / Intune Policy Deployment
-Push [`deploy/windows/vscode-enterprise-policy.json`](deploy/windows/vscode-enterprise-policy.json) via Windows Intune or GPO so Native Microsoft VS Code permits `github.copilot`, `github.copilot-chat`, and `ms-vscode-remote.remote-ssh`, pins `github-enterprise.uri`, and blocks unauthorized third-party AI coding extensions.
-
-### Developer Quickstart (PowerShell)
-Distribute `bin/che-ssh-auth.exe` and [`deploy/windows/setup-windows-ssh.ps1`](deploy/windows/setup-windows-ssh.ps1) to Windows workstations:
-
-```powershell
-.\deploy\windows\setup-windows-ssh.ps1 `
-    -Workspace java-api-dev `
-    -HostName 10.220.42.17 `
-    -CaUrl https://che.corp.example.com/ssh-ca `
-    -EntraTenantId "<AZURE_ENTRA_TENANT_ID>" `
-    -EntraClientId "<CHE_APP_CLIENT_ID>" `
-    -OpenVSCode
-```
-
-Developers can also click **"Open in Windows VS Code (Remote-SSH)"** directly from `elazzi/che-dashboard` or continue using **Browser VS Code (`che-code`)** against the exact same running workspace pod and PowerStore PVC.
-
-> **Note on Browser VS Code & GitHub Copilot Enterprise:** `che-code` is Code-OSS connected to OpenVSX. Because Microsoft does not publish `GitHub.copilot` on OpenVSX, use **Native Windows VS Code (`Remote - SSH`)** for full official GitHub Copilot Enterprise inline completions and Copilot Chat, while keeping `che-code` in browser for zero-install editing and terminal workflows.
-
----
-
-## Turnkey MicroK8s Bootstrap, E2E Tests & CI
-
-- **Generate Webhook TLS, HMAC Stamp & OpenSSH User CA Secrets:**
-  ```bash
-  ./scripts/generate-webhook-certs.sh
+- **Local Turnkey Stack:** `./scripts/deploy-local.sh up` (spawns local RS256 OIDC, SSH CA, Policy Webhook, Copilot Egress Proxy, Lifecycle Controller, Agent, and Console).
+- **Ubuntu MicroK8s Production Deployment:** Configure `cluster.env` from `deploy/config.env.example`, run `./scripts/render-cluster-config.sh cluster.env ./rendered`, then `./scripts/microk8s-preflight.sh && ./scripts/install-microk8s.sh` (or `helm upgrade --install che-ext charts/che-microk8s-extensions`).
+- **Windows Developer Wildcard SSH Relay (`~/.ssh/config`):**
+  ```sshconfig
+  Host che.*
+      User dev
+      IdentityFile ~/.ssh/che_ed25519
+      CertificateFile ~/.ssh/che_ed25519-cert.pub
+      ProxyCommand che-ssh-auth.exe stdio --relay-url https://che.corp.example.com --workspace %h
   ```
-- **Render Production Cluster Configs from One Env File:**
-  ```bash
-  cp deploy/config.env.example cluster.env   # fill in Entra Tenant/Group OIDs, BGP CIDRs, GHE domain, PowerStore SC
-  ./scripts/render-cluster-config.sh cluster.env ./rendered
-  ```
-- **Build & Push Container Images + Windows CLI Release:**
-  ```bash
-  IMAGE_REGISTRY=ghcr.io/elazzi IMAGE_TAG=v0.1.0 PUSH=true ./scripts/build-push-images.sh
-  ```
-- **Automatic Zero-Trust NetworkPolicies & CoreDNS Workspace Resolution:**
-  - [`deploy/networking/kyverno-workspace-netpol-policy.yaml`](deploy/networking/kyverno-workspace-netpol-policy.yaml) auto-provisions SSH + Copilot-only egress `NetworkPolicy` objects into every new `<user>-che` namespace.
-  - [`deploy/networking/coredns-workspace-zone.yaml`](deploy/networking/coredns-workspace-zone.yaml) serves live `<ws>.<user>.ws.che.corp -> <routable-ipv4>` records written by `che-pod-sync`.
-- **One-Command MicroK8s Install & PowerStore Snapshot Helpers:**
-  ```bash
-  ./scripts/install-microk8s.sh
-  ./scripts/snapshot-workspace.sh alice-che java-api-dev
-  ```
-- **Live Routable IPv4 Pod Sync (`che-pod-sync`):** Watches running `DevWorkspace` pods (Calico BGP `status.podIP` or Multus `network-status` IPv4), patches `ssh.che.eclipse.org/*` annotations onto `DevWorkspace` CRs (lighting up the **"Open in Windows VS Code"** action in `elazzi/che-dashboard`), updates the CoreDNS hosts ConfigMap (`che-ws-dns-hosts`), and pushes live `podIP -> {workspace, actor}` mappings to `che-copilot-egress-proxy` for SIEM audit attribution.
-- **Companion Fork Pull Requests (Merged to `main`):**
-  - `elazzi/che-dashboard`: https://github.com/elazzi/che-dashboard/pull/1 (merged)
-  - `elazzi/che-operator`: https://github.com/elazzi/che-operator/pull/1 (merged)
-
----
-
-## Operations & Compliance Audit
-
-- **Activity & Autostop:** `che-agent` records SSH `exec`/`shell`/`direct-tcpip` traffic alongside `che-code`'s `/activity/tick` calls and posts unified heartbeats to `che-lifecycle-controller` (`POST /v1/activity`). Idle workspaces are cleanly stopped via `DevWorkspace.spec.started = false` with `controller.devfile.io/stopped-by: inactivity`.
-- **Structured Audit Trail:** `che-policy-webhook`, `che-ssh-ca`, `che-copilot-egress-proxy`, and `che-lifecycle-controller` emit structured JSONL audit events (`template.denied`, `workspace.admitted`, `copilot.label.assigned`, `ssh.cert.issued`, `copilot.egress.allowed`, `copilot.egress.denied`, `workspace.autostop`) to stdout and/or the central audit sink for SIEM ingestion.
+  Set `CHE_SSH_RELAY_TOKEN` (or pass a `che_sa_*` Service Account token) when `--relay-token` edge enforcement is enabled.
+- **Day-2 Runbook & Live Verification Proofs:**
+  - [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)
+  - [docs/RUNBOOK.md](docs/RUNBOOK.md)
+  - [docs/VERIFICATION_PROOF_REPORT.md](docs/VERIFICATION_PROOF_REPORT.md)
 
 ---
 

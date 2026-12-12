@@ -130,3 +130,22 @@ che_lifecycle_workspaces_tracked 1
 {"action":"copilot.egress.denied","actor":"user@localhost","workspace":"local-dev","outcome":"denied"}
 {"action":"prebuild.claimed","actor":"user@localhost","workspace":"ws-local-dev-pvc","outcome":"allowed"}
 ```
+
+
+---
+
+## 4. Part II — Enterprise Hardening & Live AWS Private VPN + MicroK8s `v1.31.14` Verification (`v1.2.0`–`v1.6.0`)
+
+**Date:** 2026-12-12  
+**Release Baseline:** [`v1.6.0`](https://github.com/elazzi/che-microk8s-extensions/releases/tag/v1.6.0) (`fa41338`)  
+**Target Topology:** AWS `eu-west-1` Private VPC (`10.50.0.0/16`) + AWS Client VPN (`mutual-TLS`) + Ubuntu 24.04.5 LTS workload node (`10.50.10.104`, `PUBLIC_IP=None`) running MicroK8s `v1.31.14`  
+**Automated Gate:** `GOPROXY=off make check` — **`26/26` Go packages PASS under `-race`**, **`24` YAML/JSON files (`65` K8s documents) PASS**  
+**Corporate Readiness Score:** **`96.3 / 100`** (up from `87.7` in `v1.4.0` and `95.4` in `v1.5.0`)
+
+| Version | Capability / Remediation | Live Verification Proof on AWS MicroK8s (`10.50.10.104`) | Status |
+| :--- | :--- | :--- | :--- |
+| **`v1.2.0`** | Full Entra ID OIDC Auth Code + JWKS (`oidc.enc` + `.signing.key`) & persistent workspace `che-agent --host-key-file` respawn | `systemctl restart che-console` preserved AES-256-GCM `oidc.enc`; `che-agent` respawned cleanly across `Stop -> Start` without SSH `REMOTE HOST IDENTIFICATION HAS CHANGED` or `502` | **PASS** |
+| **`v1.3.0`** | Enterprise Console UI overhaul (240px sidebar + 56px top bar, `mergeWorkspaces()`, white-label `/login`, Chrome CDP audit) | Verified via Chrome DevTools (`127.0.0.1:9222`) across 6 views (`0` console errors, `0px` horizontal overflow, strict Admin vs. Developer panel isolation) | **PASS** |
+| **`v1.4.0`** | Zero-dep SAML 2.0 SP (`saml.enc`), Enterprise Groups & Teams (`pkg/groups`), high-throughput SSH relay (`TCP_NODELAY` + `64 KiB` `sync.Pool`) | SAML XMLDSig + 5m `InResponseTo` replay guard verified; SSH relay sustained **`76.0 MiB/s`** (`81 ms` RTT) over AWS bastion tunnel | **PASS** |
+| **`v1.5.0`** | Owner-gated `/ide/<ws>/` Browser IDE proxy (`127.0.0.1:13100`), `PodSecurity=restricted` + `NetworkPolicy`, `--require-catalog-template=true`, OIDC PKCE `S256`, TLS 1.3, mandatory `SCIM_BEARER_TOKEN` + instant session revocation, `--relay-token`, `buildlogs.json` | Direct VPC `:13100` closed; cross-user `/ide/ws-corp-eval/` -> **`HTTP 403`**; privileged escape pod blocked by K8s API; unlabeled `DevWorkspace` denied `403`; SCIM `PATCH active=false` dropped active session `HTTP 200 -> 401`; unauthenticated `/v1/ssh-relay/*` -> **`HTTP 401`** | **PASS** |
+| **`v1.6.0`** | Per-user K8s Namespace (`<user>-che`), `ResourceQuota` (`user-storage-quota`), dedicated RWO PVC (`ws-<name>-pvc`), non-root Pod (`UID 10001`), retained stopped storage (`SuspendCompute`), and per-user quota overrides (`/v1/quotas/users`) | `ns/ubuntu-corp-internal-che` (`PodSecurity=restricted`) + `resourcequota/user-storage-quota` (`50Gi/250Gi`, `1/5` PVCs) + `pvc/ws-ws-dedicated-vol-pvc` **`Bound`** (`50Gi`, `RWO`); `Stop` freed CPU (`16 -> 8`) while keeping `50Gi` PVC `Bound` and rejecting `220Gi` over-quota request **`HTTP 403`**; `Start` re-attached PVC with `/projects/persist-proof.txt` intact | **PASS** |
