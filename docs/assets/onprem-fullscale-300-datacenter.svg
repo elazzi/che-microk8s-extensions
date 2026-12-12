@@ -1,0 +1,120 @@
+<!-- SPDX-License-Identifier: EPL-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 820" width="1240" height="820" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="35%" stop-color="#818CF8"/>
+      <stop offset="70%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1240" height="820" rx="18" fill="url(#bg)" stroke="#1E293B" stroke-width="2"/>
+  <rect x="0" y="0" width="1240" height="6" rx="3" fill="url(#accent)"/>
+
+  <!-- Header -->
+  <text x="36" y="46" fill="#F8FAFC" font-size="22.5" font-weight="800" letter-spacing="0.3">ON-PREMISES FULL-SCALE DATACENTER TOPOLOGY — 300 DEVELOPERS × 50M-LOC (v2.0.1)</text>
+  <text x="36" y="70" fill="#94A3B8" font-size="13" font-weight="500">Ubuntu 24.04 Bare-Metal Fleet • External 3-Node NVMe etcd • PostgreSQL 16 HA • Calico eBGP Routable IPv4 • Dell PowerStore NVMe SAN</text>
+  <rect x="1010" y="26" width="194" height="34" rx="17" fill="#172554" stroke="#60A5FA" stroke-width="1.2"/>
+  <text x="1107" y="48" fill="#93C5FD" font-size="12" font-weight="700" text-anchor="middle">TIER 4 • FULL HA REFERENCE</text>
+
+  <!-- ZONE A: CAMPUS & VPN WORKSTATIONS -->
+  <rect x="32" y="92" width="578" height="132" rx="12" fill="#0E1A2F" stroke="#0284C7" stroke-width="1.5"/>
+  <text x="50" y="115" fill="#38BDF8" font-size="11.5" font-weight="800" letter-spacing="1.1">ZONE A • CORPORATE CAMPUS &amp; VPN WORKSTATIONS (10.10.0.0/16)</text>
+
+  <rect x="50" y="127" width="262" height="82" rx="8" fill="#091120" stroke="#38BDF8" stroke-width="1"/>
+  <text x="64" y="148" fill="#F8FAFC" font-size="13" font-weight="700">Windows 11 / macOS / Linux Fleet</text>
+  <text x="64" y="166" fill="#94A3B8" font-size="11">• Intune/GPO: che-ssh-auth.exe + Copilot policy</text>
+  <text x="64" y="182" fill="#94A3B8" font-size="11">• Native VS Code Remote-SSH (che.&lt;ws&gt;)</text>
+  <text x="64" y="198" fill="#38BDF8" font-size="11">• --auto-direct: L3 BGP PodIP:2222 (300ms probe)</text>
+
+  <rect x="330" y="127" width="262" height="82" rx="8" fill="#091120" stroke="#38BDF8" stroke-width="1"/>
+  <text x="344" y="148" fill="#F8FAFC" font-size="13" font-weight="700">On-Prem F5 / HAProxy L4/L7 VIPs</text>
+  <text x="344" y="166" fill="#94A3B8" font-size="11">• che.corp.internal:443 -> che-console (TLS 1.3)</text>
+  <text x="344" y="182" fill="#94A3B8" font-size="11">• ssh-ca.corp.internal:8080 -> che-ssh-ca (TLS)</text>
+  <text x="344" y="198" fill="#38BDF8" font-size="11">• relay.corp.internal:8092 -> 3x che-ssh-relay</text>
+
+  <!-- ZONE B: CORPORATE IDENTITY, REGISTRY & EGRESS -->
+  <rect x="630" y="92" width="578" height="132" rx="12" fill="#161632" stroke="#6366F1" stroke-width="1.5"/>
+  <text x="648" y="115" fill="#A5B4FC" font-size="11.5" font-weight="800" letter-spacing="1.1">ZONE B • CORPORATE IDENTITY, PKI, REGISTRY &amp; AI EGRESS</text>
+
+  <rect x="648" y="127" width="262" height="82" rx="8" fill="#091120" stroke="#818CF8" stroke-width="1"/>
+  <text x="662" y="148" fill="#F8FAFC" font-size="13" font-weight="700">Entra ID / ADFS + Corporate PKI</text>
+  <text x="662" y="166" fill="#94A3B8" font-size="11">• OIDC (PKCE S256 + nonce) &amp; SAML 2.0 SP</text>
+  <text x="662" y="182" fill="#94A3B8" font-size="11">• SCIM 2.0 (/scim/v2/*) instant revocation</text>
+  <text x="662" y="198" fill="#A5B4FC" font-size="11">• Private CA TLS 1.3 certs + Harbor Registry</text>
+
+  <rect x="928" y="127" width="262" height="82" rx="8" fill="#091120" stroke="#818CF8" stroke-width="1"/>
+  <text x="942" y="148" fill="#F8FAFC" font-size="13" font-weight="700">DMZ Firewall &amp; GHE / Copilot</text>
+  <text x="942" y="166" fill="#94A3B8" font-size="11">• Internal Git / GitHub Enterprise (*.ghe.com)</text>
+  <text x="942" y="182" fill="#94A3B8" font-size="11">• Outbound :443 ONLY from Copilot Proxy VIP</text>
+  <text x="942" y="198" fill="#A5B4FC" font-size="11">• Public github.com &amp; BYO LLM APIs blocked</text>
+
+  <!-- ZONE C: DEDICATED CONTROL-PLANE & STATEFUL HA TIER -->
+  <rect x="32" y="242" width="1176" height="142" rx="12" fill="#0D2326" stroke="#10B981" stroke-width="1.5"/>
+  <text x="50" y="265" fill="#34D399" font-size="11.5" font-weight="800" letter-spacing="1.1">ZONE C • DEDICATED CONTROL-PLANE &amp; STATEFUL HA VLAN (10.50.1.0/24 — NO USER WORKLOADS)</text>
+
+  <rect x="50" y="279" width="366" height="88" rx="8" fill="#091120" stroke="#34D399" stroke-width="1"/>
+  <text x="66" y="301" fill="#F8FAFC" font-size="13" font-weight="700">3 × External NVMe etcd Nodes (etcd-01..03)</text>
+  <text x="66" y="320" fill="#94A3B8" font-size="11">• 16 vCPU • 64 GiB RAM • 500 GiB Local Enterprise NVMe</text>
+  <text x="66" y="336" fill="#94A3B8" font-size="11">• etcd v3.5+ mTLS (:2379 client / :2380 peer, 8 GiB quota)</text>
+  <text x="66" y="352" fill="#34D399" font-size="11">• Eliminates dqlite compaction bottleneck at 1,000+ pods</text>
+
+  <rect x="436" y="279" width="368" height="88" rx="8" fill="#091120" stroke="#34D399" stroke-width="1"/>
+  <text x="452" y="301" fill="#F8FAFC" font-size="13" font-weight="700">3 × MicroK8s API Control Nodes (cp-01..03)</text>
+  <text x="452" y="320" fill="#94A3B8" font-size="11">• 16 vCPU • 64 GiB RAM • Ubuntu 24.04 LTS (dqlite stopped)</text>
+  <text x="452" y="336" fill="#94A3B8" font-size="11">• kube-apiserver (:16443) -> External etcd + Entra OIDC</text>
+  <text x="452" y="352" fill="#34D399" font-size="11">• Tainted node-role.kubernetes.io/control-plane:NoSchedule</text>
+
+  <rect x="824" y="279" width="366" height="88" rx="8" fill="#091120" stroke="#34D399" stroke-width="1"/>
+  <text x="840" y="301" fill="#F8FAFC" font-size="13" font-weight="700">2 × HA PostgreSQL 16.16 Nodes (pg-01..02)</text>
+  <text x="840" y="320" fill="#94A3B8" font-size="11">• 8–16 vCPU • 32 GiB RAM • Patroni/Sync Standby (:5432 TLS)</text>
+  <text x="840" y="336" fill="#94A3B8" font-size="11">• che_kv_state (JSONB CAS) + che_leader_leases (TTL election)</text>
+  <text x="840" y="352" fill="#34D399" font-size="11">• max_connections=300 • Continuous WAL archive to SAN/S3</text>
+
+  <!-- ZONE D: BARE-METAL WORKER FLEET & TOP-OF-RACK BGP -->
+  <rect x="32" y="402" width="1176" height="236" rx="12" fill="#1C1917" stroke="#F59E0B" stroke-width="1.5"/>
+  <text x="50" y="425" fill="#FBBF24" font-size="11.5" font-weight="800" letter-spacing="1.1">ZONE D • BARE-METAL WORKER FLEET (10.50.10.0/24) + CALICO eBGP ROUTABLE POD POOL (10.220.0.0/16)</text>
+
+  <!-- ToR BGP Bar -->
+  <rect x="50" y="438" width="1140" height="36" rx="7" fill="#091120" stroke="#F59E0B" stroke-width="1"/>
+  <text x="68" y="461" fill="#FDE68A" font-size="12" font-weight="700">Redundant Top-of-Rack L3 Switches (ASN 64500 • 10.200.0.1 / .2)  &lt;-- eBGP TCP :179 (No VXLAN / No SNAT) --&gt;  Calico Workers (ASN 64512 • IPPool 10.220.0.0/16)</text>
+
+  <!-- Left box: Control-plane extensions in che-extensions -->
+  <rect x="50" y="486" width="556" height="134" rx="8" fill="#091120" stroke="#FBBF24" stroke-width="1"/>
+  <text x="66" y="508" fill="#F8FAFC" font-size="13" font-weight="700">Namespace: che-extensions (HA Control-Plane Pods • PSS Restricted)</text>
+  <text x="66" y="528" fill="#94A3B8" font-size="11">• 3 × che-lifecycle-controller (:8090, X-Che-Internal-Token, Postgres leader lease)</text>
+  <text x="66" y="545" fill="#94A3B8" font-size="11">• 2+ × che-console (:18088, OIDC/SAML, /v1/bootstrap + SSE, /ide/&lt;ws&gt;/ proxy)</text>
+  <text x="66" y="562" fill="#94A3B8" font-size="11">• 3 × che-ssh-relay (:8092 + PDB)  &amp;  2 × che-ssh-ca (:8080, 8h Ed25519 certs)</text>
+  <text x="66" y="579" fill="#94A3B8" font-size="11">• 3 × che-copilot-egress-proxy (:3128 + PDB)  &amp;  2 × che-policy-webhook (:8443)</text>
+  <text x="66" y="596" fill="#FBBF24" font-size="11">• 1 × che-pod-sync (:8095) + Prometheus ServiceMonitor + SIEM JSONL Forwarder</text>
+
+  <!-- Right box: 12-16 Bare-metal workers -->
+  <rect x="624" y="486" width="566" height="134" rx="8" fill="#091120" stroke="#FBBF24" stroke-width="1"/>
+  <text x="640" y="508" fill="#F8FAFC" font-size="13" font-weight="700">12 – 16 × Bare-Metal Workers (worker-01..16 • 512+ vCPU / 2.5–3 TiB RAM)</text>
+  <text x="640" y="528" fill="#94A3B8" font-size="11">• Per-Node: 32–64 vCPU • 192–256 GiB RAM • Dual 25 GbE (BGP + SAN VLANs)</text>
+  <text x="640" y="545" fill="#94A3B8" font-size="11">• 99-che-50mloc-sysctl: fs.inotify.max_user_watches=4,194,304 • vm.max_map_count=1M</text>
+  <text x="640" y="562" fill="#94A3B8" font-size="11">• 300 Isolated Namespaces (&lt;user&gt;-&lt;hash8&gt;-che) + Per-NS RoleBinding + CEL Guard</text>
+  <text x="640" y="579" fill="#94A3B8" font-size="11">• ~200 Concurrent 50M-LOC Pods (8 vCPU / 32–64 GiB, Unique UID [100000..599999])</text>
+  <text x="640" y="596" fill="#FBBF24" font-size="11">• Calico GlobalNetworkPolicy (Order 10 IMDS Deny + Order 100 Zero Lateral SSH)</text>
+
+  <!-- ZONE E: DELL POWERSTORE NVME SAN FABRIC -->
+  <rect x="32" y="656" width="1176" height="134" rx="12" fill="#20121E" stroke="#EC4899" stroke-width="1.5"/>
+  <text x="50" y="679" fill="#F472B6" font-size="11.5" font-weight="800" letter-spacing="1.1">ZONE E • DEDICATED STORAGE SAN FABRIC (DUAL 25/100 GbE NVMe-TCP :4420 / iSCSI :3260 MULTIPATH)</text>
+
+  <rect x="50" y="692" width="556" height="82" rx="8" fill="#091120" stroke="#F472B6" stroke-width="1"/>
+  <text x="66" y="714" fill="#F8FAFC" font-size="13" font-weight="700">Dell PowerStore All-Flash NVMe Appliance + CSM CSI Driver</text>
+  <text x="66" y="733" fill="#94A3B8" font-size="11">• kubeletConfigDir: /var/snap/microk8s/common/var/lib/kubelet</text>
+  <text x="66" y="749" fill="#94A3B8" font-size="11">• StorageClass: powerstore-ext4 (RWO, allowVolumeExpansion: true)</text>
+  <text x="66" y="765" fill="#F472B6" font-size="11">• 30–45 TiB Usable Pool (300 Dedicated ws-&lt;name&gt;-pvc Volumes Retained on Stop)</text>
+
+  <rect x="624" y="692" width="566" height="82" rx="8" fill="#091120" stroke="#F472B6" stroke-width="1"/>
+  <text x="640" y="714" fill="#F8FAFC" font-size="13" font-weight="700">Bounded Multi-Clone Golden VolumeSnapshot Warm Pool</text>
+  <text x="640" y="733" fill="#94A3B8" font-size="11">• VolumeSnapshotClass: powerstore-snapclass (Array-Offloaded Zero-Copy Clones)</text>
+  <text x="640" y="749" fill="#94A3B8" font-size="11">• Pre-warmed 50M-LOC Git commit-graph + index v4 + VS Code Server/Language caches</text>
+  <text x="640" y="765" fill="#F472B6" font-size="11">• MaxClones: 32 per Golden Snapshot across 10+ Rotated Lineages (&lt;5s Cold Start)</text>
+</svg>

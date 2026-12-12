@@ -173,6 +173,8 @@ microk8s kubectl apply -f rendered/modules/catalog.yaml
 
 ### 4. Tier 4 — 300-Developer × 50M-LOC High-Availability Cluster
 
+> **Dedicated Datacenter Runbook:** For the complete hardware BOM, IPAM/firewall matrix, Harbor air-gapped mirroring, external 3-node NVMe `etcd`, 2-node HA PostgreSQL 16, Dell PowerStore NVMe-TCP/iSCSI multipath, Calico eBGP ToR peering, Intune/GPO workstation rollout, and 12-point Site Acceptance Test (SAT), follow **[ONPREM_ENTERPRISE_ADMIN_GUIDE.md](ONPREM_ENTERPRISE_ADMIN_GUIDE.md)**.
+
 1. **External 3-Node NVMe `etcd` & Scale Preflight:**
    Configure external `etcd` per [deploy/microk8s/external-etcd-ha.md](../deploy/microk8s/external-etcd-ha.md) and run:
    ```bash

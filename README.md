@@ -134,6 +134,7 @@ GOPROXY=off make all
 
 ## Deployment & Operations Guides
 
+- **Full-Scale On-Premises Enterprise Administrator Manual (`300` Users × `50M-LOC`):** [docs/ONPREM_ENTERPRISE_ADMIN_GUIDE.md](docs/ONPREM_ENTERPRISE_ADMIN_GUIDE.md)
 - **Full Visual Deployment Guide (All 4 Topologies):** [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)
 - **Reproducible Terraform / OpenTofu AWS Private Client VPN Lab:** [docs/TERRAFORM_AWS_LAB.md](docs/TERRAFORM_AWS_LAB.md) (`terraform/aws-private-vpn-lab/`)
 - **Local Zero-K8s Sandbox (`30s`):** `./scripts/deploy-local.sh start`
