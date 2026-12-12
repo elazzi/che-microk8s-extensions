@@ -29,12 +29,23 @@ type Endpoint struct {
 	OwnerUPN  string `json:"owner_upn,omitempty"`
 }
 
+// ConnectionHook is invoked when an authenticated SSH relay tunnel closes with exact session stats.
+type ConnectionHook func(workspace, ownerUPN, sourceIP string, startedAt time.Time, durationSec float64, bytesIn, bytesOut int64)
+
 // Relay maintains registered workspace SSH endpoints and upgrades authenticated
 // HTTP connections into bidirectional raw TCP streams to the workspace's che-agent.
 type Relay struct {
 	mu        sync.RWMutex
 	endpoints map[string]Endpoint
 	stateFile string
+	onClose   ConnectionHook
+}
+
+// SetConnectionHook registers a callback invoked when any SSH relay session finishes.
+func (r *Relay) SetConnectionHook(h ConnectionHook) {
+	r.mu.Lock()
+	r.onClose = h
+	r.mu.Unlock()
 }
 
 // NewRelay creates an sshrelay Relay.
@@ -188,22 +199,32 @@ func (r *Relay) HTTPHandler() http.Handler {
 			return
 		}
 
+		startedAt := time.Now().UTC()
+		var bytesIn, bytesOut int64
 		done := make(chan struct{}, 2)
 		go func() {
-			_, _ = io.Copy(backendConn, clientRW)
+			n, _ := io.Copy(backendConn, clientRW)
+			bytesIn = n
 			if tc, ok := backendConn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
 			done <- struct{}{}
 		}()
 		go func() {
-			_, _ = io.Copy(clientConn, backendConn)
+			n, _ := io.Copy(clientConn, backendConn)
+			bytesOut = n
 			if tc, ok := clientConn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
 			done <- struct{}{}
 		}()
 		<-done
+		r.mu.RLock()
+		hook := r.onClose
+		r.mu.RUnlock()
+		if hook != nil {
+			hook(ws, ep.OwnerUPN, req.RemoteAddr, startedAt, time.Since(startedAt).Seconds(), bytesIn, bytesOut)
+		}
 	})
 	return mux
 }

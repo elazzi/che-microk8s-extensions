@@ -16,6 +16,7 @@ import (
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
 	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
+	"github.com/elazzi/che-microk8s-extensions/pkg/enterprise"
 	"github.com/elazzi/che-microk8s-extensions/pkg/extauth"
 	"github.com/elazzi/che-microk8s-extensions/pkg/insights"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
@@ -115,7 +116,21 @@ func main() {
 		})
 	})
 	gitAuth := extauth.NewBroker(nil, true, nil)
+	entStore := enterprise.NewStore()
 	sshRelay := sshrelay.NewRelay()
+	sshRelay.SetConnectionHook(func(workspace, ownerUPN, sourceIP string, startedAt time.Time, durationSec float64, bytesIn, bytesOut int64) {
+		entStore.RecordConnection(enterprise.ConnectionRecord{
+			Workspace:   workspace,
+			UserUPN:     ownerUPN,
+			Protocol:    "ssh-relay",
+			SourceIP:    sourceIP,
+			StartedAt:   startedAt,
+			DurationSec: durationSec,
+			BytesIn:     bytesIn,
+			BytesOut:    bytesOut,
+			Status:      "closed",
+		})
+	})
 	wsMgr := workspaces.NewManager(workspaces.Config{
 		WorkspacesRoot: *workspacesRoot,
 		AgentBin:       *agentBin,
@@ -149,8 +164,15 @@ func main() {
 		if err := wsMgr.SetStateFile(filepath.Join(*stateDir, "workspaces.json")); err != nil {
 			log.Fatalf("load workspaces state: %v", err)
 		}
+		if err := entStore.SetStateFile(filepath.Join(*stateDir, "enterprise.json")); err != nil {
+			log.Fatalf("load enterprise state: %v", err)
+		}
+		encPass := envFirstOrDefault([]string{"EXTAUTH_ENCRYPTION_KEY"}, "che-microk8s-default-aes256-key")
+		if err := gitAuth.SetEncryptedStateFile(filepath.Join(*stateDir, "extauth.enc"), encPass); err != nil {
+			log.Fatalf("load encrypted extauth state: %v", err)
+		}
 	}
-	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.12.0")
+	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "1.0.0")
 	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, scimStore, auditLogger)
 
 	rootMux := http.NewServeMux()
@@ -172,6 +194,11 @@ func main() {
 	rootMux.Handle("/v1/ssh-relay/", sshRelay.HTTPHandler())
 	rootMux.Handle("/v1/ws", wsMgr.HTTPHandler())
 	rootMux.Handle("/v1/ws/", wsMgr.HTTPHandler())
+	rootMux.Handle("/v1/roles", entStore.HTTPHandler())
+	rootMux.Handle("/v1/role-assignments", entStore.HTTPHandler())
+	rootMux.Handle("/v1/service-accounts", entStore.HTTPHandler())
+	rootMux.Handle("/v1/connections", entStore.HTTPHandler())
+	rootMux.Handle("/v1/appearance", entStore.HTTPHandler())
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 

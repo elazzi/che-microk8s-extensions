@@ -68,13 +68,14 @@
 <body>
 <header class="topbar">
   <div style="display:flex;align-items:center">
-    <div class="brand"><div class="logo">C</div><span>Eclipse Che Enterprise</span><span class="pill pill-blue">MicroK8s v0.9.0</span></div>
+    <div class="brand"><div class="logo">C</div><span id="org-title">Eclipse Che Enterprise</span><span class="pill pill-blue">MicroK8s v1.0.0</span></div>
     <nav class="nav">
       <button id="tab-workspaces" class="active" onclick="showTab('workspaces')">Workspaces</button>
       <button id="tab-templates" onclick="showTab('templates')">Templates</button>
-      <button id="tab-insights" class="admin-only" onclick="showTab('insights')">Admin: Insights &amp; MCP</button>
-      <button id="tab-audit" class="admin-only" onclick="showTab('audit')">Admin: Audit Logs</button>
+      <button id="tab-insights" class="admin-only" onclick="showTab('insights')">Admin: Insights</button>
+      <button id="tab-audit" class="admin-only" onclick="showTab('audit')">Admin: Audit</button>
       <button id="tab-quotas" class="admin-only" onclick="showTab('quotas')">Admin: Quotas &amp; SCIM</button>
+      <button id="tab-enterprise" class="admin-only" onclick="showTab('enterprise')">Admin: Enterprise</button>
     </nav>
   </div>
   <div class="user-chip">
@@ -87,6 +88,7 @@
 </header>
 
 <main>
+  <div id="org-banner" class="banner" style="background:rgba(59,130,246,0.14);border-color:rgba(59,130,246,0.4);color:#93c5fd"></div>
   <!-- 1. WORKSPACES VIEW -->
   <section id="view-workspaces" class="view active">
     <div class="page-head">
@@ -106,9 +108,16 @@
     <div class="kpis" id="ws-kpis"></div>
 
     <div class="panel">
-      <h2>Active DevWorkspaces</h2>
+      <h2>
+        <span>Active DevWorkspaces</span>
+        <span class="btn-row">
+          <button class="btn" onclick="batchWS('start')">Batch Start</button>
+          <button class="btn" onclick="batchWS('stop')">Batch Stop</button>
+          <button class="btn" onclick="batchWS('delete')">Batch Delete</button>
+        </span>
+      </h2>
       <table>
-        <thead><tr><th>Workspace</th><th>Status</th><th>Agent Telemetry</th><th>SSH &amp; AI Policy</th><th>Connect &amp; Manage</th></tr></thead>
+        <thead><tr><th style="width:28px"></th><th>Workspace</th><th>Status</th><th>Agent Telemetry</th><th>SSH &amp; AI Policy</th><th>Connect &amp; Manage</th></tr></thead>
         <tbody id="ws-table"></tbody>
       </table>
     </div>
@@ -212,6 +221,40 @@
       </div>
     </div>
   </section>
+  <!-- 6. ENTERPRISE ADMIN (CUSTOM ROLES, SERVICE ACCOUNTS, CONNECTION LOG, APPEARANCE) -->
+  <section id="view-enterprise" class="view">
+    <div class="page-head">
+      <div><h1>Enterprise Administration</h1><div class="sub">White-label appearance, custom RBAC roles, revocable CI/CD service accounts, and per-session SSH connection logs</div></div>
+    </div>
+    <div class="grid2">
+      <div class="panel">
+        <h2>Appearance &amp; Announcement Banner</h2>
+        <div style="margin-bottom:10px"><label>Organization Title</label><input id="ap-org" value="Eclipse Che Enterprise"/></div>
+        <div style="margin-bottom:10px"><label>Announcement Banner (leave blank to hide)</label><input id="ap-banner" placeholder="Scheduled PowerStore snapshot maintenance Sunday 02:00 UTC"/></div>
+        <button class="btn btn-primary" onclick="saveAppearance()">Save Appearance</button>
+      </div>
+      <div class="panel">
+        <h2>Service Accounts &amp; Revocable API Tokens</h2>
+        <div style="display:flex;gap:8px;margin-bottom:10px">
+          <input id="sa-name" placeholder="ci-github-actions" value="ci-deployer"/>
+          <select id="sa-role" style="width:180px"><option value="template-admin">template-admin</option><option value="auditor">auditor</option><option value="platform-admin">platform-admin</option></select>
+          <button class="btn btn-primary" onclick="createSA()">Mint Token</button>
+        </div>
+        <div id="sa-token-out" style="font-size:12px;color:#4ade80;margin-bottom:8px;word-break:break-all"></div>
+        <table><thead><tr><th>Name</th><th>Role</th><th>Token Prefix</th><th>Status</th></tr></thead><tbody id="sa-table"></tbody></table>
+      </div>
+    </div>
+    <div class="grid2">
+      <div class="panel">
+        <h2>Custom RBAC Roles</h2>
+        <table><thead><tr><th>Role</th><th>Description</th><th>Permissions</th></tr></thead><tbody id="roles-table"></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>Per-Session SSH Relay Connection Log</h2>
+        <table><thead><tr><th>Workspace</th><th>User</th><th>Duration</th><th>Bytes In/Out</th><th>Source IP</th></tr></thead><tbody id="conns-table"></tbody></table>
+      </div>
+    </div>
+  </section>
 </main>
 
 <!-- Create Workspace Modal -->
@@ -287,22 +330,38 @@ async function refreshAll() {
     el.style.display = isAdmin ? '' : 'none';
   });
 
-  const [wsDoc, managedWS, tel, rawTemplates, shares, insights, auditDoc, quotas, scimUsers, scimGroups, mcpRes] = await Promise.all([
+  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
     getJSON('/api/lifecycle/v1/templates', []),
     getJSON('/api/lifecycle/v1/shares', []),
+    getJSON('/api/lifecycle/v1/appearance', { org_name: 'Eclipse Che Enterprise', banner_text: '' }),
     isAdmin ? getJSON('/api/lifecycle/v1/insights/summary', {}) : Promise.resolve({}),
     isAdmin ? getJSON('/api/lifecycle/v1/audit?limit=50', { events: [] }) : Promise.resolve({ events: [] }),
     isAdmin ? getJSON('/api/lifecycle/v1/quotas', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/scim/v2/Users', { Resources: [] }) : Promise.resolve({ Resources: [] }),
     isAdmin ? getJSON('/api/lifecycle/scim/v2/Groups', { Resources: [] }) : Promise.resolve({ Resources: [] }),
+    isAdmin ? getJSON('/api/lifecycle/v1/roles', []) : Promise.resolve([]),
+    isAdmin ? getJSON('/api/lifecycle/v1/service-accounts', []) : Promise.resolve([]),
+    isAdmin ? getJSON('/api/lifecycle/v1/connections', []) : Promise.resolve([]),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     }).then(r => r.json()).catch(() => ({ result: { tools: [] } }))
   ]);
+
+  if (appearance && appearance.org_name) {
+    document.getElementById('org-title').textContent = appearance.org_name;
+    const apOrg = document.getElementById('ap-org'); if (apOrg) apOrg.value = appearance.org_name;
+  }
+  const ob = document.getElementById('org-banner');
+  if (appearance && appearance.banner_text) {
+    ob.style.display = 'flex';
+    ob.textContent = appearance.banner_text;
+  } else {
+    ob.style.display = 'none';
+  }
 
   // Non-admins only see templates authorized for their Entra ID groups
   const templates = isAdmin ? rawTemplates : rawTemplates.filter(t =>
@@ -346,6 +405,7 @@ async function refreshAll() {
   const webOrigin = VSCODE_WEB.split('?')[0];
   document.getElementById('ws-table').innerHTML = allWS.map(w => `
     <tr>
+      <td><input type="checkbox" class="ws-chk" value="${w.name}" style="width:auto"/></td>
       <td><strong>${w.name}</strong><br/><span class="sub">${w.namespace} &bull; ${w.owner} &bull; <code>${w.template}</code></span></td>
       <td><span class="pill ${w.status === 'stopped' ? 'pill-amber' : 'pill-green'}">${w.status === 'stopped' ? 'Stopped' : 'Running'}</span></td>
       <td><code>${sys.num_cpu || 0} CPU</code> &bull; <code>${sys.mem_avail_mib || 0} MiB free</code></td>
@@ -403,6 +463,27 @@ async function refreshAll() {
     <tr><td><code>${u.userName}</code></td><td>${u.displayName || ''}</td><td><span class="pill ${u.active ? 'pill-green' : 'pill-red'}">${u.active ? 'active' : 'inactive'}</span></td></tr>`).join('');
   document.getElementById('scim-groups-table').innerHTML = (scimGroups.Resources || []).map(g => `
     <tr><td><strong>${g.displayName}</strong></td><td><code>${g.id}</code></td><td>${(g.members||[]).length}</td></tr>`).join('');
+  document.getElementById('roles-table').innerHTML = (roles || []).map(r => `
+    <tr><td><strong>${r.name}</strong></td><td class="sub">${r.description || ''}</td><td><code>${(r.permissions||[]).join(', ')}</code></td></tr>`).join('');
+  document.getElementById('sa-table').innerHTML = (sas || []).map(a => `
+    <tr><td><strong>${a.name}</strong></td><td><code>${a.role}</code></td><td><code>${a.token_prefix}</code></td><td><span class="pill ${a.revoked ? 'pill-red' : 'pill-green'}">${a.revoked ? 'revoked' : 'active'}</span></td></tr>`).join('') || '<tr><td colspan="4" class="sub">No service accounts yet</td></tr>';
+  document.getElementById('conns-table').innerHTML = (conns || []).slice().reverse().map(c => `
+    <tr><td><code>${c.workspace}</code></td><td>${c.user_upn || '—'}</td><td>${Number(c.duration_sec||0).toFixed(1)}s</td><td><code>${c.bytes_in}/${c.bytes_out} B</code></td><td><code>${c.source_ip || '—'}</code></td></tr>`).join('') || '<tr><td colspan="5" class="sub">Connect via ssh che.&lt;ws&gt; to record sessions</td></tr>';
+}
+
+async function batchWS(action) {
+  const names = Array.from(document.querySelectorAll('.ws-chk:checked')).map(c => c.value);
+  if (!names.length) return;
+  await fetch('/api/lifecycle/v1/ws/batch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action, names }) });
+  await refreshAll();
+}
+async function saveAppearance() {
+  await fetch('/api/lifecycle/v1/appearance', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ org_name: document.getElementById('ap-org').value, banner_text: document.getElementById('ap-banner').value, banner_color: 'blue' }) });
+  await refreshAll();
+}
+async function createSA() {
+  const r = await fetch('/api/lifecycle/v1/service-accounts', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name: document.getElementById('sa-name').value, role: document.getElementById('sa-role').value, ttl_days: 90 }) });
+  if (r.ok) { const d = await r.json(); document.getElementById('sa-token-out').textContent = 'Copy token once: ' + d.token; await refreshAll(); }
 }
 
 function renderAudit() {

@@ -62,7 +62,14 @@ func isAdminAPIRequest(method, path string) bool {
 		strings.HasPrefix(path, "/api/lifecycle/v1/quotas") ||
 		strings.HasPrefix(path, "/api/lifecycle/v1/notifications/") ||
 		strings.HasPrefix(path, "/api/lifecycle/v1/insights/") ||
-		strings.HasPrefix(path, "/api/lifecycle/scim/v2/") {
+		strings.HasPrefix(path, "/api/lifecycle/scim/v2/") ||
+		strings.HasPrefix(path, "/api/lifecycle/v1/roles") ||
+		strings.HasPrefix(path, "/api/lifecycle/v1/role-assignments") ||
+		strings.HasPrefix(path, "/api/lifecycle/v1/service-accounts") ||
+		strings.HasPrefix(path, "/api/lifecycle/v1/connections") {
+		return true
+	}
+	if method != http.MethodGet && strings.HasPrefix(path, "/api/lifecycle/v1/appearance") {
 		return true
 	}
 	if method != http.MethodGet && strings.HasPrefix(path, "/api/lifecycle/v1/templates/") {

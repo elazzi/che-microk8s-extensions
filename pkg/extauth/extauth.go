@@ -6,9 +6,16 @@
 package extauth
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -29,7 +36,79 @@ type Broker struct {
 	allowedHosts   map[string]struct{}
 	enterpriseOnly bool
 	tokens         map[string]TokenRecord // userUPN|host -> TokenRecord
+	stateFile      string
+	encKey         []byte // 32-byte AES-256-GCM key
 	clock          func() time.Time
+}
+
+// SetEncryptedStateFile enables AES-256-GCM encrypted persistence of Git tokens at rest.
+func (b *Broker) SetEncryptedStateFile(path string, passphrase string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stateFile = strings.TrimSpace(path)
+	sum := sha256.Sum256([]byte(passphrase))
+	b.encKey = sum[:]
+	if b.stateFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(b.stateFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	blk, err := aes.NewCipher(b.encKey)
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		return err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return errors.New("corrupt encrypted token store")
+	}
+	plain, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
+	if err != nil {
+		return fmt.Errorf("decrypt extauth store: %w", err)
+	}
+	var m map[string]TokenRecord
+	if err := json.Unmarshal(plain, &m); err != nil {
+		return err
+	}
+	if m != nil {
+		b.tokens = m
+	}
+	return nil
+}
+
+func (b *Broker) persistEncryptedLocked() {
+	if b.stateFile == "" || len(b.encKey) != 32 {
+		return
+	}
+	plain, err := json.Marshal(b.tokens)
+	if err != nil {
+		return
+	}
+	blk, err := aes.NewCipher(b.encKey)
+	if err != nil {
+		return
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		return
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	_, _ = rand.Read(nonce)
+	sealed := gcm.Seal(nonce, nonce, plain, nil)
+	if dir := filepath.Dir(b.stateFile); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o750)
+	}
+	tmp := b.stateFile + ".tmp"
+	if os.WriteFile(tmp, sealed, 0o600) == nil {
+		_ = os.Rename(tmp, b.stateFile)
+	}
 }
 
 // NewBroker constructs a Git external-auth Broker.
@@ -87,6 +166,7 @@ func (b *Broker) StoreToken(rec TokenRecord) error {
 	}
 	b.mu.Lock()
 	b.tokens[rec.UserUPN+"|"+rec.Host] = rec
+	b.persistEncryptedLocked()
 	b.mu.Unlock()
 	return nil
 }

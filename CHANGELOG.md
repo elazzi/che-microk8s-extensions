@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.0 (2026-12-12)
+
+**100% Clean-Room EPL-2.0 Coder Enterprise Parity Release for Ubuntu MicroK8s** — closing the final 6 Coder `v2.40.1` enterprise entitlements:
+
+- **Custom RBAC Roles & Role Assignments (`pkg/enterprise`):** `GET/POST /v1/roles`, `GET/POST /v1/role-assignments` (`platform-admin`, `template-admin`, `auditor`).
+- **Service Accounts & Revocable Scoped API Tokens (`pkg/enterprise`):** `GET/POST/DELETE /v1/service-accounts` minting SHA-256-hashed `che_sa_*` tokens.
+- **Per-Session SSH Connection Log (`pkg/enterprise` + `pkg/sshrelay`):** automatic tunnel-close recording of `duration_sec`, `bytes_in`, `bytes_out`, and `source_ip` (`GET /v1/connections`).
+- **White-Label Appearance & Announcement Banners (`pkg/enterprise` + `che-console`):** `GET/PUT /v1/appearance` rendered live across the Console.
+- **Workspace Batch Actions (`pkg/workspaces` + `che-console`):** `POST /v1/ws/batch` + row checkboxes for **Batch Start / Stop / Delete**.
+- **AES-256-GCM Encrypted External Auth Token Persistence (`pkg/extauth`):** encrypted at rest in `extauth.enc`.
+
 ## v0.13.0 (2026-12-12)
 
 Strict Admin Panel vs. User Panel RBAC separation (`cmd/che-console`):
