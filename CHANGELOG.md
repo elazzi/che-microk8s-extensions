@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.11.0 (2026-12-12)
+
+Mandatory authentication gate for the Enterprise Developer Console (`cmd/che-console`):
+
+- **Console Authentication & Session Security (`cmd/che-console/auth.go`):**
+  - Enforces authentication by default (`--require-auth=true`): unauthenticated browser hits redirect (`302`) to `/login`, and unauthenticated `/api/*` calls return `401 Unauthorized`.
+  - Issues HMAC-SHA256 signed `HttpOnly; SameSite=Lax` session cookies (8h TTL), trusts Entra ID `oauth2-proxy` headers (`X-Forwarded-Email`, `X-Forwarded-Groups`) behind MicroK8s Ingress, propagates verified identity downstream, and adds `/auth/me` + `/logout` **Sign Out** button.
+
 ## v0.10.0 (2026-12-12)
 
 Coder-exact zero-config wildcard SSH (`Host che.*`) & authenticated HTTP Upgrade socket relay:
