@@ -160,10 +160,27 @@ func parseAccounts(spec string) map[string]localAccount {
 }
 
 func (a *authConfig) ensureSecret() {
-	if len(a.SigningSecret) == 0 {
-		buf := make([]byte, 32)
-		_, _ = rand.Read(buf)
-		a.SigningSecret = buf
+	if len(a.SigningSecret) > 0 {
+		return
+	}
+	var keyPath string
+	if strings.TrimSpace(a.OIDCFile) != "" {
+		keyPath = filepath.Join(filepath.Dir(a.OIDCFile), ".signing.key")
+	} else if strings.TrimSpace(a.UsersFile) != "" {
+		keyPath = filepath.Join(filepath.Dir(a.UsersFile), ".signing.key")
+	}
+	if keyPath != "" {
+		if raw, err := os.ReadFile(keyPath); err == nil && len(raw) >= 32 {
+			a.SigningSecret = raw[:32]
+			return
+		}
+	}
+	buf := make([]byte, 32)
+	_, _ = rand.Read(buf)
+	a.SigningSecret = buf
+	if keyPath != "" {
+		_ = os.MkdirAll(filepath.Dir(keyPath), 0o750)
+		_ = os.WriteFile(keyPath, buf, 0o600)
 	}
 }
 
