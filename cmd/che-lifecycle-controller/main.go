@@ -199,6 +199,7 @@ func main() {
 	rootMux.Handle("/v1/service-accounts", entStore.HTTPHandler())
 	rootMux.Handle("/v1/connections", entStore.HTTPHandler())
 	rootMux.Handle("/v1/appearance", entStore.HTTPHandler())
+	rootMux.Handle("/v1/deployment-settings", entStore.HTTPHandler())
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 
