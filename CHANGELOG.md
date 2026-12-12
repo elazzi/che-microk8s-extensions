@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.12.0 (2026-12-12)
+
+Full end-to-end Workspace Creation, Start, Stop, and Delete lifecycle (`pkg/workspaces` + `che-console` UI):
+
+- **Live Workspace Provisioner (`pkg/workspaces`):**
+  - Enforces Entra ID group template ACLs (`403` for unauthorized groups) and per-group resource quotas (`403` when over budget), creates isolated persistent `/projects` folders with starter code, spawns a dedicated `che-agent` SSH server per workspace, registers `che.<name>` automatically in `sshrelay`, logs build events, and emits SIEM audit records (`GET/POST /v1/ws`, `POST /v1/ws/<name>/{start,stop}`, `DELETE /v1/ws/<name>`).
+- **Enterprise Console UI (`cmd/che-console`):**
+  - Added **`+ Create Workspace`** modal (live template catalog dropdown + curated preset picker) and per-workspace **`Open in VS Code`** (`che.<name>`), **`Open in Browser`**, **`Logs`**, **`Start`**, **`Stop`**, and **`Delete`** controls.
+
 ## v0.11.0 (2026-12-12)
 
 Mandatory authentication gate for the Enterprise Developer Console (`cmd/che-console`):
