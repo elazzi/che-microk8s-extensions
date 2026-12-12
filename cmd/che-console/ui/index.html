@@ -72,12 +72,13 @@
     <nav class="nav">
       <button id="tab-workspaces" class="active" onclick="showTab('workspaces')">Workspaces</button>
       <button id="tab-templates" onclick="showTab('templates')">Templates</button>
-      <button id="tab-insights" onclick="showTab('insights')">Insights &amp; MCP</button>
-      <button id="tab-audit" onclick="showTab('audit')">Audit Logs</button>
-      <button id="tab-quotas" onclick="showTab('quotas')">Quotas &amp; SCIM</button>
+      <button id="tab-insights" class="admin-only" onclick="showTab('insights')">Admin: Insights &amp; MCP</button>
+      <button id="tab-audit" class="admin-only" onclick="showTab('audit')">Admin: Audit Logs</button>
+      <button id="tab-quotas" class="admin-only" onclick="showTab('quotas')">Admin: Quotas &amp; SCIM</button>
     </nav>
   </div>
   <div class="user-chip">
+    <span id="role-badge" class="pill pill-blue">DEVELOPER</span>
     <span class="pill pill-purple">GitHub Copilot Enterprise</span>
     <div class="avatar" id="user-avatar">U</div>
     <span id="user-label"><strong>Authenticating...</strong></span>
@@ -126,8 +127,8 @@
     <div class="page-head">
       <div><h1>Templates &amp; Curated Presets</h1><div class="sub">Immutable DevWorkspaceTemplate versioning, Entra ID group ACLs, and PowerStore prebuild presets</div></div>
     </div>
-    <div class="panel">
-      <h2>Publish New Immutable Template Version</h2>
+    <div id="admin-publish-panel" class="panel admin-only">
+      <h2>Publish New Immutable Template Version (Admin Only)</h2>
       <div class="form-row">
         <div><label>Template Name</label><input id="tpl-name" value="local-dev-copilot"/></div>
         <div><label>Version</label><input id="tpl-ver" value="v1.1.0"/></div>
@@ -272,27 +273,42 @@ async function getJSON(url, fallback) {
 }
 
 async function refreshAll() {
-  const me = await getJSON('/auth/me', null);
+  const me = await getJSON('/auth/me', { email: 'ubuntu@corp.internal', groups: [], role: 'user' });
+  const isAdmin = me && me.role === 'admin';
+  const myGroups = new Set((me.groups || []).map(g => g.trim()));
   if (me && me.email) {
     document.getElementById('user-avatar').textContent = me.email[0].toUpperCase();
     document.getElementById('user-label').innerHTML = `<strong>${me.email}</strong> (${(me.groups||[]).join(', ')})`;
+    const rb = document.getElementById('role-badge');
+    rb.textContent = isAdmin ? 'ADMIN PANEL' : 'USER PANEL';
+    rb.className = isAdmin ? 'pill pill-amber' : 'pill pill-blue';
   }
-  const [wsDoc, managedWS, tel, templates, shares, insights, auditDoc, quotas, scimUsers, scimGroups, mcpRes] = await Promise.all([
+  document.querySelectorAll('.admin-only').forEach(el => {
+    el.style.display = isAdmin ? '' : 'none';
+  });
+
+  const [wsDoc, managedWS, tel, rawTemplates, shares, insights, auditDoc, quotas, scimUsers, scimGroups, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
     getJSON('/api/lifecycle/v1/templates', []),
     getJSON('/api/lifecycle/v1/shares', []),
-    getJSON('/api/lifecycle/v1/insights/summary', {}),
-    getJSON('/api/lifecycle/v1/audit?limit=50', { events: [] }),
-    getJSON('/api/lifecycle/v1/quotas', []),
-    getJSON('/api/lifecycle/scim/v2/Users', { Resources: [] }),
-    getJSON('/api/lifecycle/scim/v2/Groups', { Resources: [] }),
+    isAdmin ? getJSON('/api/lifecycle/v1/insights/summary', {}) : Promise.resolve({}),
+    isAdmin ? getJSON('/api/lifecycle/v1/audit?limit=50', { events: [] }) : Promise.resolve({ events: [] }),
+    isAdmin ? getJSON('/api/lifecycle/v1/quotas', []) : Promise.resolve([]),
+    isAdmin ? getJSON('/api/lifecycle/scim/v2/Users', { Resources: [] }) : Promise.resolve({ Resources: [] }),
+    isAdmin ? getJSON('/api/lifecycle/scim/v2/Groups', { Resources: [] }) : Promise.resolve({ Resources: [] }),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     }).then(r => r.json()).catch(() => ({ result: { tools: [] } }))
   ]);
+
+  // Non-admins only see templates authorized for their Entra ID groups
+  const templates = isAdmin ? rawTemplates : rawTemplates.filter(t =>
+    !(t.allowed_entra_groups && t.allowed_entra_groups.length) ||
+    t.allowed_entra_groups.some(g => myGroups.has(g))
+  );
 
   const sys = tel.system || {};
   const wss = wsDoc.workspaces || [];
@@ -308,7 +324,7 @@ async function refreshAll() {
     document.getElementById('outdated-text').textContent = `Workspace local-dev is pinned to v1.0.0; active template version is ${activeTpl.version}.`;
   }
 
-  const allWS = [
+  const allWSUnfiltered = [
     ...(wss.length ? wss : [{ workspace: 'local-dev', namespace: 'local-che', actor: 'ubuntu@corp.internal', stopped: false, active_connections: 0 }]).map(w => ({
       name: w.workspace, namespace: w.namespace, owner: w.actor || 'ubuntu@corp.internal', status: w.stopped ? 'stopped' : 'running',
       workDir: '/opt/che-microk8s/storage/workspaces/' + w.workspace + '/projects', managed: false, template: 'local-dev-copilot'
@@ -318,6 +334,8 @@ async function refreshAll() {
       workDir: m.work_dir || ('/opt/che-microk8s/storage/workspaces/' + m.name + '/projects'), managed: true, template: `${m.template_name}@${m.template_version}`
     }))
   ];
+  // Admins see all users' workspaces; standard users see ONLY their own workspaces
+  const allWS = isAdmin ? allWSUnfiltered : allWSUnfiltered.filter(w => (w.owner || '').toLowerCase() === (me.email || '').toLowerCase());
 
   document.getElementById('ws-kpis').innerHTML = `
     <div class="kpi"><div class="k">Active Workspaces</div><div class="v">${allWS.filter(w=>w.status==='running').length} / ${allWS.length}</div><div class="d">Wildcard SSH Relay + PowerStore CSI</div></div>

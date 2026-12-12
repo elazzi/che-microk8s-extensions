@@ -22,6 +22,7 @@ const sessionCookieName = "che_console_session"
 type sessionUser struct {
 	Email  string   `json:"email"`
 	Groups []string `json:"groups"`
+	Role   string   `json:"role"` // admin | user
 	Exp    int64    `json:"exp"`
 }
 
@@ -35,9 +36,42 @@ type authConfig struct {
 	Enabled       bool
 	SigningSecret []byte
 	Accounts      map[string]localAccount // lowercase email -> account
+	AdminGroups   []string
 	OIDCIssuer    string
 	OIDCClientID  string
 	RedirectURL   string
+}
+
+func (a *authConfig) roleForGroups(groups []string) string {
+	admins := a.AdminGroups
+	if len(admins) == 0 {
+		admins = []string{"che-admins"}
+	}
+	for _, g := range groups {
+		for _, adm := range admins {
+			if strings.EqualFold(strings.TrimSpace(g), strings.TrimSpace(adm)) {
+				return "admin"
+			}
+		}
+	}
+	return "user"
+}
+
+func isAdminAPIRequest(method, path string) bool {
+	if strings.HasPrefix(path, "/api/lifecycle/v1/audit") ||
+		strings.HasPrefix(path, "/api/lifecycle/v1/quotas") ||
+		strings.HasPrefix(path, "/api/lifecycle/v1/notifications/") ||
+		strings.HasPrefix(path, "/api/lifecycle/v1/insights/") ||
+		strings.HasPrefix(path, "/api/lifecycle/scim/v2/") {
+		return true
+	}
+	if method != http.MethodGet && strings.HasPrefix(path, "/api/lifecycle/v1/templates/") {
+		return true
+	}
+	if method != http.MethodGet && strings.HasPrefix(path, "/api/lifecycle/v1/prebuilds") {
+		return true
+	}
+	return false
 }
 
 func parseAccounts(spec string) map[string]localAccount {
@@ -115,14 +149,18 @@ func (a *authConfig) currentUser(r *http.Request) (sessionUser, bool) {
 				groups = append(groups, t)
 			}
 		}
-		return sessionUser{Email: email, Groups: groups, Exp: time.Now().Add(time.Hour).Unix()}, true
+		return sessionUser{Email: email, Groups: groups, Role: a.roleForGroups(groups), Exp: time.Now().Add(time.Hour).Unix()}, true
 	}
 	// 2. Signed HttpOnly session cookie
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil {
 		return sessionUser{}, false
 	}
-	return a.verifySession(c.Value)
+	u, ok := a.verifySession(c.Value)
+	if ok && u.Role == "" {
+		u.Role = a.roleForGroups(u.Groups)
+	}
+	return u, ok
 }
 
 func (a *authConfig) wrap(next http.Handler) http.Handler {
@@ -149,6 +187,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			tok := a.signSession(sessionUser{
 				Email:  acc.Email,
 				Groups: acc.Groups,
+				Role:   a.roleForGroups(acc.Groups),
 				Exp:    time.Now().Add(8 * time.Hour).Unix(),
 			})
 			http.SetCookie(w, &http.Cookie{
@@ -211,10 +250,15 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			http.Redirect(w, r, "/login", http.StatusFound)
 			return
 		}
+		if u.Role != "admin" && isAdminAPIRequest(r.Method, r.URL.Path) {
+			http.Error(w, `{"error":"forbidden: platform admin role (che-admins) required"}`, http.StatusForbidden)
+			return
+		}
 		// Propagate verified user identity & Entra groups downstream to che-lifecycle-controller / port-share proxy
 		r2 := r.Clone(r.Context())
 		r2.Header.Set("X-Forwarded-Email", u.Email)
 		r2.Header.Set("X-Forwarded-Groups", strings.Join(u.Groups, ","))
+		r2.Header.Set("X-Che-Role", u.Role)
 		next.ServeHTTP(w, r2)
 	})
 
