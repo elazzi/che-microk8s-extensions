@@ -89,7 +89,8 @@ roleRef:
   name: che-policy-webhook
 ---
 # Minimal RBAC for che-lifecycle-controller: read/patch DevWorkspaces for
-# server-side idle autostop and weekday cron autostart.
+# server-side idle autostop and weekday cron autostart, plus per-user
+# <user>-che Namespace, ResourceQuota, dedicated RWO PVC, and isolated Pod provisioning.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -102,8 +103,8 @@ rules:
     resources: ["devworkspaces"]
     verbs: ["get", "list", "watch", "patch"]
   - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+    resources: ["namespaces", "resourcequotas", "persistentvolumeclaims", "pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

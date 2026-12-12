@@ -235,14 +235,16 @@ spec:
           image: "{{ .Values.image.registry }}/che-lifecycle-controller:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
-            - name: LISTEN_ADDR
+            - name: LIFECYCLE_ADDR
               value: ":{{ .Values.lifecycle.port }}"
-            - name: DEFAULT_IDLE_TTL
+            - name: LIFECYCLE_DEFAULT_IDLE_TTL
               value: {{ .Values.lifecycle.defaultIdleTTL | quote }}
-            - name: DEFAULT_MAX_LIFETIME
+            - name: LIFECYCLE_MAX_DEADLINE
               value: {{ .Values.lifecycle.defaultMaxLifetime | quote }}
-            - name: CHECK_INTERVAL
+            - name: LIFECYCLE_SWEEP_INTERVAL
               value: {{ .Values.lifecycle.checkInterval | quote }}
+            - name: CHE_WORKSPACE_STORAGE_CLASS
+              value: {{ .Values.lifecycle.workspaceStorageClass | quote }}
           ports:
             - name: http
               containerPort: {{ .Values.lifecycle.port }}

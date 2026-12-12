@@ -4,7 +4,7 @@ templatesNamespace: che-templates
 
 image:
   registry: ghcr.io/elazzi
-  tag: "v0.3.0"
+  tag: "v1.6.0"
   pullPolicy: IfNotPresent
 
 entraID:
@@ -46,6 +46,7 @@ lifecycle:
   defaultIdleTTL: "30m"
   defaultMaxLifetime: "12h"
   checkInterval: "30s"
+  workspaceStorageClass: "powerstore-ext4"
 
 podSync:
   port: 8095
