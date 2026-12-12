@@ -27,6 +27,7 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/scim"
 	"github.com/elazzi/che-microk8s-extensions/pkg/sshrelay"
 	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
+	"github.com/elazzi/che-microk8s-extensions/pkg/workspaces"
 )
 
 func main() {
@@ -39,6 +40,9 @@ func main() {
 		stateDir           = flag.String("state-dir", os.Getenv("LIFECYCLE_STATE_DIR"), "Optional directory for persistent templates.json, shares.json, and quotas.json across restarts")
 		notifyWebhookURL   = flag.String("notify-webhook-url", os.Getenv("NOTIFY_WEBHOOK_URL"), "Optional webhook URL (Teams/Slack/generic) for lifecycle and security notifications")
 		scimBearerToken    = flag.String("scim-token", os.Getenv("SCIM_BEARER_TOKEN"), "Optional bearer token protecting Azure Entra ID /scim/v2/* provisioning endpoints")
+		workspacesRoot     = flag.String("workspaces-root", os.Getenv("CHE_WORKSPACES_ROOT"), "Optional directory where newly created workspaces store persistent /projects folders")
+		agentBin           = flag.String("agent-bin", os.Getenv("CHE_AGENT_BIN"), "Optional che-agent binary path spawned per newly created workspace")
+		caPubKeyFile       = flag.String("ca-pubkey-file", os.Getenv("CHE_SSH_CA_PUBKEY_FILE"), "Optional SSH CA public key passed to spawned che-agent instances")
 		schedulesFile      = flag.String("schedules-file", os.Getenv("LIFECYCLE_SCHEDULES_FILE"), "Optional YAML file defining cron autostart schedules")
 		kubeAPIURL         = flag.String("kube-api-url", os.Getenv("KUBE_API_URL"), "Optional explicit Kubernetes API server URL (defaults to in-cluster ServiceAccount config)")
 		kubeBearerToken    = flag.String("kube-token", os.Getenv("KUBE_BEARER_TOKEN"), "Optional bearer token when --kube-api-url is specified")
@@ -112,6 +116,17 @@ func main() {
 	})
 	gitAuth := extauth.NewBroker(nil, true, nil)
 	sshRelay := sshrelay.NewRelay()
+	wsMgr := workspaces.NewManager(workspaces.Config{
+		WorkspacesRoot: *workspacesRoot,
+		AgentBin:       *agentBin,
+		CAPubKeyFile:   *caPubKeyFile,
+		LifecycleURL:   "http://127.0.0.1:18090",
+		Templates:      templateReg,
+		Quotas:         quotaMgr,
+		Relay:          sshRelay,
+		BuildLogs:      buildLogs,
+		Audit:          auditLogger,
+	})
 	if *stateDir != "" {
 		if err := templateReg.SetStateFile(filepath.Join(*stateDir, "templates.json")); err != nil {
 			log.Fatalf("load template registry state: %v", err)
@@ -131,8 +146,11 @@ func main() {
 		if err := sshRelay.SetStateFile(filepath.Join(*stateDir, "ssh_endpoints.json")); err != nil {
 			log.Fatalf("load ssh relay state: %v", err)
 		}
+		if err := wsMgr.SetStateFile(filepath.Join(*stateDir, "workspaces.json")); err != nil {
+			log.Fatalf("load workspaces state: %v", err)
+		}
 	}
-	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.10.0")
+	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.12.0")
 	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, scimStore, auditLogger)
 
 	rootMux := http.NewServeMux()
@@ -152,6 +170,8 @@ func main() {
 	rootMux.Handle("/v1/ssh-endpoints", sshRelay.HTTPHandler())
 	rootMux.Handle("/v1/ssh-endpoints/", sshRelay.HTTPHandler())
 	rootMux.Handle("/v1/ssh-relay/", sshRelay.HTTPHandler())
+	rootMux.Handle("/v1/ws", wsMgr.HTTPHandler())
+	rootMux.Handle("/v1/ws/", wsMgr.HTTPHandler())
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 

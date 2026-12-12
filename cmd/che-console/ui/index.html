@@ -89,10 +89,11 @@
   <!-- 1. WORKSPACES VIEW -->
   <section id="view-workspaces" class="view active">
     <div class="page-head">
-      <div><h1>Workspaces</h1><div class="sub">Direct routable IPv4 SSH (Entra Ed25519 CA) &bull; Dell PowerStore CSI &bull; Zero-Trust Copilot Egress</div></div>
+      <div><h1>Workspaces</h1><div class="sub">Zero-Config Wildcard SSH Relay (Entra Ed25519 CA) &bull; Dell PowerStore CSI &bull; Zero-Trust Copilot Egress</div></div>
       <div class="btn-row">
         <button class="btn" onclick="refreshAll()">Refresh Live State</button>
-        <button id="btn-top-share" class="btn btn-primary" onclick="openShareModal()">+ Share Workspace Port</button>
+        <button id="btn-create-ws" class="btn btn-primary" onclick="openCreateWS()">+ Create Workspace</button>
+        <button id="btn-top-share" class="btn" onclick="openShareModal()">+ Share Port</button>
       </div>
     </div>
 
@@ -212,6 +213,21 @@
   </section>
 </main>
 
+<!-- Create Workspace Modal -->
+<div id="create-ws-modal" class="overlay">
+  <div class="modal">
+    <h2 style="margin-top:0">Create New Workspace</h2>
+    <div style="margin-bottom:10px"><label>Workspace Name</label><input id="cws-name" placeholder="ws-python-ml" value="ws-python-ml"/></div>
+    <div style="margin-bottom:10px"><label>Template (Entra ID Group-Authorized)</label><select id="cws-tpl"></select></div>
+    <div style="margin-bottom:10px"><label>Curated Preset</label><select id="cws-preset"><option value="standard-4cpu">standard-4cpu (4 vCPU, 8 GiB RAM, 30 GiB PVC)</option><option value="large-16cpu">large-16cpu (16 vCPU, 32 GiB RAM, 50 GiB PVC)</option></select></div>
+    <div class="btn-row">
+      <button id="btn-submit-ws" class="btn btn-primary" onclick="submitCreateWS()">Create &amp; Provision Workspace</button>
+      <button class="btn" onclick="closeCreateWS()">Close</button>
+    </div>
+    <div id="cws-msg" style="margin-top:10px;font-size:12px;color:#4ade80"></div>
+  </div>
+</div>
+
 <!-- Port Share Modal -->
 <div id="share-modal" class="overlay">
   <div class="modal">
@@ -261,8 +277,9 @@ async function refreshAll() {
     document.getElementById('user-avatar').textContent = me.email[0].toUpperCase();
     document.getElementById('user-label').innerHTML = `<strong>${me.email}</strong> (${(me.groups||[]).join(', ')})`;
   }
-  const [wsDoc, tel, templates, shares, insights, auditDoc, quotas, scimUsers, scimGroups, mcpRes] = await Promise.all([
+  const [wsDoc, managedWS, tel, templates, shares, insights, auditDoc, quotas, scimUsers, scimGroups, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
+    getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
     getJSON('/api/lifecycle/v1/templates', []),
     getJSON('/api/lifecycle/v1/shares', []),
@@ -279,30 +296,50 @@ async function refreshAll() {
 
   const sys = tel.system || {};
   const wss = wsDoc.workspaces || [];
+  const tplSelect = document.getElementById('cws-tpl');
+  if (tplSelect) {
+    const prev = tplSelect.value;
+    tplSelect.innerHTML = templates.map(t => `<option value="${t.template_name}">${t.template_name} (${t.version})</option>`).join('');
+    if (prev && templates.some(t => t.template_name === prev)) tplSelect.value = prev;
+  }
   const activeTpl = templates.find(t => t.template_name === 'local-dev-copilot');
   if (activeTpl && activeTpl.version && activeTpl.version !== 'v1.0.0') {
     document.getElementById('outdated-banner').style.display = 'flex';
     document.getElementById('outdated-text').textContent = `Workspace local-dev is pinned to v1.0.0; active template version is ${activeTpl.version}.`;
   }
 
+  const allWS = [
+    ...(wss.length ? wss : [{ workspace: 'local-dev', namespace: 'local-che', actor: 'ubuntu@corp.internal', stopped: false, active_connections: 0 }]).map(w => ({
+      name: w.workspace, namespace: w.namespace, owner: w.actor || 'ubuntu@corp.internal', status: w.stopped ? 'stopped' : 'running',
+      workDir: '/opt/che-microk8s/storage/workspaces/' + w.workspace + '/projects', managed: false, template: 'local-dev-copilot'
+    })),
+    ...(managedWS || []).map(m => ({
+      name: m.name, namespace: m.namespace, owner: m.owner_upn, status: m.status,
+      workDir: m.work_dir || ('/opt/che-microk8s/storage/workspaces/' + m.name + '/projects'), managed: true, template: `${m.template_name}@${m.template_version}`
+    }))
+  ];
+
   document.getElementById('ws-kpis').innerHTML = `
-    <div class="kpi"><div class="k">Running Workspaces</div><div class="v">${wss.length || 1}</div><div class="d">Routable IPv4 + PowerStore CSI</div></div>
+    <div class="kpi"><div class="k">Active Workspaces</div><div class="v">${allWS.filter(w=>w.status==='running').length} / ${allWS.length}</div><div class="d">Wildcard SSH Relay + PowerStore CSI</div></div>
     <div class="kpi"><div class="k">Host Compute</div><div class="v">${sys.num_cpu || 0} vCPU</div><div class="d">Load 1m: ${(sys.load_1m || 0).toFixed(2)}</div></div>
     <div class="kpi"><div class="k">Memory Available</div><div class="v">${sys.mem_avail_mib || 0} MiB</div><div class="d">of ${sys.mem_total_mib || 0} MiB total</div></div>
     <div class="kpi"><div class="k">MCP Agent Tools</div><div class="v">${(mcpRes.result?.tools || []).length}</div><div class="d">Copilot Enterprise Agent Mode</div></div>`;
 
-  const rowList = wss.length ? wss : [{ workspace: 'local-dev', namespace: 'local-che', actor: 'user@localhost', stopped: false, active_connections: 0 }];
-  document.getElementById('ws-table').innerHTML = rowList.map(w => `
+  const webOrigin = VSCODE_WEB.split('?')[0];
+  document.getElementById('ws-table').innerHTML = allWS.map(w => `
     <tr>
-      <td><strong>${w.workspace}</strong><br/><span class="sub">${w.namespace} &bull; ${w.actor || 'user@localhost'}</span></td>
-      <td><span class="pill ${w.stopped ? 'pill-amber' : 'pill-green'}">${w.stopped ? 'Stopped' : 'Running'}</span></td>
-      <td><code>${sys.num_cpu || 0} CPU</code> &bull; <code>${sys.mem_avail_mib || 0} MiB free</code><br/><span class="sub">SSH sessions: ${w.active_connections || 0}</span></td>
-      <td><code>127.0.0.1:2222</code><br/><span class="pill pill-purple" style="margin-top:4px">Copilot Enterprise Only</span></td>
+      <td><strong>${w.name}</strong><br/><span class="sub">${w.namespace} &bull; ${w.owner} &bull; <code>${w.template}</code></span></td>
+      <td><span class="pill ${w.status === 'stopped' ? 'pill-amber' : 'pill-green'}">${w.status === 'stopped' ? 'Stopped' : 'Running'}</span></td>
+      <td><code>${sys.num_cpu || 0} CPU</code> &bull; <code>${sys.mem_avail_mib || 0} MiB free</code></td>
+      <td><code>che.${w.name}</code> (SSH Relay)<br/><span class="pill pill-purple" style="margin-top:4px">Copilot Enterprise Only</span></td>
       <td><div class="btn-row">
-        <a class="btn btn-primary" href="${VSCODE_SSH}">Open in Windows VS Code</a>
-        <a class="btn" href="${VSCODE_WEB}">Open in Browser</a>
-        <button class="btn" onclick="openShareModal()">Port Share</button>
-        <button id="btn-open-logs" class="btn" onclick="openLogs()">Build Logs</button>
+        <a class="btn btn-primary" href="vscode://vscode-remote/ssh-remote+che.${w.name}${w.workDir}">Open in VS Code</a>
+        <a class="btn" href="${webOrigin}?folder=${encodeURIComponent(w.workDir)}">Open in Browser</a>
+        <button class="btn" onclick="openLogsFor('${w.name}')">Logs</button>
+        ${w.managed ? (w.status === 'running'
+          ? `<button class="btn" onclick="wsAction('${w.name}','stop')">Stop</button>`
+          : `<button class="btn" onclick="wsAction('${w.name}','start')">Start</button>`) +
+          `<button class="btn" onclick="deleteWS('${w.name}')">Delete</button>` : `<button class="btn" onclick="openShareModal()">Port Share</button>`}
       </div></td>
     </tr>`).join('');
 
@@ -404,11 +441,38 @@ async function submitShare() {
   if (r.ok) { document.getElementById('share-msg').textContent = `Share "${body.id}" live at /share/${body.id}/`; await refreshAll(); }
 }
 
-async function openLogs() {
-  document.getElementById('log-drawer').classList.add('open');
-  const logs = await getJSON('/api/lifecycle/v1/builds/logs?workspace=local-dev', []);
-  document.getElementById('logs-pre').textContent = logs.map(e => `${e.timestamp} [${e.stage}/${e.level}] ${e.message}`).join('\n');
+function openCreateWS() { document.getElementById('create-ws-modal').classList.add('open'); document.getElementById('cws-msg').textContent = ''; }
+function closeCreateWS() { document.getElementById('create-ws-modal').classList.remove('open'); }
+async function submitCreateWS() {
+  const body = {
+    name: document.getElementById('cws-name').value.trim(),
+    template_name: document.getElementById('cws-tpl').value,
+    preset: document.getElementById('cws-preset').value
+  };
+  const r = await fetch('/api/lifecycle/v1/ws', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  if (r.ok) {
+    document.getElementById('cws-msg').style.color = '#4ade80';
+    document.getElementById('cws-msg').textContent = `Workspace "${body.name}" provisioned & SSH relay ready (che.${body.name})!`;
+    await refreshAll();
+  } else {
+    document.getElementById('cws-msg').style.color = '#f87171';
+    document.getElementById('cws-msg').textContent = await r.text();
+  }
 }
+async function wsAction(name, act) {
+  await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/${act}`, { method: 'POST' });
+  await refreshAll();
+}
+async function deleteWS(name) {
+  await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  await refreshAll();
+}
+async function openLogsFor(ws) {
+  document.getElementById('log-drawer').classList.add('open');
+  const logs = await getJSON('/api/lifecycle/v1/builds/logs?workspace=' + encodeURIComponent(ws), []);
+  document.getElementById('logs-pre').textContent = logs.map(e => `${e.timestamp} [${e.stage}/${e.level}] ${e.message}`).join('\n') || 'No build logs yet.';
+}
+async function openLogs() { return openLogsFor('local-dev'); }
 function closeLogs() { document.getElementById('log-drawer').classList.remove('open'); }
 
 refreshAll();

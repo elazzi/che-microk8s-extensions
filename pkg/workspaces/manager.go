@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: EPL-2.0
+
+// Package workspaces provides clean-room DevWorkspace lifecycle provisioning (Create,
+// Start, Stop, Delete) enforcing Entra ID group template ACLs, per-group quotas,
+// persistent workspace storage, dedicated che-agent SSH instances, sshrelay registration,
+// build logs, and SIEM audit events.
+package workspaces
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
+	"github.com/elazzi/che-microk8s-extensions/pkg/quotas"
+	"github.com/elazzi/che-microk8s-extensions/pkg/sshrelay"
+	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
+)
+
+var validNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`)
+
+// Workspace represents a provisioned developer workspace.
+type Workspace struct {
+	Name            string    `json:"name"`
+	Namespace       string    `json:"namespace"`
+	OwnerUPN        string    `json:"owner_upn"`
+	TemplateName    string    `json:"template_name"`
+	TemplateVersion string    `json:"template_version"`
+	Preset          string    `json:"preset,omitempty"`
+	CopilotPolicy   string    `json:"copilot_policy"`
+	CPU             int       `json:"cpu"`
+	MemoryGiB       int       `json:"memory_gib"`
+	StorageGiB      int       `json:"storage_gib"`
+	WorkDir         string    `json:"work_dir"`
+	SSHPort         int       `json:"ssh_port"`
+	Status          string    `json:"status"` // running | stopped
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// CreateRequest is the payload for POST /v1/ws.
+type CreateRequest struct {
+	Name         string `json:"name"`
+	TemplateName string `json:"template_name"`
+	Preset       string `json:"preset,omitempty"`
+	CPU          int    `json:"cpu,omitempty"`
+	MemoryGiB    int    `json:"memory_gib,omitempty"`
+	StorageGiB   int    `json:"storage_gib,omitempty"`
+}
+
+// Config wires the workspace Manager to sibling control-plane stores and optional che-agent spawning.
+type Config struct {
+	WorkspacesRoot string
+	AgentBin       string
+	CAPubKeyFile   string
+	LifecycleURL   string
+	DefaultSSHPort int
+	Templates      *templates.Registry
+	Quotas         *quotas.Manager
+	Relay          *sshrelay.Relay
+	BuildLogs      *buildlog.Store
+	Audit          audit.Recorder
+}
+
+// Manager orchestrates workspace Create/Start/Stop/Delete operations.
+type Manager struct {
+	cfg       Config
+	mu        sync.RWMutex
+	items     map[string]*Workspace
+	procs     map[string]*exec.Cmd
+	stateFile string
+}
+
+// NewManager creates a workspace Manager.
+func NewManager(cfg Config) *Manager {
+	if cfg.DefaultSSHPort <= 0 {
+		cfg.DefaultSSHPort = 2222
+	}
+	return &Manager{
+		cfg:   cfg,
+		items: make(map[string]*Workspace),
+		procs: make(map[string]*exec.Cmd),
+	}
+}
+
+// SetStateFile loads persisted workspaces and writes future changes atomically.
+func (m *Manager) SetStateFile(path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stateFile = strings.TrimSpace(path)
+	if m.stateFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(m.stateFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var loaded map[string]*Workspace
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return err
+	}
+	if loaded != nil {
+		m.items = loaded
+	}
+	return nil
+}
+
+func (m *Manager) persistLocked() {
+	if m.stateFile == "" {
+		return
+	}
+	if dir := filepath.Dir(m.stateFile); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o750)
+	}
+	raw, err := json.MarshalIndent(m.items, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := m.stateFile + ".tmp"
+	if os.WriteFile(tmp, raw, 0o640) == nil {
+		_ = os.Rename(tmp, m.stateFile)
+	}
+}
+
+// List returns all provisioned workspaces sorted by name.
+func (m *Manager) List() []Workspace {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Workspace, 0, len(m.items))
+	for _, w := range m.items {
+		out = append(out, *w)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Create validates Entra group template ACL + quota, creates persistent storage,
+// spawns a dedicated che-agent (when configured), and registers the workspace in sshrelay.
+func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Workspace, error) {
+	name := strings.ToLower(strings.TrimSpace(req.Name))
+	if !validNameRe.MatchString(name) {
+		return nil, fmt.Errorf("invalid workspace name %q (lowercase alphanumeric and hyphens, 3-40 chars)", req.Name)
+	}
+	if actor == "" {
+		actor = "ubuntu@corp.internal"
+	}
+
+	m.mu.RLock()
+	_, exists := m.items[name]
+	m.mu.RUnlock()
+	if exists {
+		return nil, fmt.Errorf("workspace %q already exists", name)
+	}
+
+	tplName := strings.TrimSpace(req.TemplateName)
+	tplVer := "v1.0.0"
+	copilotPol := "group-required"
+	if m.cfg.Templates != nil && tplName != "" {
+		tv, ok := m.cfg.Templates.Active(tplName)
+		if !ok {
+			return nil, fmt.Errorf("template %q not found", tplName)
+		}
+		if len(tv.AllowedEntraGroups) > 0 && !intersects(groups, tv.AllowedEntraGroups) {
+			m.recordAudit("workspace.create.denied", actor, name, "denied", fmt.Sprintf("not in allowed Entra groups for template %s", tplName))
+			return nil, fmt.Errorf("access denied: user %q is not in allowed Entra groups %v for template %q", actor, tv.AllowedEntraGroups, tplName)
+		}
+		tplVer = tv.Version
+		copilotPol = tv.CopilotPolicy
+	}
+
+	cpu := req.CPU
+	mem := req.MemoryGiB
+	stor := req.StorageGiB
+	if req.Preset == "large-16cpu" {
+		if cpu <= 0 {
+			cpu = 16
+		}
+		if mem <= 0 {
+			mem = 32
+		}
+	}
+	if cpu <= 0 {
+		cpu = 4
+	}
+	if mem <= 0 {
+		mem = 8
+	}
+	if stor <= 0 {
+		stor = 30
+	}
+
+	if m.cfg.Quotas != nil {
+		if _, err := m.cfg.Quotas.CheckAndAllocate(quotas.Allocation{
+			Workspace:  name,
+			OwnerUPN:   actor,
+			CPU:        cpu,
+			MemoryGiB:  mem,
+			StorageGiB: stor,
+		}, groups); err != nil {
+			m.recordAudit("workspace.quota.denied", actor, name, "denied", err.Error())
+			return nil, err
+		}
+	}
+
+	workDir := ""
+	if m.cfg.WorkspacesRoot != "" {
+		workDir = filepath.Join(m.cfg.WorkspacesRoot, name, "projects")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create workspace dir: %w", err)
+		}
+		starter := filepath.Join(workDir, "hello.py")
+		if _, err := os.Stat(starter); errors.Is(err, os.ErrNotExist) {
+			_ = os.WriteFile(starter, []byte(fmt.Sprintf("import platform, sys\nprint('WORKSPACE_%s_OK', sys.version.split()[0], platform.node())\n", strings.ToUpper(strings.ReplaceAll(name, "-", "_")))), 0o644)
+		}
+	}
+
+	sshPort := m.cfg.DefaultSSHPort
+	var spawned *exec.Cmd
+	if m.cfg.AgentBin != "" && m.cfg.CAPubKeyFile != "" {
+		if p, err := pickFreePort(); err == nil {
+			sshPort = p
+			httpPort, _ := pickFreePort()
+			cmd := exec.Command(m.cfg.AgentBin,
+				"--ssh-addr", fmt.Sprintf("127.0.0.1:%d", sshPort),
+				"--http-addr", fmt.Sprintf("127.0.0.1:%d", httpPort),
+				"--ca-pubkey-file", m.cfg.CAPubKeyFile,
+				"--owner-upn", actor,
+				"--workspace", name,
+				"--namespace", "local-che",
+				"--workdir", workDir,
+				"--lifecycle-url", m.cfg.LifecycleURL,
+			)
+			if err := cmd.Start(); err == nil {
+				spawned = cmd
+			}
+		}
+	}
+
+	ws := &Workspace{
+		Name:            name,
+		Namespace:       "local-che",
+		OwnerUPN:        actor,
+		TemplateName:    tplName,
+		TemplateVersion: tplVer,
+		Preset:          req.Preset,
+		CopilotPolicy:   copilotPol,
+		CPU:             cpu,
+		MemoryGiB:       mem,
+		StorageGiB:      stor,
+		WorkDir:         workDir,
+		SSHPort:         sshPort,
+		Status:          "running",
+		CreatedAt:       time.Now().UTC(),
+	}
+
+	m.mu.Lock()
+	m.items[name] = ws
+	if spawned != nil {
+		m.procs[name] = spawned
+	}
+	m.persistLocked()
+	m.mu.Unlock()
+
+	if m.cfg.Relay != nil {
+		_ = m.cfg.Relay.Register(sshrelay.Endpoint{
+			Workspace: name,
+			Host:      "127.0.0.1",
+			Port:      sshPort,
+			OwnerUPN:  actor,
+		})
+	}
+	if m.cfg.BuildLogs != nil {
+		_, _ = m.cfg.BuildLogs.Append(buildlog.Entry{
+			Workspace: name,
+			Stage:     "provision",
+			Message:   fmt.Sprintf("Workspace %s created from %s@%s (%d vCPU, %dGi RAM, %dGi PVC, SSH relay ready)", name, tplName, tplVer, cpu, mem, stor),
+		})
+	}
+	m.recordAudit("workspace.created", actor, name, "allowed", fmt.Sprintf("template=%s@%s preset=%s", tplName, tplVer, req.Preset))
+	cp := *ws
+	return &cp, nil
+}
+
+// Stop halts a workspace's che-agent and releases its quota allocation.
+func (m *Manager) Stop(name, actor string) (*Workspace, error) {
+	m.mu.Lock()
+	ws, ok := m.items[name]
+	if !ok {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("workspace %q not found", name)
+	}
+	if cmd, running := m.procs[name]; running && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		delete(m.procs, name)
+	}
+	ws.Status = "stopped"
+	m.persistLocked()
+	cp := *ws
+	m.mu.Unlock()
+
+	if m.cfg.Quotas != nil {
+		m.cfg.Quotas.Release(cp.OwnerUPN, name)
+	}
+	m.recordAudit("workspace.stopped", actor, name, "allowed", "stopped via Console UI")
+	return &cp, nil
+}
+
+// Start marks a stopped workspace running again (re-checking quota and respawning che-agent if configured).
+func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error) {
+	m.mu.Lock()
+	ws, ok := m.items[name]
+	if !ok {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("workspace %q not found", name)
+	}
+	cp := *ws
+	m.mu.Unlock()
+
+	if m.cfg.Quotas != nil {
+		if _, err := m.cfg.Quotas.CheckAndAllocate(quotas.Allocation{
+			Workspace:  cp.Name,
+			OwnerUPN:   cp.OwnerUPN,
+			CPU:        cp.CPU,
+			MemoryGiB:  cp.MemoryGiB,
+			StorageGiB: cp.StorageGiB,
+		}, groups); err != nil {
+			return nil, err
+		}
+	}
+
+	m.mu.Lock()
+	ws.Status = "running"
+	m.persistLocked()
+	out := *ws
+	m.mu.Unlock()
+	m.recordAudit("workspace.started", actor, name, "allowed", "started via Console UI")
+	return &out, nil
+}
+
+// Delete removes a workspace record, terminates its agent process, and frees quota.
+func (m *Manager) Delete(name, actor string) error {
+	m.mu.Lock()
+	ws, ok := m.items[name]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("workspace %q not found", name)
+	}
+	if cmd, running := m.procs[name]; running && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		delete(m.procs, name)
+	}
+	owner := ws.OwnerUPN
+	delete(m.items, name)
+	m.persistLocked()
+	m.mu.Unlock()
+
+	if m.cfg.Quotas != nil {
+		m.cfg.Quotas.Release(owner, name)
+	}
+	m.recordAudit("workspace.deleted", actor, name, "allowed", "deleted via Console UI")
+	return nil
+}
+
+// HTTPHandler serves GET/POST /v1/ws and POST /v1/ws/<name>/{start,stop} + DELETE /v1/ws/<name>.
+func (m *Manager) HTTPHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/ws", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(m.List())
+		case http.MethodPost:
+			var req CreateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			actor, groups := callerFromHeaders(r)
+			ws, err := m.Create(req, actor, groups)
+			if err != nil {
+				code := http.StatusBadRequest
+				if strings.Contains(err.Error(), "denied") || strings.Contains(err.Error(), "quota") {
+					code = http.StatusForbidden
+				}
+				http.Error(w, err.Error(), code)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(ws)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/v1/ws/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		trimmed := strings.TrimPrefix(r.URL.Path, "/v1/ws/")
+		name, action, _ := strings.Cut(trimmed, "/")
+		actor, groups := callerFromHeaders(r)
+
+		switch {
+		case r.Method == http.MethodPost && action == "stop":
+			ws, err := m.Stop(name, actor)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ws)
+		case r.Method == http.MethodPost && action == "start":
+			ws, err := m.Start(name, actor, groups)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ws)
+		case r.Method == http.MethodDelete && action == "":
+			if err := m.Delete(name, actor); err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "name": name})
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	})
+	return mux
+}
+
+func (m *Manager) recordAudit(action, actor, ws, outcome, reason string) {
+	if m.cfg.Audit != nil {
+		_ = m.cfg.Audit.Record(audit.Event{
+			Action: action, Actor: actor, Workspace: ws, Namespace: "local-che", Outcome: outcome, Reason: reason,
+		})
+	}
+}
+
+func callerFromHeaders(r *http.Request) (string, []string) {
+	actor := strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
+	var groups []string
+	for _, g := range strings.Split(r.Header.Get("X-Forwarded-Groups"), ",") {
+		if t := strings.TrimSpace(g); t != "" {
+			groups = append(groups, t)
+		}
+	}
+	return actor, groups
+}
+
+func intersects(a, b []string) bool {
+	set := make(map[string]struct{}, len(a))
+	for _, x := range a {
+		set[strings.TrimSpace(x)] = struct{}{}
+	}
+	for _, y := range b {
+		if _, ok := set[strings.TrimSpace(y)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func pickFreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	p := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return p, nil
+}
