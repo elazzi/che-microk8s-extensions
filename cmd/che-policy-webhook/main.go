@@ -26,6 +26,7 @@ func main() {
 		auditFile      = flag.String("audit-file", os.Getenv("AUDIT_LOG_FILE"), "Path to append-only JSONL audit file")
 		auditURL       = flag.String("audit-url", os.Getenv("AUDIT_REMOTE_URL"), "Optional remote audit sink URL (e.g. http://che-lifecycle-controller:8090/v1/audit)")
 		stampSecret    = flag.String("stamp-secret", os.Getenv("POLICY_STAMP_SECRET"), "Optional shared HMAC secret for anti-spoofing policy stamps")
+		requireCatalog = flag.Bool("require-catalog-template", envOrDefault("POLICY_REQUIRE_CATALOG_TEMPLATE", "true") != "false", "Deny DevWorkspace CRs missing a registered catalog template annotation/label")
 		reloadInterval = flag.Duration("reload-interval", 30*time.Second, "ConfigMap policy reload interval (0 to disable)")
 	)
 	flag.Parse()
@@ -50,7 +51,7 @@ func main() {
 	}()
 
 	var engineOpts []policy.EngineOption
-	engineOpts = append(engineOpts, policy.WithAuditRecorder(auditLogger))
+	engineOpts = append(engineOpts, policy.WithAuditRecorder(auditLogger), policy.WithRequireCatalogTemplate(*requireCatalog))
 	if *stampSecret != "" {
 		engineOpts = append(engineOpts, policy.WithStampSecret([]byte(*stampSecret)))
 	}

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -303,18 +304,27 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		stateBytes := make([]byte, 16)
 		_, _ = rand.Read(stateBytes)
 		state := hex.EncodeToString(stateBytes)
+
+		// RFC 7636 PKCE (S256) code_verifier + code_challenge
+		verifierBytes := make([]byte, 32)
+		_, _ = rand.Read(verifierBytes)
+		codeVerifier := base64.RawURLEncoding.EncodeToString(verifierBytes)
+		challengeSum := sha256.Sum256([]byte(codeVerifier))
+		codeChallenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
+
 		http.SetCookie(w, &http.Cookie{
 			Name:     oidcStateCookieName,
-			Value:    state,
+			Value:    state + "." + codeVerifier,
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   isHTTPS(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   600,
 		})
 		redirectURI := cfg.RedirectURI
 		if redirectURI == "" {
 			scheme := "http"
-			if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+			if isHTTPS(r) {
 				scheme = "https"
 			}
 			redirectURI = fmt.Sprintf("%s://%s/auth/oidc/callback", scheme, r.Host)
@@ -325,10 +335,12 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		q.Set("scope", cfg.Scopes)
 		q.Set("redirect_uri", redirectURI)
 		q.Set("state", state)
+		q.Set("code_challenge", codeChallenge)
+		q.Set("code_challenge_method", "S256")
 		http.Redirect(w, r, doc.AuthorizationEndpoint+"?"+q.Encode(), http.StatusFound)
 	})
 
-	// Complete Entra ID OIDC Authorization Code callback: verify state, exchange code, verify RS256 id_token via JWKS!
+	// Complete Entra ID OIDC Authorization Code callback: verify state, exchange code + PKCE verifier, verify RS256 id_token via JWKS!
 	mux.HandleFunc("/auth/oidc/callback", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.getOIDC()
 		if !cfg.Enabled || cfg.IssuerURL == "" || cfg.ClientID == "" {
@@ -337,12 +349,16 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		}
 		stateCookie, err := r.Cookie(oidcStateCookieName)
 		gotState := r.URL.Query().Get("state")
-		if err != nil || gotState == "" || subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(gotState)) != 1 {
+		cookieState, codeVerifier := "", ""
+		if err == nil {
+			cookieState, codeVerifier, _ = strings.Cut(stateCookie.Value, ".")
+		}
+		if err != nil || gotState == "" || cookieState == "" || subtle.ConstantTimeCompare([]byte(cookieState), []byte(gotState)) != 1 {
 			http.Error(w, "invalid OIDC state parameter (CSRF check failed)", http.StatusBadRequest)
 			return
 		}
 		// Clear state cookie
-		http.SetCookie(w, &http.Cookie{Name: oidcStateCookieName, Value: "", Path: "/", HttpOnly: true, MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: oidcStateCookieName, Value: "", Path: "/", HttpOnly: true, Secure: isHTTPS(r), MaxAge: -1})
 
 		code := strings.TrimSpace(r.URL.Query().Get("code"))
 		if code == "" {
@@ -357,7 +373,7 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		redirectURI := cfg.RedirectURI
 		if redirectURI == "" {
 			scheme := "http"
-			if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+			if isHTTPS(r) {
 				scheme = "https"
 			}
 			redirectURI = fmt.Sprintf("%s://%s/auth/oidc/callback", scheme, r.Host)
@@ -369,6 +385,9 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		form.Set("client_id", cfg.ClientID)
 		if cfg.ClientSecret != "" {
 			form.Set("client_secret", cfg.ClientSecret)
+		}
+		if codeVerifier != "" {
+			form.Set("code_verifier", codeVerifier)
 		}
 		form.Set("redirect_uri", redirectURI)
 
@@ -417,6 +436,7 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 			Value:    tok,
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   isHTTPS(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   8 * 3600,
 		})

@@ -59,6 +59,74 @@ type authConfig struct {
 	// LifecycleURL is the che-lifecycle-controller base URL used to fetch the
 	// live white-label Appearance (org title + banner) for the /login page.
 	LifecycleURL string
+	revokedUsers map[string]bool
+	revokedSync  time.Time
+}
+
+func isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+// isUserRevoked checks explicit session revocations, local Active=false status, and
+// live SCIM 2.0 deactivated/deleted users from <LifecycleURL>/v1/scim/revoked (closing P1-2).
+func (a *authConfig) isUserRevoked(email string) bool {
+	key := strings.ToLower(strings.TrimSpace(email))
+	if key == "" {
+		return true
+	}
+	a.mu.RLock()
+	if acc, exists := a.Accounts[key]; exists && !acc.Active {
+		a.mu.RUnlock()
+		return true
+	}
+	if a.revokedUsers[key] {
+		a.mu.RUnlock()
+		return true
+	}
+	needSync := strings.TrimSpace(a.LifecycleURL) != "" && time.Since(a.revokedSync) > time.Second
+	lcBase := strings.TrimRight(strings.TrimSpace(a.LifecycleURL), "/")
+	a.mu.RUnlock()
+
+	if needSync && lcBase != "" {
+		client := a.HTTPClient
+		if client == nil {
+			client = &http.Client{Timeout: 1500 * time.Millisecond}
+		}
+		if resp, err := client.Get(lcBase + "/v1/scim/revoked"); err == nil {
+			var doc struct {
+				Revoked []string `json:"revoked"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&doc)
+			_ = resp.Body.Close()
+			a.mu.Lock()
+			if a.revokedUsers == nil {
+				a.revokedUsers = make(map[string]bool)
+			}
+			for _, u := range doc.Revoked {
+				if k := strings.ToLower(strings.TrimSpace(u)); k != "" {
+					a.revokedUsers[k] = true
+				}
+			}
+			a.revokedSync = time.Now()
+			rev := a.revokedUsers[key]
+			a.mu.Unlock()
+			return rev
+		}
+	}
+	return false
+}
+
+func (a *authConfig) revokeUserNow(email string) {
+	key := strings.ToLower(strings.TrimSpace(email))
+	if key == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.revokedUsers == nil {
+		a.revokedUsers = make(map[string]bool)
+	}
+	a.revokedUsers[key] = true
+	a.mu.Unlock()
 }
 
 const defaultOrgTitle = "Eclipse Che Enterprise"
@@ -311,10 +379,13 @@ func (a *authConfig) currentUser(r *http.Request) (sessionUser, bool) {
 		return sessionUser{}, false
 	}
 	u, ok := a.verifySession(c.Value)
-	if ok && u.Role == "" {
+	if !ok || a.isUserRevoked(u.Email) {
+		return sessionUser{}, false
+	}
+	if u.Role == "" {
 		u.Role = a.roleForGroups(u.Groups)
 	}
-	return u, ok
+	return u, true
 }
 
 func (a *authConfig) wrap(next http.Handler) http.Handler {
@@ -356,6 +427,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 				Value:    tok,
 				Path:     "/",
 				HttpOnly: true,
+				Secure:   isHTTPS(r),
 				SameSite: http.SameSiteLaxMode,
 				MaxAge:   8 * 3600,
 			})
@@ -372,6 +444,28 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 
 	a.registerOIDCRoutes(mux)
 	a.registerSAMLRoutes(mux)
+
+	mux.HandleFunc("/admin/revoke-user", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		u, ok := a.currentUser(r)
+		if !ok || u.Role != "admin" {
+			http.Error(w, `{"error":"forbidden: admin role required"}`, http.StatusForbidden)
+			return
+		}
+		var req struct {
+			Email string `json:"email"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Email) == "" {
+			http.Error(w, "valid email required", http.StatusBadRequest)
+			return
+		}
+		a.revokeUserNow(req.Email)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "revoked", "email": strings.ToLower(strings.TrimSpace(req.Email))})
+	})
 
 	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{

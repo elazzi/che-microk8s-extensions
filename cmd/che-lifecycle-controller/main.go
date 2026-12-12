@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"log"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,6 +45,9 @@ func main() {
 		stateDir           = flag.String("state-dir", os.Getenv("LIFECYCLE_STATE_DIR"), "Optional directory for persistent templates.json, shares.json, and quotas.json across restarts")
 		notifyWebhookURL   = flag.String("notify-webhook-url", os.Getenv("NOTIFY_WEBHOOK_URL"), "Optional webhook URL (Teams/Slack/generic) for lifecycle and security notifications")
 		scimBearerToken    = flag.String("scim-token", os.Getenv("SCIM_BEARER_TOKEN"), "Optional bearer token protecting Azure Entra ID /scim/v2/* provisioning endpoints")
+		relayAuthToken     = flag.String("relay-token", os.Getenv("CHE_SSH_RELAY_TOKEN"), "Optional bearer token (or active che_sa_* service account token) required at /v1/ssh-relay/<ws> HTTP Upgrade edge")
+		tlsCert            = flag.String("tls-cert", os.Getenv("LIFECYCLE_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
+		tlsKey             = flag.String("tls-key", os.Getenv("LIFECYCLE_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
 		workspacesRoot     = flag.String("workspaces-root", os.Getenv("CHE_WORKSPACES_ROOT"), "Optional directory where newly created workspaces store persistent /projects folders")
 		agentBin           = flag.String("agent-bin", os.Getenv("CHE_AGENT_BIN"), "Optional che-agent binary path spawned per newly created workspace")
 		caPubKeyFile       = flag.String("ca-pubkey-file", os.Getenv("CHE_SSH_CA_PUBKEY_FILE"), "Optional SSH CA public key passed to spawned che-agent instances")
@@ -120,6 +126,16 @@ func main() {
 	entStore := enterprise.NewStore()
 	groupStore := groups.NewStore()
 	sshRelay := sshrelay.NewRelay()
+	if strings.TrimSpace(*relayAuthToken) != "" {
+		expectedTok := strings.TrimSpace(*relayAuthToken)
+		sshRelay.SetTokenValidator(func(tok string) bool {
+			if subtle.ConstantTimeCompare([]byte(tok), []byte(expectedTok)) == 1 {
+				return true
+			}
+			_, ok := entStore.VerifyServiceAccountToken(tok)
+			return ok
+		})
+	}
 	sshRelay.SetConnectionHook(func(workspace, ownerUPN, sourceIP string, startedAt time.Time, durationSec float64, bytesIn, bytesOut int64) {
 		entStore.RecordConnection(enterprise.ConnectionRecord{
 			Workspace:   workspace,
@@ -172,6 +188,9 @@ func main() {
 		if err := groupStore.SetStateFile(filepath.Join(*stateDir, "groups.json")); err != nil {
 			log.Fatalf("load groups state: %v", err)
 		}
+		if err := buildLogs.SetStateFile(filepath.Join(*stateDir, "buildlogs.json")); err != nil {
+			log.Fatalf("load buildlogs state: %v", err)
+		}
 		encPass := envFirstOrDefault([]string{"EXTAUTH_ENCRYPTION_KEY"}, "che-microk8s-default-aes256-key")
 		if err := gitAuth.SetEncryptedStateFile(filepath.Join(*stateDir, "extauth.enc"), encPass); err != nil {
 			log.Fatalf("load encrypted extauth state: %v", err)
@@ -193,6 +212,7 @@ func main() {
 	rootMux.Handle("/v1/notifications/", notifier.HTTPHandler())
 	rootMux.Handle("/v1/insights/", insightStore.HTTPHandler())
 	rootMux.Handle("/scim/v2/", scimStore.HTTPHandler())
+	rootMux.Handle("/v1/scim/revoked", scimStore.RevokedHTTPHandler())
 	rootMux.Handle("/v1/extauth/", gitAuth.HTTPHandler())
 	rootMux.Handle("/v1/ssh-endpoints", sshRelay.HTTPHandler())
 	rootMux.Handle("/v1/ssh-endpoints/", sshRelay.HTTPHandler())
@@ -214,6 +234,7 @@ func main() {
 		Addr:              *addr,
 		Handler:           rootMux,
 		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -230,10 +251,16 @@ func main() {
 		}
 	}()
 
-	log.Printf("che-lifecycle-controller listening on %s (idleTTL=%s maxLifetime=%s checkInterval=%s dryRun=%v)",
-		*addr, *defaultIdleTTL, *defaultMaxLifetime, *checkInterval, *dryRun)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("lifecycle server error: %v", err)
+	log.Printf("che-lifecycle-controller listening on %s (idleTTL=%s maxLifetime=%s checkInterval=%s dryRun=%v tls=%v)",
+		*addr, *defaultIdleTTL, *defaultMaxLifetime, *checkInterval, *dryRun, *tlsCert != "")
+	var serveErr error
+	if *tlsCert != "" && *tlsKey != "" {
+		serveErr = httpServer.ListenAndServeTLS(*tlsCert, *tlsKey)
+	} else {
+		serveErr = httpServer.ListenAndServe()
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		log.Fatalf("lifecycle server error: %v", serveErr)
 	}
 }
 

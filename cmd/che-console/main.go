@@ -5,6 +5,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"embed"
 	"flag"
 	"io"
@@ -24,9 +25,9 @@ var uiFS embed.FS
 
 // consoleVersion is the released che-console / che-microk8s-extensions version
 // surfaced in /healthz, /auth/me, the console top bar and the /login card.
-const consoleVersion = "v1.4.0"
+const consoleVersion = "v1.5.0"
 
-func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string) http.Handler {
+func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string, vscodeUpstream ...string) http.Handler {
 	mux := http.NewServeMux()
 
 	if u, err := url.Parse(strings.TrimRight(lifecycleURL, "/")); err == nil && u.Host != "" {
@@ -37,6 +38,11 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 		ap := httputil.NewSingleHostReverseProxy(u)
 		mux.Handle("/api/agent/", http.StripPrefix("/api/agent", ap))
 	}
+	upstream := "http://127.0.0.1:13100"
+	if len(vscodeUpstream) > 0 && strings.TrimSpace(vscodeUpstream[0]) != "" {
+		upstream = strings.TrimSpace(vscodeUpstream[0])
+	}
+	mux.Handle("/ide/", newAuthenticatedIDEProxy(upstream, lifecycleURL))
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -71,8 +77,11 @@ func main() {
 	addr := flag.String("addr", envOr("CHE_CONSOLE_ADDR", "127.0.0.1:18088"), "HTTP listen address")
 	lifecycleURL := flag.String("lifecycle-url", envOr("CHE_LIFECYCLE_URL", "http://127.0.0.1:18090"), "che-lifecycle-controller base URL")
 	agentURL := flag.String("agent-url", envOr("CHE_AGENT_URL", "http://127.0.0.1:13333"), "che-agent HTTP base URL")
-	vscodeWebURL := flag.String("vscode-web-url", envOr("CHE_VSCODE_WEB_URL", "http://127.0.0.1:13100/?folder=/home/user/Projects/elazzi-che/local-deploy/storage/workspaces/local-dev/projects"), "Browser VS Code Web URL")
+	vscodeWebURL := flag.String("vscode-web-url", envOr("CHE_VSCODE_WEB_URL", "/ide/"), "Browser VS Code Web URL (defaults to authenticated /ide/<workspace>/ reverse proxy)")
+	vscodeUpstream := flag.String("vscode-upstream", envOr("CHE_VSCODE_UPSTREAM", "http://127.0.0.1:13100"), "Loopback OpenVSCode Server upstream protected behind /ide/<workspace>/")
 	vscodeSSHURI := flag.String("vscode-ssh-uri", envOr("CHE_VSCODE_SSH_URI", "vscode://vscode-remote/ssh-remote+che.local-dev/home/user/Projects/elazzi-che/local-deploy/storage/workspaces/local-dev/projects"), "Native Windows VS Code Remote-SSH URI")
+	tlsCert := flag.String("tls-cert", os.Getenv("CHE_CONSOLE_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
+	tlsKey := flag.String("tls-key", os.Getenv("CHE_CONSOLE_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
 	requireAuth := flag.Bool("require-auth", envOr("CHE_CONSOLE_REQUIRE_AUTH", "true") != "false", "Require OIDC/session authentication for Console UI and APIs")
 	authUsers := flag.String("auth-users", envOr("CHE_CONSOLE_AUTH_USERS", "admin@corp.internal:AdminMicroK8s!2026:che-admins,local-devs,local-copilot;ubuntu@corp.internal:CheMicroK8s!2026:local-devs,local-copilot;guest@corp.internal:Guest!2026:guests"), "Semicolon-separated email:password:group1,group2 entries for standalone login")
 	usersFile := flag.String("users-file", envOr("CHE_CONSOLE_USERS_FILE", ""), "Optional path to persist Admin-managed users.json across restarts")
@@ -84,7 +93,7 @@ func main() {
 	oidcClientID := flag.String("oidc-client-id", os.Getenv("ENTRA_CLIENT_ID"), "Optional Azure Entra ID OIDC client ID")
 	flag.Parse()
 
-	baseHandler := newConsoleHandler(*lifecycleURL, *agentURL, *vscodeWebURL, *vscodeSSHURI)
+	baseHandler := newConsoleHandler(*lifecycleURL, *agentURL, *vscodeWebURL, *vscodeSSHURI, *vscodeUpstream)
 	var admList []string
 	for _, g := range strings.Split(*adminGroups, ",") {
 		if t := strings.TrimSpace(g); t != "" {
@@ -124,9 +133,16 @@ func main() {
 		Addr:              *addr,
 		Handler:           authCfg.wrap(baseHandler),
 		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
 	}
-	log.Printf("che-console %s listening on %s (auth=%v lifecycle=%s agent=%s)", consoleVersion, *addr, *requireAuth, *lifecycleURL, *agentURL)
-	if err := srv.ListenAndServe(); err != nil {
+	log.Printf("che-console %s listening on %s (auth=%v tls=%v lifecycle=%s agent=%s)", consoleVersion, *addr, *requireAuth, *tlsCert != "", *lifecycleURL, *agentURL)
+	var err error
+	if *tlsCert != "" && *tlsKey != "" {
+		err = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+	} else {
+		err = srv.ListenAndServe()
+	}
+	if err != nil {
 		log.Fatalf("che-console error: %v", err)
 	}
 }

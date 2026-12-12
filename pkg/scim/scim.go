@@ -57,6 +57,7 @@ type Store struct {
 	mu          sync.RWMutex
 	users       map[string]*User
 	groups      map[string]*Group
+	deleted     map[string]bool
 	bearerToken string
 	stateFile   string
 	onDeprov    DeprovisionHook
@@ -68,6 +69,7 @@ func NewStore(bearerToken string, onDeprov DeprovisionHook) *Store {
 	return &Store{
 		users:       make(map[string]*User),
 		groups:      make(map[string]*Group),
+		deleted:     make(map[string]bool),
 		bearerToken: strings.TrimSpace(bearerToken),
 		onDeprov:    onDeprov,
 	}
@@ -266,6 +268,10 @@ func (s *Store) handleUserByID(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		if u, ok := s.users[id]; ok {
 			deprovUser = u.UserName
+			if s.deleted == nil {
+				s.deleted = make(map[string]bool)
+			}
+			s.deleted[strings.ToLower(strings.TrimSpace(u.UserName))] = true
 			delete(s.users, id)
 			s.persistLocked()
 		}
@@ -339,4 +345,49 @@ func writeSCIMJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/scim+json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// DeactivatedUsers returns all lowercase usernames currently marked active=false or deleted via SCIM.
+func (s *Store) DeactivatedUsers() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seen := make(map[string]struct{})
+	for _, u := range s.users {
+		if u != nil && !u.Active {
+			if k := strings.ToLower(strings.TrimSpace(u.UserName)); k != "" {
+				seen[k] = struct{}{}
+			}
+		}
+	}
+	for k := range s.deleted {
+		// Only consider deleted if not re-provisioned as an active user
+		reprov := false
+		for _, u := range s.users {
+			if u != nil && u.Active && strings.EqualFold(strings.TrimSpace(u.UserName), k) {
+				reprov = true
+				break
+			}
+		}
+		if !reprov {
+			seen[k] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RevokedHTTPHandler serves GET /v1/scim/revoked for internal control-plane session revocation checks.
+func (s *Store) RevokedHTTPHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": s.DeactivatedUsers()})
+	})
 }

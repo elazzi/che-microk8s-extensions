@@ -6,8 +6,11 @@ package buildlog
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,12 +29,64 @@ type Entry struct {
 
 // Store retains bounded per-workspace build log history and fans out live SSE events.
 type Store struct {
-	mu       sync.RWMutex
-	maxLines int
-	seq      uint64
-	logs     map[string][]Entry
-	subs     map[string]map[chan Entry]struct{}
-	clock    func() time.Time
+	mu        sync.RWMutex
+	maxLines  int
+	seq       uint64
+	logs      map[string][]Entry
+	subs      map[string]map[chan Entry]struct{}
+	clock     func() time.Time
+	stateFile string
+}
+
+// SetStateFile loads persisted build logs and writes future Append calls atomically to disk.
+func (s *Store) SetStateFile(path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stateFile = strings.TrimSpace(path)
+	if s.stateFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(s.stateFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var snap struct {
+		Seq  uint64             `json:"seq"`
+		Logs map[string][]Entry `json:"logs"`
+	}
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return err
+	}
+	if snap.Logs != nil {
+		s.logs = snap.Logs
+	}
+	if snap.Seq > s.seq {
+		s.seq = snap.Seq
+	}
+	return nil
+}
+
+func (s *Store) persistLocked() {
+	if s.stateFile == "" {
+		return
+	}
+	if dir := filepath.Dir(s.stateFile); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o750)
+	}
+	raw, err := json.Marshal(struct {
+		Seq  uint64             `json:"seq"`
+		Logs map[string][]Entry `json:"logs"`
+	}{Seq: s.seq, Logs: s.logs})
+	if err != nil {
+		return
+	}
+	tmp := s.stateFile + ".tmp"
+	if os.WriteFile(tmp, raw, 0o640) == nil {
+		_ = os.Rename(tmp, s.stateFile)
+	}
 }
 
 // NewStore creates a Store retaining up to maxLines per workspace (default 500).
@@ -74,6 +129,7 @@ func (s *Store) Append(e Entry) (Entry, error) {
 		buf = buf[len(buf)-s.maxLines:]
 	}
 	s.logs[e.Workspace] = buf
+	s.persistLocked()
 	for ch := range s.subs[e.Workspace] {
 		select {
 		case ch <- e:
