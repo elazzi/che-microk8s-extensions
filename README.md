@@ -13,7 +13,11 @@ Clean-room, **Eclipse Public License 2.0 (EPL-2.0)** enterprise control plane, d
 - **4-Layer GitHub Copilot Enterprise-Only AI RBAC** — Default-deny `che-policy-webhook` (`--require-catalog-template=true`) + BYO AI key rejection + immutable `ai.che.eclipse.org/copilot-access` pod label & HMAC stamp + zero-trust `NetworkPolicy` + `che-copilot-egress-proxy` (`enterprise_domain_only`).
 - **Unified Lifecycle, Audit & 10 MCP Tools** — Idle autostop, cron autostart, `VolumeSnapshot` thin-clone prebuilds, port sharing, persistent build & SSH session logs, Prometheus `/metrics`, JSONL SIEM audit sink, and JSON-RPC 2.0 MCP endpoint (`/v1/mcp`).
 
-Read **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** for the one-page current-state contract (live-verified scope vs. physical SAN/BGP/Entra site gates) and **[AGENTS.md](AGENTS.md)** for architectural rules and engineering invariants.
+Read **[docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)** for visual infographics, the complete catalog of deployable components, and step-by-step runbooks across all 4 supported topologies, **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** for the one-page current-state contract (live-verified scope vs. physical SAN/BGP/Entra site gates), and **[AGENTS.md](AGENTS.md)** for architectural rules and engineering invariants.
+
+![What Can Be Deployed — 5-Layer Enterprise Stack](docs/assets/deployable-stack-v200.svg)
+
+![How to Deploy — 4 Supported Deployment Topologies](docs/assets/deployment-topologies-v200.svg)
 
 ---
 
