@@ -52,11 +52,12 @@ func init() {
 }
 
 type sessionUser struct {
-	Email  string   `json:"email"`
-	Groups []string `json:"groups"`
-	Role   string   `json:"role"` // admin | user
-	Exp    int64    `json:"exp"`
-	JTI    string   `json:"jti,omitempty"`
+	Email        string   `json:"email"`
+	Groups       []string `json:"groups"`
+	LeaderGroups []string `json:"leader_groups,omitempty"`
+	Role         string   `json:"role"` // admin | user
+	Exp          int64    `json:"exp"`
+	JTI          string   `json:"jti,omitempty"`
 }
 
 type localAccount struct {
@@ -654,10 +655,13 @@ func isDeveloperAllowedAPIRequest(method, path string) bool {
 			"/api/lifecycle/v1/builds/stream",
 			"/api/lifecycle/v1/extauth/git-credential",
 			"/api/lifecycle/v1/ws",
-			"/api/lifecycle/v1/shares":
+			"/api/lifecycle/v1/shares",
+			"/api/lifecycle/v1/groups":
 			return true
 		}
-		if strings.HasPrefix(path, "/api/lifecycle/v1/ws/") || strings.HasPrefix(path, "/api/lifecycle/share/") {
+		if strings.HasPrefix(path, "/api/lifecycle/v1/ws/") ||
+			strings.HasPrefix(path, "/api/lifecycle/share/") ||
+			strings.HasPrefix(path, "/api/lifecycle/v1/groups/") {
 			return true
 		}
 	case http.MethodPost:
@@ -669,11 +673,20 @@ func isDeveloperAllowedAPIRequest(method, path string) bool {
 			"/api/lifecycle/mcp":
 			return true
 		}
-		if strings.HasPrefix(path, "/api/lifecycle/v1/ws/") || strings.HasPrefix(path, "/api/lifecycle/share/") {
+		if strings.HasPrefix(path, "/api/lifecycle/v1/ws/") ||
+			strings.HasPrefix(path, "/api/lifecycle/share/") ||
+			isGroupMemberMutationPath(path) {
+			return true
+		}
+	case http.MethodPut:
+		if strings.HasPrefix(path, "/api/lifecycle/share/") || isGroupMemberMutationPath(path) {
 			return true
 		}
 	case http.MethodDelete:
-		if path == "/api/lifecycle/v1/shares" || strings.HasPrefix(path, "/api/lifecycle/v1/ws/") || strings.HasPrefix(path, "/api/lifecycle/share/") {
+		if path == "/api/lifecycle/v1/shares" ||
+			strings.HasPrefix(path, "/api/lifecycle/v1/ws/") ||
+			strings.HasPrefix(path, "/api/lifecycle/share/") ||
+			isGroupMemberMutationPath(path) {
 			return true
 		}
 	default:
@@ -850,6 +863,7 @@ func (a *authConfig) currentUser(r *http.Request) (sessionUser, bool) {
 	if !ok || a.isUserRevoked(u.Email) {
 		return sessionUser{}, false
 	}
+	a.enrichSessionUser(&u)
 	if u.Role == "" {
 		u.Role = a.roleForGroups(u.Groups)
 	}
@@ -927,7 +941,9 @@ func (a *authConfig) setSecurityHeaders(w http.ResponseWriter, r *http.Request) 
 
 func (a *authConfig) wrap(next http.Handler) http.Handler {
 	a.ensureSecret()
+	go a.seedLocalAccountsIntoLifecycleGroups()
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/directory/users", a.handleDirectoryUsers)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1111,14 +1127,22 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 		case http.MethodPost:
 			r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
 			var req struct {
-				Email    string   `json:"email"`
-				Password string   `json:"password"`
-				Groups   []string `json:"groups"`
-				Active   *bool    `json:"active"`
+				Email       string                `json:"email"`
+				Password    string                `json:"password"`
+				Groups      []string              `json:"groups"`
+				Memberships []userMembershipInput `json:"memberships"`
+				Active      *bool                 `json:"active"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Email) == "" {
 				http.Error(w, "valid email required", http.StatusBadRequest)
 				return
+			}
+			if len(req.Groups) == 0 && len(req.Memberships) > 0 {
+				for _, m := range req.Memberships {
+					if g := strings.TrimSpace(m.GroupID); g != "" {
+						req.Groups = append(req.Groups, g)
+					}
+				}
 			}
 			var passwordHash string
 			if req.Password != "" {
@@ -1155,6 +1179,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			}
 			a.persistUsersLocked()
 			a.mu.Unlock()
+			a.pushUserMembershipsToLifecycle(strings.TrimSpace(req.Email), req.Groups, req.Memberships)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{"email": strings.TrimSpace(req.Email), "groups": req.Groups, "role": a.roleForGroups(req.Groups), "active": active})
 		case http.MethodDelete:
@@ -1167,6 +1192,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			delete(a.Accounts, email)
 			a.persistUsersLocked()
 			a.mu.Unlock()
+			a.pushUserMembershipsToLifecycle(email, nil, nil)
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "email": email})
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1225,6 +1251,9 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			r2.Header.Del("X-Che-Internal-Token")
 		}
 		next.ServeHTTP(w, r2)
+		if strings.HasPrefix(r.URL.Path, "/api/lifecycle/v1/groups") && r.Method != http.MethodGet {
+			a.pullGroupSnapshotToLocalAccounts()
+		}
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

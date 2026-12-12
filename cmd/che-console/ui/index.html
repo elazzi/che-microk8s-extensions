@@ -23,6 +23,7 @@
   html, body { margin: 0; }
   body { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
   body:not(.is-admin) .admin-only { display: none !important; }
+  body:not(.is-admin):not(.is-team-leader) .leader-or-admin-only { display: none !important; }
   :focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(59,130,246,0.38); }
   .ic { display: inline-flex; width: 16px; height: 16px; flex-shrink: 0; }
   .ic svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
@@ -171,6 +172,39 @@
   .banner.green { background: rgba(34,197,94,0.08); border-color: rgba(34,197,94,0.3); color: #86efac; }
   .banner .b-text { display: flex; align-items: center; gap: 10px; min-width: 0; }
 
+  /* ---------- Master-Detail Users & Groups ---------- */
+  .seg-tabs { display: inline-flex; background: var(--surface2); border: 1px solid var(--border-strong); border-radius: 8px; padding: 3px; gap: 3px; }
+  .seg-btn { height: 28px; padding: 0 12px; border-radius: 6px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+  .seg-btn.active { background: var(--accent); color: #fff; }
+  .master-detail { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 18px; align-items: start; }
+  .grp-rail { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; box-shadow: var(--shadow); }
+  .src-filters { display: flex; gap: 5px; flex-wrap: wrap; margin: 10px 0 12px; }
+  .src-chip { height: 24px; padding: 0 9px; border-radius: 99px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--muted); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
+  .src-chip.active { background: var(--accent-soft); color: #93c5fd; border-color: rgba(59,130,246,0.45); }
+  .grp-list { display: flex; flex-direction: column; gap: 8px; max-height: 620px; overflow-y: auto; padding-right: 2px; }
+  .grp-card { padding: 11px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); cursor: pointer; transition: border-color .12s, background .12s; }
+  .grp-card:hover { background: var(--surface2); border-color: var(--border-strong); }
+  .grp-card.selected { background: rgba(59,130,246,0.10); border-color: var(--accent); box-shadow: 0 0 0 1px rgba(59,130,246,0.28) inset; }
+  .grp-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .grp-card-title { font-weight: 650; font-size: 13.5px; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .grp-card-desc { font-size: 11.5px; color: var(--dim); margin: 4px 0 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .grp-card-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .policy-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 14px 0 18px; }
+  .policy-box { padding: 12px 14px; border-radius: 8px; border: 1px solid var(--border); background: rgba(148,163,184,0.025); min-width: 0; }
+  .policy-box .pk { font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); margin-bottom: 5px; }
+  .policy-box .pv { font-size: 13px; font-weight: 600; color: var(--text-strong); }
+  .picker-box { border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg); padding: 10px 12px; margin-bottom: 14px; }
+  .picker-list { max-height: 165px; overflow-y: auto; margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 4px 10px; }
+  .picker-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+  .picker-item:hover { background: var(--surface2); }
+  .modal-wide { width: 680px; max-width: 94vw; max-height: 90vh; display: flex; flex-direction: column; }
+  .modal-wide .m-body { overflow-y: auto; flex: 1; }
+  .modal-sec-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: #60a5fa; margin: 4px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+  @media (max-width: 1020px) {
+    .master-detail { grid-template-columns: 1fr; }
+    .policy-strip { grid-template-columns: 1fr; }
+  }
+
   /* ---------- Modals & drawer ---------- */
   .overlay { display: none; position: fixed; inset: 0; background: rgba(2,6,15,0.66); backdrop-filter: blur(3px); align-items: center; justify-content: center; z-index: 60; }
   .overlay.open { display: flex; }
@@ -214,10 +248,12 @@
     <div class="nav-group-label">Developer</div>
     <button id="tab-workspaces" class="nav-item active" onclick="showTab('workspaces')"><span class="ic" data-ic="monitor"></span><span class="lbl">Workspaces</span><span class="nav-count" id="nav-ws-count"></span></button>
     <button id="tab-templates" class="nav-item" onclick="showTab('templates')"><span class="ic" data-ic="layers"></span><span class="lbl">Templates</span></button>
+    <div class="nav-group-label leader-or-admin-only">Identity &amp; Teams</div>
+    <button id="tab-groups" class="nav-item leader-or-admin-only" onclick="showTab('groups')"><span class="ic" data-ic="users"></span><span class="lbl">Users &amp; Groups</span><span class="nav-count" id="nav-groups-count"></span></button>
     <div class="nav-group-label admin-only">Platform Admin</div>
     <button id="tab-insights" class="nav-item admin-only" onclick="showTab('insights')"><span class="ic" data-ic="chart"></span><span class="lbl">Insights</span></button>
     <button id="tab-audit" class="nav-item admin-only" onclick="showTab('audit')"><span class="ic" data-ic="shield"></span><span class="lbl">Audit &amp; Sessions</span></button>
-    <button id="tab-quotas" class="nav-item admin-only" onclick="showTab('quotas')"><span class="ic" data-ic="users"></span><span class="lbl">Quotas &amp; SCIM</span></button>
+    <button id="tab-quotas" class="nav-item admin-only" onclick="showTab('quotas')"><span class="ic" data-ic="disk"></span><span class="lbl">Quotas &amp; SCIM</span></button>
     <button id="tab-enterprise" class="nav-item admin-only" onclick="showTab('enterprise')"><span class="ic" data-ic="sliders"></span><span class="lbl">Deployment Settings</span></button>
   </nav>
   <div class="sb-foot">
@@ -411,28 +447,10 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
         </table>
       </div>
     </div>
-    <div class="panel">
-      <h2><span class="h2-title">Enterprise Groups &amp; Teams</span><span class="pill pill-purple">SAML · OIDC · SCIM Auto-Sync</span></h2>
-      <div class="panel-desc">Create local teams or manage groups auto-provisioned from SAML 2.0 / OIDC login claims with Member &amp; Leader roles.</div>
-      <div class="form-row">
-        <div><label for="grp-name">Group / team name</label><input id="grp-name" placeholder="platform-sre"/></div>
-        <div><label for="grp-desc">Description</label><input id="grp-desc" placeholder="Site Reliability Engineering"/></div>
-        <div><label for="grp-role">Default role</label><input id="grp-role" value="developer"/></div>
-        <div style="display:flex;align-items:flex-end"><button class="btn btn-primary" onclick="createGroup()">Create Group</button></div>
-      </div>
-      <div class="inline-form" style="margin-bottom:14px">
-        <select id="grp-member-group" style="max-width:200px"></select>
-        <input id="grp-member-email" placeholder="alice@corp.internal" style="flex:1"/>
-        <select id="grp-member-role" style="max-width:140px"><option value="member">Member</option><option value="leader">Leader</option></select>
-        <button class="btn" onclick="addGroupMember()">Add Member</button>
-      </div>
-      <div id="grp-msg" class="msg" style="margin-bottom:8px"></div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Group</th><th>Source</th><th>Default Role</th><th>Members</th><th>Action</th></tr></thead>
-          <tbody id="groups-table"></tbody>
-        </table>
-      </div>
+    <div class="callout">
+      <span class="ic" data-ic="users"></span>
+      <span>Group definitions, memberships, Team Leader delegation, and inline group quotas are now unified in <strong>Users &amp; Groups</strong>.</span>
+      <button class="btn btn-sm" style="margin-left:auto" onclick="showTab('groups')">Open Users &amp; Groups &rarr;</button>
     </div>
     <div class="grid2">
       <div class="panel">
@@ -442,6 +460,63 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <div class="panel">
         <h2>SCIM 2.0 Groups</h2>
         <div class="table-wrap"><table><thead><tr><th>Group</th><th>ID</th><th>Members</th></tr></thead><tbody id="scim-groups-table"></tbody></table></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5B. UNIFIED USERS & GROUPS (MASTER-DETAIL TEAM INSPECTOR, SEARCHABLE PICKER, TEAM LEADER DELEGATION) -->
+  <section id="view-groups" class="view">
+    <div class="page-head">
+      <div>
+        <h1>Users &amp; Groups</h1>
+        <div class="sub">Single-source-of-truth identity directory, Team Leader delegation, External IdP mappings, Copilot entitlements &amp; team quotas</div>
+      </div>
+      <div class="page-actions">
+        <div class="seg-tabs" role="tablist" aria-label="Users and Groups View">
+          <button id="subtab-groups-btn" class="seg-btn active" onclick="switchGroupsSubtab('groups')"><span class="ic" data-ic="layers"></span><span>Groups &amp; Teams</span></button>
+          <button id="subtab-users-btn" class="seg-btn" onclick="switchGroupsSubtab('users')"><span class="ic" data-ic="users"></span><span>User Directory</span></button>
+        </div>
+        <button id="btn-open-create-user" class="btn admin-only" onclick="openUserModal(null)"><span class="ic" data-ic="plus"></span><span>Add User</span></button>
+        <button id="btn-open-create-group" class="btn btn-primary admin-only" onclick="openGroupModal(null)"><span class="ic" data-ic="plus"></span><span>Create Group</span></button>
+      </div>
+    </div>
+
+    <div class="kpis" id="groups-kpis"></div>
+
+    <!-- Master-Detail Groups & Teams Sub-View -->
+    <div id="groups-subview-groups" class="master-detail">
+      <aside class="grp-rail" aria-label="Groups Directory">
+        <input id="grp-search-input" placeholder="Search groups, IdP OIDs or members…" oninput="renderGroupMasterList()" aria-label="Filter groups"/>
+        <div class="src-filters">
+          <button class="src-chip active" data-src="all" onclick="setGroupSourceFilter('all')">All</button>
+          <button class="src-chip" data-src="local" onclick="setGroupSourceFilter('local')">Local</button>
+          <button class="src-chip" data-src="oidc" onclick="setGroupSourceFilter('oidc')">Entra OIDC</button>
+          <button class="src-chip" data-src="saml" onclick="setGroupSourceFilter('saml')">SAML</button>
+          <button class="src-chip" data-src="scim" onclick="setGroupSourceFilter('scim')">SCIM</button>
+        </div>
+        <div id="grp-master-list" class="grp-list"></div>
+      </aside>
+
+      <div id="grp-detail-pane" class="panel" style="margin-bottom:0">
+        <div class="sub">Select a group on the left to inspect members, Team Leaders, quotas, templates, and team workspaces.</div>
+      </div>
+    </div>
+
+    <!-- Unified User Directory Sub-View -->
+    <div id="groups-subview-users" class="panel" style="display:none">
+      <h2>
+        <span class="h2-title">Unified Platform User Directory <span class="pill pill-blue" id="dir-users-count-pill">0 users</span></span>
+        <div class="btn-row">
+          <input id="dir-user-search" placeholder="Filter by email, role, source or group…" oninput="renderUserDirectoryTable()" style="width:270px;height:30px"/>
+          <button class="btn btn-sm btn-primary admin-only" onclick="openUserModal(null)"><span class="ic" data-ic="plus"></span><span>Add Local User</span></button>
+        </div>
+      </h2>
+      <div class="panel-desc">Live merged directory across Local bcrypt accounts, Microsoft Entra ID OIDC, SAML 2.0, and SCIM 2.0. Membership edits take effect on active sessions immediately without requiring re-login.</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>User (UPN)</th><th>Auth Source</th><th>Effective Role</th><th>Group Memberships &amp; Leadership</th><th>Status</th><th class="right">Actions</th></tr></thead>
+          <tbody id="directory-users-table"></tbody>
+        </table>
       </div>
     </div>
   </section>
@@ -571,19 +646,10 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       </div>
     </div>
 
-    <div class="panel">
-      <h2>Users &amp; Roles</h2>
-      <div class="form-row">
-        <div><label for="u-email">User email (UPN)</label><input id="u-email" placeholder="alice@corp.internal"/></div>
-        <div><label for="u-pass">Password (blank keeps current)</label><input id="u-pass" type="password" placeholder="StrongPass!2026"/></div>
-        <div><label for="u-groups">Entra groups (che-admins = Admin)</label><input id="u-groups" value="local-devs,local-copilot"/></div>
-        <div><label for="u-active">Account status</label><select id="u-active"><option value="true">Active</option><option value="false">Disabled</option></select></div>
-      </div>
-      <div class="form-actions">
-        <button class="btn btn-primary" onclick="saveUser()">Create / Update User</button>
-        <span id="u-msg" class="msg"></span>
-      </div>
-      <div class="table-wrap"><table><thead><tr><th>Email</th><th>Role</th><th>Entra Groups</th><th>Status</th><th class="right">Actions</th></tr></thead><tbody id="admin-users-table"></tbody></table></div>
+    <div class="callout">
+      <span class="ic" data-ic="users"></span>
+      <span>User accounts, group memberships, and Team Leader role assignments are managed in the dedicated <strong>Users &amp; Groups</strong> workspace.</span>
+      <button class="btn btn-sm" style="margin-left:auto" onclick="showTab('groups');switchGroupsSubtab('users')">Manage Users &amp; Groups &rarr;</button>
     </div>
 
     <div class="grid2">
@@ -649,6 +715,106 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <div class="btn-row">
         <button class="btn" onclick="closeShareModal()">Cancel</button>
         <button id="btn-submit-share" class="btn btn-primary" onclick="submitShare()">Create Share</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Create / Edit Group & Team Policies Modal -->
+<div id="group-modal" class="overlay" onclick="if(event.target===this)closeGroupModal()">
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="gm-title">
+    <div class="m-head">
+      <h2 id="gm-title">Create Enterprise Group</h2>
+      <button class="btn btn-icon btn-ghost" onclick="closeGroupModal()" aria-label="Close"><span class="ic" data-ic="x"></span></button>
+    </div>
+    <div class="m-body">
+      <input type="hidden" id="gm-edit-id" value=""/>
+      <div class="modal-sec-title">1. Identity &amp; External IdP Mapping</div>
+      <div class="form-row" style="grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)">
+        <div><label for="gm-name">Group / Team Name</label><input id="gm-name" placeholder="e.g. payments-core"/></div>
+        <div>
+          <label for="gm-source">Directory Source</label>
+          <select id="gm-source">
+            <option value="local">Local Enterprise Team</option>
+            <option value="oidc">Microsoft Entra ID (OIDC)</option>
+            <option value="saml">SAML 2.0 Group Claim</option>
+            <option value="scim">SCIM 2.0 Provisioned</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row" style="grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)">
+        <div><label for="gm-desc">Description</label><input id="gm-desc" placeholder="Core Payments &amp; Settlement Engineering"/></div>
+        <div><label for="gm-ext-id">External IdP Group Object ID / SAML Claim</label><input id="gm-ext-id" placeholder="Optional Entra Group UUID or SAML DN"/></div>
+      </div>
+
+      <div class="modal-sec-title">2. RBAC Default Role &amp; AI Governance</div>
+      <div class="form-row" style="grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);align-items:end">
+        <div>
+          <label for="gm-role">Default Platform Role</label>
+          <select id="gm-role"></select>
+        </div>
+        <div style="padding-bottom:7px">
+          <label class="check"><input type="checkbox" id="gm-copilot"/> Entitle members to GitHub Copilot Enterprise AI egress</label>
+        </div>
+      </div>
+
+      <div class="modal-sec-title">3. Group Compute &amp; Dedicated SAN Storage Quota (Per Member)</div>
+      <div style="margin-bottom:8px">
+        <label class="check"><input type="checkbox" id="gm-quota-enabled" onchange="toggleGroupModalQuotaFields()"/> Enforce dedicated resource quota for members of this group</label>
+      </div>
+      <div id="gm-quota-fields" class="form-row" style="margin-bottom:14px">
+        <div><label for="gm-q-ws">Max Workspaces / PVCs</label><input id="gm-q-ws" type="number" min="1" value="5"/></div>
+        <div><label for="gm-q-cpu">Max vCPU</label><input id="gm-q-cpu" type="number" min="1" value="16"/></div>
+        <div><label for="gm-q-ram">Max RAM (GiB)</label><input id="gm-q-ram" type="number" min="1" value="32"/></div>
+        <div><label for="gm-q-stor">Max Dedicated Storage (GiB)</label><input id="gm-q-stor" type="number" min="5" value="150"/></div>
+      </div>
+
+      <div class="modal-sec-title">4. Allowed Restricted Templates</div>
+      <div id="gm-templates-box" class="check-grid" style="margin-bottom:14px"></div>
+
+      <div class="modal-sec-title">5. Members &amp; Team Leaders</div>
+      <div class="picker-box" style="margin-bottom:6px">
+        <input id="gm-member-filter" placeholder="Search users or enter new email + press Add…" oninput="renderGroupModalMemberChecklist()" style="height:30px"/>
+        <div id="gm-member-checklist" class="picker-list"></div>
+      </div>
+    </div>
+    <div class="m-foot">
+      <div id="gm-msg" class="msg"></div>
+      <div class="btn-row">
+        <button class="btn" onclick="closeGroupModal()">Cancel</button>
+        <button id="btn-submit-group-modal" class="btn btn-primary" onclick="submitGroupModal()">Save Group &amp; Policies</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Create / Edit User & Group Memberships Modal -->
+<div id="user-modal" class="overlay" onclick="if(event.target===this)closeUserModal()">
+  <div class="modal modal-wide" style="width:580px" role="dialog" aria-modal="true" aria-labelledby="um-title">
+    <div class="m-head">
+      <h2 id="um-title">Add Platform User</h2>
+      <button class="btn btn-icon btn-ghost" onclick="closeUserModal()" aria-label="Close"><span class="ic" data-ic="x"></span></button>
+    </div>
+    <div class="m-body">
+      <input type="hidden" id="um-is-edit" value="false"/>
+      <div class="form-row" style="grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) 130px">
+        <div><label for="um-email">Corporate Email (UPN)</label><input id="um-email" placeholder="alice@corp.internal"/></div>
+        <div><label for="um-pass">Password</label><input id="um-pass" type="password" placeholder="Required for new local user"/></div>
+        <div><label for="um-active">Status</label><select id="um-active"><option value="true">Active</option><option value="false">Disabled</option></select></div>
+      </div>
+      <div class="modal-sec-title" style="display:flex;justify-content:space-between;align-items:center">
+        <span>Group Memberships &amp; Team Leadership</span>
+        <span id="um-effective-preview" class="pill pill-blue">Effective: Developer</span>
+      </div>
+      <div class="picker-box" style="margin-bottom:4px">
+        <div id="um-groups-checklist" style="max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+    </div>
+    <div class="m-foot">
+      <div id="um-msg" class="msg"></div>
+      <div class="btn-row">
+        <button class="btn" onclick="closeUserModal()">Cancel</button>
+        <button id="btn-submit-user-modal" class="btn btn-primary" onclick="submitUserModal()">Save User &amp; Sync Groups</button>
       </div>
     </div>
   </div>
@@ -757,6 +923,7 @@ function setIfIdle(id, val) {
 const TABS = {
   workspaces: ['Developer', 'Workspaces'],
   templates: ['Developer', 'Templates'],
+  groups: ['Identity & Teams', 'Users & Groups'],
   insights: ['Platform Admin', 'Insights'],
   audit: ['Platform Admin', 'Audit & Sessions'],
   quotas: ['Platform Admin', 'Quotas & SCIM'],
@@ -764,8 +931,24 @@ const TABS = {
 };
 const ADMIN_TABS = new Set(['insights', 'audit', 'quotas', 'enterprise']);
 
+let groupsCache = [];
+let directoryUsersCache = [];
+let quotasCache = [];
+let rolesCache = [];
+let allMergedWorkspaces = [];
+let selectedGroupId = '';
+let groupSourceFilter = 'all';
+let groupsActiveSubtab = 'groups';
+let detailPickerSelected = new Set();
+let groupModalMembersMap = new Map(); // lower(email) -> { email, role }
+
+function canAccessGroupsTab() {
+  return currentUser.role === 'admin' || (Array.isArray(currentUser.leader_groups) && currentUser.leader_groups.length > 0);
+}
+
 function showTab(name) {
   if (!TABS[name]) name = 'workspaces';
+  if (name === 'groups' && !canAccessGroupsTab()) name = 'workspaces';
   if (ADMIN_TABS.has(name) && currentUser.role !== 'admin') name = 'workspaces';
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.querySelectorAll('.side-nav .nav-item').forEach(b => b.classList.remove('active'));
@@ -846,17 +1029,18 @@ function renderWorkspaceRow(w) {
     activity = `${conns} active conn${conns === 1 ? '' : 's'}${when ? ' · ' + esc(when) : ''}${w.hb.last_source ? ' · ' + esc(w.hb.last_source) : ''}`;
     if (w.hb.stopped && w.hb.stop_reason) activity += ` · stopped: ${esc(w.hb.stop_reason)}`;
   }
+  const isOwnerOrAdmin = currentUser.role === 'admin' || (w.owner && currentUser.email && w.owner.toLowerCase() === currentUser.email.toLowerCase());
   const lifecycle = w.managed
     ? (running
         ? `<button class="btn btn-sm btn-icon" title="Stop workspace" aria-label="Stop" onclick="wsAction(${jsArg(w.name)},'stop')">${icon('stop')}</button>`
         : `<button class="btn btn-sm btn-icon" title="Start workspace" aria-label="Start" onclick="wsAction(${jsArg(w.name)},'start')">${icon('play')}</button>`)
-      + `<button class="btn btn-sm btn-icon btn-danger" title="Delete workspace" aria-label="Delete" onclick="deleteWS(${jsArg(w.name)})">${icon('trash')}</button>`
+      + (isOwnerOrAdmin ? `<button class="btn btn-sm btn-icon btn-danger" title="Delete workspace" aria-label="Delete" onclick="deleteWS(${jsArg(w.name)})">${icon('trash')}</button>` : '')
     : '';
   return `
     <tr>
       <td class="chk-col"><input type="checkbox" class="ws-chk" value="${esc(w.name)}" aria-label="Select ${esc(w.name)}"/></td>
       <td>
-        <div class="ws-name">${esc(w.name)}${w.managed ? '' : ' <span class="tag">external</span>'}</div>
+        <div class="ws-name">${esc(w.name)}${w.managed ? '' : ' <span class="tag">external</span>'}${!isOwnerOrAdmin ? ' <span class="tag">team</span>' : ''}</div>
         <div class="meta">${esc(w.namespace || '—')} · ${esc(w.owner || '—')}</div>
         <div class="meta">${tplLabel}${w.preset ? ' · ' + esc(w.preset) : ''}${res}${pvcBadge} · <code>ssh che.${esc(w.name)}</code></div>
       </td>
@@ -875,11 +1059,14 @@ function renderWorkspaceRow(w) {
 }
 
 async function refreshAll() {
-  const me = await getJSON('/auth/me', { email: 'ubuntu@corp.internal', groups: [], role: 'user' });
+  const me = await getJSON('/auth/me', { email: 'ubuntu@corp.internal', groups: [], leader_groups: [], role: 'user' });
   currentUser = me || currentUser;
   const isAdmin = !!me && me.role === 'admin';
+  const isTeamLeader = Array.isArray(me?.leader_groups) && me.leader_groups.length > 0;
+  const canViewGroups = isAdmin || isTeamLeader;
   const myGroups = new Set((me.groups || []).map(g => g.trim()));
   document.body.classList.toggle('is-admin', isAdmin);
+  document.body.classList.toggle('is-team-leader', isTeamLeader);
   if (me && me.email) {
     document.getElementById('user-avatar').textContent = me.email[0].toUpperCase();
     const ul = document.getElementById('user-label');
@@ -887,15 +1074,15 @@ async function refreshAll() {
     ul.title = me.email + ((me.groups || []).length ? ' — ' + me.groups.join(', ') : '');
     document.getElementById('user-avatar').title = ul.title;
     const rb = document.getElementById('role-badge');
-    rb.textContent = isAdmin ? 'Platform Admin' : 'Developer';
-    rb.className = isAdmin ? 'pill pill-amber' : 'pill pill-blue';
+    rb.textContent = isAdmin ? 'Platform Admin' : (isTeamLeader ? 'Team Leader' : 'Developer');
+    rb.className = isAdmin ? 'pill pill-amber' : (isTeamLeader ? 'pill pill-purple' : 'pill pill-blue');
   }
   if (me && me.version) document.getElementById('version-badge').textContent = me.version;
   if (!routed) { routed = true; showTab((location.hash || '').replace(/^#\/?/, '') || 'workspaces'); }
 
   // Batched 300-user scale bootstrap (/v1/bootstrap replaces 11+ separate lifecycle polling calls)
   const boot = await getJSON('/api/lifecycle/v1/bootstrap', null);
-  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, myUsage, insights, auditDoc, quotas, userQuotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, oidcCfg, samlCfg, entGroups, relayStats, mcpRes] = await Promise.all([
+  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, myUsage, insights, auditDoc, quotas, userQuotas, scimUsers, scimGroups, roles, sas, conns, depSettings, dirUsers, prebuilds, oidcCfg, samlCfg, entGroups, relayStats, mcpRes] = await Promise.all([
     boot && boot.workspaces ? Promise.resolve(boot.workspaces) : getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     boot && Array.isArray(boot.managed_workspaces) ? Promise.resolve(boot.managed_workspaces) : getJSON('/api/lifecycle/v1/ws', []),
     isAdmin ? getJSON('/api/agent/telemetry', { system: {} }) : Promise.resolve({ system: {} }),
@@ -913,11 +1100,11 @@ async function refreshAll() {
     isAdmin ? getJSON('/api/lifecycle/v1/service-accounts', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/connections', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/deployment-settings', {}) : Promise.resolve({}),
-    isAdmin ? getJSON('/admin/users', []) : Promise.resolve([]),
+    canViewGroups ? getJSON('/api/directory/users', []) : Promise.resolve([]),
     isAdmin ? (boot && Array.isArray(boot.prebuilds) ? Promise.resolve(boot.prebuilds) : getJSON('/api/lifecycle/v1/prebuilds', [])) : Promise.resolve([]),
     isAdmin ? getJSON('/admin/oidc', {}) : Promise.resolve({}),
     isAdmin ? getJSON('/admin/saml', {}) : Promise.resolve({}),
-    isAdmin ? (boot && Array.isArray(boot.groups) ? Promise.resolve(boot.groups) : getJSON('/api/lifecycle/v1/groups', [])) : Promise.resolve([]),
+    canViewGroups ? (boot && Array.isArray(boot.groups) ? Promise.resolve(boot.groups) : getJSON('/api/lifecycle/v1/groups', [])) : Promise.resolve([]),
     isAdmin ? (boot && boot.relay_stats ? Promise.resolve(boot.relay_stats) : getJSON('/api/lifecycle/v1/ssh-relay/stats', {})) : Promise.resolve({}),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -996,24 +1183,16 @@ async function refreshAll() {
     if (rs) rs.textContent = `Total sessions: ${relayStats.total_sessions || 0} · Endpoints: ${relayStats.endpoints_count || 0} · In: ${((relayStats.total_bytes_in || 0) / 1024).toFixed(1)} KiB · Out: ${((relayStats.total_bytes_out || 0) / 1024).toFixed(1)} KiB`;
   }
 
-  // --- Enterprise Groups & Teams table ---
-  if (isAdmin && Array.isArray(entGroups)) {
-    const gSel = document.getElementById('grp-member-group');
-    if (gSel) {
-      const prev = gSel.value;
-      gSel.innerHTML = entGroups.map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
-      if (prev) gSel.value = prev;
-    }
-    const gt = document.getElementById('groups-table');
-    if (gt) {
-      gt.innerHTML = entGroups.length ? entGroups.map(g => {
-        const srcCls = g.source === 'saml' ? 'pill-purple' : g.source === 'oidc' ? 'pill-blue' : 'pill-neutral';
-        const mems = (g.members || []).length
-          ? g.members.map(m => `<span class="pill ${m.role === 'leader' ? 'pill-amber' : 'pill-neutral'}" style="margin:2px 4px 2px 0">${esc(m.email)} (${esc(m.role)}) <a href="#" onclick="removeGroupMember(${jsArg(g.id)},${jsArg(m.email)});return false" style="color:inherit;margin-left:4px;text-decoration:none">&times;</a></span>`).join('')
-          : '<span class="muted">No members yet</span>';
-        return `<tr><td><strong>${esc(g.name)}</strong><div class="sub">${esc(g.description || '')}</div></td><td><span class="pill ${srcCls}">${esc((g.source || 'local').toUpperCase())}</span></td><td>${esc(g.default_role || 'developer')}</td><td>${mems}</td><td><button class="btn btn-sm btn-danger" onclick="deleteGroup(${jsArg(g.id)})">Delete</button></td></tr>`;
-      }).join('') : emptyRow(5, 'No groups configured', 'Create a team above or sign in via SAML / OIDC to auto-sync groups.');
-    }
+  // --- Unified Enterprise Users & Groups view ---
+  groupsCache = Array.isArray(entGroups) ? entGroups : [];
+  directoryUsersCache = Array.isArray(dirUsers) ? dirUsers : [];
+  quotasCache = Array.isArray(quotas) ? quotas : [];
+  rolesCache = Array.isArray(roles) ? roles : [];
+  allMergedWorkspaces = mergeWorkspaces((wsDoc && wsDoc.workspaces) || [], managedWS);
+  const ngc = document.getElementById('nav-groups-count');
+  if (ngc) ngc.textContent = canViewGroups && groupsCache.length ? String(groupsCache.length) : '';
+  if (canViewGroups) {
+    renderUsersAndGroupsView();
   }
 
   // --- Cluster deployment settings (identity fields are synced from the OIDC card) ---
@@ -1168,11 +1347,6 @@ async function refreshAll() {
     <td><span class="status"><span class="dot ${a.revoked ? 'dot-red' : 'dot-green'}"></span>${a.revoked ? 'Revoked' : 'Active'}</span></td>
     <td class="right">${a.revoked ? '<span class="sub">—</span>' : `<button class="btn btn-sm btn-danger" onclick="revokeSA(${jsArg(a.id)})">Revoke</button>`}</td></tr>`).join('') ||
     emptyRow(5, 'No service accounts yet', 'Mint a token for CI/CD or automation.');
-  document.getElementById('admin-users-table').innerHTML = (Array.isArray(adminUsers) ? adminUsers : []).map(u => `
-    <tr><td><code>${esc(u.email)}</code></td><td><span class="pill ${u.role === 'admin' ? 'pill-amber' : 'pill-blue'}">${esc(u.role)}</span></td><td><code>${esc((u.groups || []).join(', '))}</code></td>
-    <td><span class="status"><span class="dot ${u.active ? 'dot-green' : 'dot-red'}"></span>${u.active ? 'Active' : 'Disabled'}</span></td>
-    <td class="right"><div class="actions"><button class="btn btn-sm" onclick="editUser(${esc(JSON.stringify({ email: u.email, groups: u.groups || [], active: !!u.active }))})">Edit</button><button class="btn btn-sm btn-danger" onclick="deleteUser(${jsArg(u.email)})">Delete</button></div></td></tr>`).join('') ||
-    emptyRow(5, 'No local users');
   const pbs = Array.isArray(prebuilds) ? prebuilds : [];
   document.getElementById('prebuilds-list').innerHTML = `<table><thead><tr><th>Template</th><th>Snapshot</th><th>Storage Class</th><th>Size</th></tr></thead><tbody>${
     pbs.map(p => `<tr><td><strong>${esc(p.template_name)}</strong></td><td><code>${esc(p.snapshot_name)}</code></td><td><code>${esc(p.storage_class || '—')}</code></td><td>${esc(p.size || '—')}</td></tr>`).join('') ||
@@ -1182,25 +1356,668 @@ async function refreshAll() {
 
 function toggleAllWS(on) { document.querySelectorAll('.ws-chk').forEach(c => { c.checked = on; }); }
 
-async function saveUser() {
-  const body = {
-    email: document.getElementById('u-email').value.trim(),
-    password: document.getElementById('u-pass').value,
-    groups: document.getElementById('u-groups').value.split(',').map(s => s.trim()).filter(Boolean),
-    active: document.getElementById('u-active').value === 'true'
-  };
-  const r = await fetch('/admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  setMsg('u-msg', r.ok ? `Saved user ${body.email}` : await r.text(), r.ok);
-  if (r.ok) document.getElementById('u-pass').value = '';
+// ==================== UNIFIED USERS & GROUPS MASTER-DETAIL + MODALS ====================
+
+function sourceBadgePill(src) {
+  const s = (src || 'local').toLowerCase();
+  if (s.includes('oidc')) return '<span class="pill pill-blue">ENTRA OIDC</span>';
+  if (s.includes('saml')) return '<span class="pill pill-purple">SAML 2.0</span>';
+  if (s.includes('scim')) return '<span class="pill pill-green">SCIM 2.0</span>';
+  return '<span class="pill pill-neutral">LOCAL</span>';
+}
+
+function switchGroupsSubtab(sub) {
+  groupsActiveSubtab = sub === 'users' ? 'users' : 'groups';
+  const gBtn = document.getElementById('subtab-groups-btn');
+  const uBtn = document.getElementById('subtab-users-btn');
+  const gView = document.getElementById('groups-subview-groups');
+  const uView = document.getElementById('groups-subview-users');
+  if (gBtn) gBtn.classList.toggle('active', groupsActiveSubtab === 'groups');
+  if (uBtn) uBtn.classList.toggle('active', groupsActiveSubtab === 'users');
+  if (gView) gView.style.display = groupsActiveSubtab === 'groups' ? 'grid' : 'none';
+  if (uView) uView.style.display = groupsActiveSubtab === 'users' ? 'block' : 'none';
+}
+
+function setGroupSourceFilter(src) {
+  groupSourceFilter = src || 'all';
+  document.querySelectorAll('.src-chip').forEach(b => {
+    b.classList.toggle('active', b.dataset.src === groupSourceFilter);
+  });
+  renderGroupMasterList();
+}
+
+function renderUsersAndGroupsView() {
+  const kpiEl = document.getElementById('groups-kpis');
+  if (kpiEl) {
+    const idpSynced = groupsCache.filter(g => g.source && g.source !== 'local').length;
+    const leaderSet = new Set();
+    let teamsWithLeaders = 0;
+    let copilotTeams = 0;
+    for (const g of groupsCache) {
+      if (g.copilot_enabled) copilotTeams++;
+      let hasL = false;
+      for (const m of (g.members || [])) {
+        if (m.role === 'leader') { leaderSet.add(m.email.toLowerCase()); hasL = true; }
+      }
+      if (hasL) teamsWithLeaders++;
+    }
+    const activeUsers = directoryUsersCache.filter(u => u.active !== false).length;
+    kpiEl.innerHTML =
+      kpi('Groups & Teams', `${groupsCache.length}`, `${idpSynced} IdP-synced · ${groupsCache.length - idpSynced} local`, 'layers', '#3b82f6') +
+      kpi('Directory Users', `${directoryUsersCache.length}`, `${activeUsers} active across Local, SCIM & SSO`, 'users', '#22c55e') +
+      kpi('Team Leaders', `${leaderSet.size}`, `Delegated across ${teamsWithLeaders} team(s)`, 'shield', '#a855f7') +
+      kpi('Copilot Teams', `${copilotTeams}`, 'Entitled to GitHub Copilot Enterprise', 'sparkle', '#06b6d4');
+  }
+  if (!selectedGroupId || !groupsCache.some(g => g.id === selectedGroupId)) {
+    selectedGroupId = groupsCache[0] ? groupsCache[0].id : '';
+  }
+  renderGroupMasterList();
+  renderSelectedGroupDetail();
+  renderUserDirectoryTable();
+}
+
+function selectGroup(gid) {
+  selectedGroupId = gid;
+  detailPickerSelected.clear();
+  switchGroupsSubtab('groups');
+  renderGroupMasterList();
+  renderSelectedGroupDetail();
+}
+
+function renderGroupMasterList() {
+  const listEl = document.getElementById('grp-master-list');
+  if (!listEl) return;
+  const q = (document.getElementById('grp-search-input')?.value || '').trim().toLowerCase();
+  const filtered = groupsCache.filter(g => {
+    if (groupSourceFilter !== 'all' && (g.source || 'local').toLowerCase() !== groupSourceFilter) return false;
+    if (!q) return true;
+    const hay = [g.name, g.id, g.description || '', g.external_id || '', ...(g.members || []).map(m => m.email)].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="sub" style="padding:18px 8px;text-align:center">No matching groups found.</div>`;
+    return;
+  }
+  listEl.innerHTML = filtered.map(g => {
+    const sel = g.id === selectedGroupId ? ' selected' : '';
+    const isMyLead = g.caller_role === 'leader' || (currentUser.leader_groups || []).includes(g.id);
+    const qObj = g.quota;
+    const quotaTxt = qObj ? `${qObj.max_cpu} vCPU · ${qObj.max_storage_gib} GiB` : 'Default quota';
+    return `
+      <div class="grp-card${sel}" onclick="selectGroup(${jsArg(g.id)})" data-group-id="${esc(g.id)}">
+        <div class="grp-card-top">
+          <div class="grp-card-title">${esc(g.name)}</div>
+          ${sourceBadgePill(g.source)}
+        </div>
+        <div class="grp-card-desc">${esc(g.description || 'Enterprise group & workspace policy scope')}</div>
+        <div class="grp-card-foot">
+          <span class="pill pill-neutral">${g.member_count || 0} member${g.member_count === 1 ? '' : 's'}${g.leader_count ? ' · ' + g.leader_count + ' leader' : ''}</span>
+          ${g.copilot_enabled ? '<span class="pill pill-purple">Copilot</span>' : ''}
+          ${isMyLead ? '<span class="pill pill-amber">You Lead</span>' : ''}
+          <span>${esc(quotaTxt)}</span>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function canCallerManageMembersOf(g) {
+  if (!g) return false;
+  if (currentUser.role === 'admin') return true;
+  if (g.system_protected || g.id === 'che-admins') return false;
+  return g.caller_role === 'leader' || (currentUser.leader_groups || []).includes(g.id);
+}
+
+function renderSelectedGroupDetail() {
+  const pane = document.getElementById('grp-detail-pane');
+  if (!pane) return;
+  const g = groupsCache.find(x => x.id === selectedGroupId);
+  if (!g) {
+    pane.innerHTML = `<div class="sub" style="padding:24px;text-align:center">Select a group on the left or click <strong>Create Group</strong> to define a team.</div>`;
+    return;
+  }
+  const isAdmin = currentUser.role === 'admin';
+  const canManageMembers = canCallerManageMembersOf(g);
+  const memberEmailsSet = new Set((g.members || []).map(m => m.email.toLowerCase()));
+  const teamWS = allMergedWorkspaces.filter(w => w.owner && memberEmailsSet.has(w.owner.toLowerCase()));
+  const runningTeamWS = teamWS.filter(w => w.status !== 'stopped');
+  const teamCPU = runningTeamWS.reduce((acc, w) => acc + (Number(w.cpu) || 0), 0);
+  const teamStor = teamWS.reduce((acc, w) => acc + (Number(w.storage) || 0), 0);
+
+  const qObj = g.quota || quotasCache.find(q => (q.entra_group || '').toLowerCase() === g.id || (q.entra_group || '').toLowerCase() === g.name.toLowerCase());
+  const quotaSummary = qObj
+    ? `${qObj.max_workspaces} WS/PVCs · ${qObj.max_cpu} vCPU · ${qObj.max_memory_gib} GiB RAM · ${qObj.max_storage_gib} GiB SAN`
+    : 'Inherits cluster default quota';
+
+  const allowedTpls = (g.allowed_templates && g.allowed_templates.length)
+    ? g.allowed_templates
+    : templatesCache.filter(t => (t.allowed_entra_groups || []).some(eg => eg.toLowerCase() === g.id || eg.toLowerCase() === g.name.toLowerCase())).map(t => t.name || t.template_name);
+  const tplSummary = allowedTpls.length
+    ? allowedTpls.map(t => `<code>${esc(t)}</code>`).join(' ')
+    : '<span class="sub" style="margin:0">All public catalog templates</span>';
+
+  const adminActions = isAdmin ? `
+    <div class="btn-row">
+      <button id="btn-edit-group" class="btn btn-sm" onclick="openGroupModal(${jsArg(g.id)})">Edit Group &amp; Policies</button>
+      ${g.system_protected ? '<span class="pill pill-amber" title="System-protected administrative group">Protected</span>' : `<button class="btn btn-sm btn-danger" onclick="deleteGroup(${jsArg(g.id)})">Delete Group</button>`}
+    </div>` : (canManageMembers ? '<span class="pill pill-amber">Delegated Team Leader Access</span>' : '');
+
+  const pickerSection = canManageMembers ? `
+    <div class="picker-box">
+      <div class="inline-form" style="margin-bottom:0">
+        <input id="detail-member-search" placeholder="Search directory users or type a new corporate email (UPN)…" oninput="renderDetailMemberPickerList()" style="height:32px"/>
+        <select id="detail-member-role" style="width:150px;flex:0 0 150px;height:32px">
+          <option value="member">Add as Member</option>
+          <option value="leader">Add as Team Leader</option>
+        </select>
+        <button id="btn-add-selected-members" class="btn btn-sm btn-primary" style="height:32px" onclick="addSelectedPickerMembers(${jsArg(g.id)})">Add to Group</button>
+      </div>
+      <div id="detail-picker-checklist" class="picker-list"></div>
+      <div id="detail-grp-msg" class="msg" style="margin-top:6px"></div>
+    </div>` : '';
+
+  const membersRows = (g.members || []).length ? (g.members || []).map(m => {
+    const wsCnt = allMergedWorkspaces.filter(w => w.owner && w.owner.toLowerCase() === m.email.toLowerCase()).length;
+    const initial = (m.email || 'U')[0].toUpperCase();
+    const isLead = m.role === 'leader';
+    const roleControl = canManageMembers
+      ? `<select aria-label="Role for ${esc(m.email)}" style="height:26px;width:136px;font-size:12px;padding:0 24px 0 8px" onchange="changeMemberRole(${jsArg(g.id)},${jsArg(m.email)},this.value)">
+           <option value="member" ${!isLead ? 'selected' : ''}>Member</option>
+           <option value="leader" ${isLead ? 'selected' : ''}>Team Leader</option>
+         </select>`
+      : `<span class="pill ${isLead ? 'pill-amber' : 'pill-neutral'}">${isLead ? 'Team Leader' : 'Member'}</span>`;
+    const rmBtn = canManageMembers
+      ? `<button class="btn btn-sm btn-danger" onclick="removeGroupMember(${jsArg(g.id)},${jsArg(m.email)})">Remove</button>`
+      : '<span class="sub">—</span>';
+    return `
+      <tr>
+        <td><div style="display:flex;align-items:center;gap:8px"><div class="avatar" style="width:24px;height:24px;font-size:11px">${esc(initial)}</div><strong>${esc(m.email)}</strong></div></td>
+        <td>${sourceBadgePill(m.source || g.source)}</td>
+        <td>${roleControl}</td>
+        <td><code>${wsCnt}</code> workspace${wsCnt === 1 ? '' : 's'}</td>
+        <td class="right">${rmBtn}</td>
+      </tr>`;
+  }).join('') : emptyRow(5, 'No members assigned yet', canManageMembers ? 'Select one or more users from the directory picker above to add them.' : '');
+
+  const teamWSRows = teamWS.length ? teamWS.map(w => {
+    const running = w.status !== 'stopped';
+    const actionBtn = w.managed && (isAdmin || canManageMembers)
+      ? (running
+          ? `<button class="btn btn-sm" onclick="wsAction(${jsArg(w.name)},'stop')">Stop</button>`
+          : `<button class="btn btn-sm btn-primary" onclick="wsAction(${jsArg(w.name)},'start')">Start</button>`)
+      : '';
+    return `
+      <tr>
+        <td><strong>${esc(w.name)}</strong><div class="meta"><code>${esc(w.namespace || '—')}</code></div></td>
+        <td><code>${esc(w.owner)}</code></td>
+        <td><span class="status"><span class="dot ${running ? 'dot-green' : 'dot-amber'}"></span>${running ? 'Running' : 'Stopped'}</span></td>
+        <td><code>${esc(w.cpu || 0)} vCPU · ${esc(w.mem || 0)} GiB · ${esc(w.storage || 0)} GiB PVC</code></td>
+        <td class="right"><div class="actions"><button class="btn btn-sm" onclick="openLogsFor(${jsArg(w.name)})">Logs</button>${actionBtn}</div></td>
+      </tr>`;
+  }).join('') : emptyRow(5, 'No workspaces owned by members of this group', 'Workspaces provisioned by group members appear here automatically for team oversight.');
+
+  pane.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h2 style="margin:0;font-size:17px">${esc(g.name)}</h2>
+          ${sourceBadgePill(g.source)}
+          <span class="pill pill-blue">Role: ${esc(g.default_role || 'developer')}</span>
+          ${g.copilot_enabled ? '<span class="pill pill-purple">Copilot Enterprise</span>' : '<span class="pill pill-neutral">Copilot Off</span>'}
+        </div>
+        <div class="sub" style="margin-top:6px">${esc(g.description || 'Managed enterprise group')}</div>
+        ${g.external_id ? `<div class="meta" style="margin-top:4px">External IdP Mapping (Entra OID / SAML Claim): <code>${esc(g.external_id)}</code></div>` : ''}
+      </div>
+      ${adminActions}
+    </div>
+
+    <div class="policy-strip">
+      <div class="policy-box">
+        <div class="pk">Per-Member Resource Quota</div>
+        <div class="pv">${esc(quotaSummary)}</div>
+      </div>
+      <div class="policy-box">
+        <div class="pk">Authorized Restricted Templates</div>
+        <div class="pv">${tplSummary}</div>
+      </div>
+      <div class="policy-box">
+        <div class="pk">Live Team Workspace Footprint</div>
+        <div class="pv">${runningTeamWS.length} / ${teamWS.length} Running · ${teamCPU} vCPU · ${teamStor} GiB PVC</div>
+      </div>
+    </div>
+
+    <h3 style="margin:0 0 10px;font-size:13px;font-weight:650;color:var(--text-strong)">Group Members &amp; Team Leaders (${g.member_count || 0})</h3>
+    ${pickerSection}
+    <div class="table-wrap" style="margin-bottom:20px">
+      <table>
+        <thead><tr><th>Member (UPN)</th><th>Source</th><th>Group Role</th><th>Workspaces</th><th class="right">Action</th></tr></thead>
+        <tbody>${membersRows}</tbody>
+      </table>
+    </div>
+
+    <h3 style="margin:0 0 10px;font-size:13px;font-weight:650;color:var(--text-strong)">Team Workspaces (${teamWS.length})</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Workspace</th><th>Owner</th><th>Status</th><th>Allocated Spec</th><th class="right">Team Actions</th></tr></thead>
+        <tbody>${teamWSRows}</tbody>
+      </table>
+    </div>`;
+
+  if (canManageMembers) {
+    renderDetailMemberPickerList();
+  }
+}
+
+function renderDetailMemberPickerList() {
+  const box = document.getElementById('detail-picker-checklist');
+  if (!box) return;
+  const g = groupsCache.find(x => x.id === selectedGroupId);
+  if (!g) return;
+  const existing = new Set((g.members || []).map(m => m.email.toLowerCase()));
+  const q = (document.getElementById('detail-member-search')?.value || '').trim().toLowerCase();
+  const candidates = directoryUsersCache.filter(u => !existing.has(u.email.toLowerCase()) && (!q || u.email.toLowerCase().includes(q) || (u.display_name || '').toLowerCase().includes(q)));
+
+  if (!candidates.length) {
+    box.innerHTML = q && q.includes('@')
+      ? `<div class="sub" style="grid-column:1/-1;margin:0">Click <strong>Add to Group</strong> to enroll new corporate user <code>${esc(q)}</code> directly.</div>`
+      : `<div class="sub" style="grid-column:1/-1;margin:0">${existing.size >= directoryUsersCache.length ? 'All directory users are already in this group — type any new corporate email above to add.' : 'No matching users.'}</div>`;
+    return;
+  }
+  box.innerHTML = candidates.map(u => {
+    const checked = detailPickerSelected.has(u.email.toLowerCase()) ? 'checked' : '';
+    return `
+      <label class="picker-item">
+        <span style="display:flex;align-items:center;gap:7px;min-width:0">
+          <input type="checkbox" ${checked} onchange="toggleDetailPickerUser(${jsArg(u.email)}, this.checked)"/>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(u.email)}</strong></span>
+        </span>
+        ${sourceBadgePill(u.source)}
+      </label>`;
+  }).join('');
+}
+
+function toggleDetailPickerUser(email, on) {
+  const k = (email || '').toLowerCase();
+  if (on) detailPickerSelected.add(k);
+  else detailPickerSelected.delete(k);
+}
+
+async function addSelectedPickerMembers(gid) {
+  const role = document.getElementById('detail-member-role')?.value || 'member';
+  const typed = (document.getElementById('detail-member-search')?.value || '').trim();
+  const emails = [];
+  for (const u of directoryUsersCache) {
+    if (detailPickerSelected.has(u.email.toLowerCase())) emails.push(u.email);
+  }
+  if (!emails.length && typed) {
+    emails.push(typed);
+  }
+  if (!emails.length) {
+    return setMsg('detail-grp-msg', 'Check one or more directory users (or type a corporate email) first.', false);
+  }
+  const r = await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}/members`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ emails, role })
+  });
+  if (!r.ok) {
+    return setMsg('detail-grp-msg', await r.text(), false);
+  }
+  detailPickerSelected.clear();
+  const inp = document.getElementById('detail-member-search');
+  if (inp) inp.value = '';
+  setMsg('detail-grp-msg', `Added ${emails.length} member(s) as ${role}.`, true);
   await refreshAll();
 }
-function editUser(u) {
-  document.getElementById('u-email').value = u.email || '';
-  document.getElementById('u-pass').value = '';
-  document.getElementById('u-groups').value = (u.groups || []).join(',');
-  document.getElementById('u-active').value = u.active ? 'true' : 'false';
-  document.getElementById('u-email').focus();
+
+async function changeMemberRole(gid, email, newRole) {
+  const r = await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}/members`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, role: newRole })
+  });
+  if (!r.ok) {
+    setMsg('detail-grp-msg', await r.text(), false);
+  }
+  await refreshAll();
 }
+
+async function removeGroupMember(gid, email) {
+  await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}/members?email=${encodeURIComponent(email)}`, { method: 'DELETE' });
+  await refreshAll();
+}
+
+async function deleteGroup(gid) {
+  if (!confirm(`Delete group "${gid}"?`)) return;
+  const r = await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}`, { method: 'DELETE' });
+  if (!r.ok) {
+    alert(await r.text());
+    return;
+  }
+  if (selectedGroupId === gid) selectedGroupId = '';
+  await refreshAll();
+}
+
+// --- Group Create / Edit Modal ---
+
+function toggleGroupModalQuotaFields() {
+  const on = document.getElementById('gm-quota-enabled')?.checked;
+  const box = document.getElementById('gm-quota-fields');
+  if (box) box.style.opacity = on ? '1' : '0.45';
+  ['gm-q-ws', 'gm-q-cpu', 'gm-q-ram', 'gm-q-stor'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !on;
+  });
+}
+
+function openGroupModal(editGroupId) {
+  const existing = editGroupId ? groupsCache.find(g => g.id === editGroupId) : null;
+  document.getElementById('gm-edit-id').value = existing ? existing.id : '';
+  document.getElementById('gm-title').textContent = existing ? `Edit Group — ${existing.name}` : 'Create Enterprise Group';
+  setMsg('gm-msg', '', true);
+
+  const nameEl = document.getElementById('gm-name');
+  nameEl.value = existing ? existing.name : '';
+  nameEl.disabled = !!(existing && existing.system_protected);
+  document.getElementById('gm-source').value = existing ? (existing.source || 'local') : 'local';
+  document.getElementById('gm-desc').value = existing ? (existing.description || '') : '';
+  document.getElementById('gm-ext-id').value = existing ? (existing.external_id || '') : '';
+  document.getElementById('gm-copilot').checked = existing ? !!existing.copilot_enabled : true;
+
+  // Populate structured role dropdown (built-in + custom RBAC roles)
+  const roleSel = document.getElementById('gm-role');
+  const baseRoles = ['developer', 'team-leader', 'auditor', 'template-admin', 'platform-admin'];
+  for (const cr of rolesCache) {
+    if (cr.name && !baseRoles.includes(cr.name)) baseRoles.push(cr.name);
+  }
+  const curRole = existing ? (existing.default_role || 'developer') : 'developer';
+  if (!baseRoles.includes(curRole)) baseRoles.push(curRole);
+  roleSel.innerHTML = baseRoles.map(r => `<option value="${esc(r)}" ${r === curRole ? 'selected' : ''}>${esc(r)}</option>`).join('');
+  roleSel.disabled = !!(existing && existing.system_protected);
+
+  // Quota section
+  const qObj = existing ? (existing.quota || quotasCache.find(q => (q.entra_group || '').toLowerCase() === existing.id || (q.entra_group || '').toLowerCase() === existing.name.toLowerCase())) : null;
+  document.getElementById('gm-quota-enabled').checked = existing ? !!qObj : true;
+  document.getElementById('gm-q-ws').value = qObj ? qObj.max_workspaces : 5;
+  document.getElementById('gm-q-cpu').value = qObj ? qObj.max_cpu : 16;
+  document.getElementById('gm-q-ram').value = qObj ? qObj.max_memory_gib : 32;
+  document.getElementById('gm-q-stor').value = qObj ? qObj.max_storage_gib : 150;
+  toggleGroupModalQuotaFields();
+
+  // Allowed restricted templates checkboxes
+  const tplBox = document.getElementById('gm-templates-box');
+  const curTpls = new Set((existing?.allowed_templates || []).map(t => t.toLowerCase()));
+  for (const t of templatesCache) {
+    const tName = t.name || t.template_name || '';
+    if (existing && (t.allowed_entra_groups || []).some(eg => eg.toLowerCase() === existing.id || eg.toLowerCase() === existing.name.toLowerCase())) {
+      curTpls.add(tName.toLowerCase());
+    }
+  }
+  tplBox.innerHTML = templatesCache.length ? templatesCache.map(t => {
+    const tName = t.name || t.template_name || '';
+    const isPublic = !(t.allowed_entra_groups && t.allowed_entra_groups.length);
+    const chk = (isPublic || curTpls.has(tName.toLowerCase())) ? 'checked' : '';
+    return `<label class="check"><input type="checkbox" class="gm-tpl-chk" value="${esc(tName)}" ${chk} ${isPublic ? 'disabled' : ''}/> <span>${esc(tName)} ${isPublic ? '<span class="sub">(public)</span>' : ''}</span></label>`;
+  }).join('') : '<span class="sub">All published templates are currently public across groups.</span>';
+
+  // Seed initial/assigned members map
+  groupModalMembersMap = new Map();
+  if (existing && Array.isArray(existing.members)) {
+    for (const m of existing.members) {
+      groupModalMembersMap.set(m.email.toLowerCase(), { email: m.email, role: m.role || 'member' });
+    }
+  }
+  document.getElementById('gm-member-filter').value = '';
+  renderGroupModalMemberChecklist();
+  document.getElementById('group-modal').classList.add('open');
+}
+
+function closeGroupModal() {
+  document.getElementById('group-modal').classList.remove('open');
+}
+
+function renderGroupModalMemberChecklist() {
+  const box = document.getElementById('gm-member-checklist');
+  if (!box) return;
+  const q = (document.getElementById('gm-member-filter')?.value || '').trim().toLowerCase();
+  const seen = new Map();
+  for (const u of directoryUsersCache) seen.set(u.email.toLowerCase(), u.email);
+  for (const [k, v] of groupModalMembersMap.entries()) {
+    if (!seen.has(k)) seen.set(k, v.email);
+  }
+  const rows = Array.from(seen.entries())
+    .filter(([k]) => !q || k.includes(q))
+    .sort((a, b) => a[0].localeCompare(b[0]));
+
+  let extraAdd = '';
+  if (q && q.includes('@') && !seen.has(q)) {
+    extraAdd = `<div style="grid-column:1/-1;padding:4px 6px"><button type="button" class="btn btn-sm" onclick="toggleGroupModalMember(${jsArg(q)}, true, 'member');document.getElementById('gm-member-filter').value='';renderGroupModalMemberChecklist()">+ Include new user <code>${esc(q)}</code></button></div>`;
+  }
+  box.innerHTML = extraAdd + (rows.map(([k, email]) => {
+    const entry = groupModalMembersMap.get(k);
+    const checked = entry ? 'checked' : '';
+    const roleVal = entry ? entry.role : 'member';
+    return `
+      <div class="picker-item" style="background:rgba(148,163,184,0.03)">
+        <label class="check" style="min-width:0;overflow:hidden">
+          <input type="checkbox" ${checked} onchange="toggleGroupModalMember(${jsArg(email)}, this.checked, 'member')"/>
+          <span style="overflow:hidden;text-overflow:ellipsis">${esc(email)}</span>
+        </label>
+        ${entry ? `<select style="width:105px;height:24px;font-size:11px;padding:0 20px 0 6px" onchange="toggleGroupModalMember(${jsArg(email)}, true, this.value)">
+          <option value="member" ${roleVal !== 'leader' ? 'selected' : ''}>Member</option>
+          <option value="leader" ${roleVal === 'leader' ? 'selected' : ''}>Leader</option>
+        </select>` : ''}
+      </div>`;
+  }).join('') || '<span class="sub">No users match filter.</span>');
+}
+
+function toggleGroupModalMember(email, on, role) {
+  const k = (email || '').toLowerCase();
+  if (!on) groupModalMembersMap.delete(k);
+  else groupModalMembersMap.set(k, { email, role: role === 'leader' ? 'leader' : 'member' });
+  renderGroupModalMemberChecklist();
+}
+
+async function submitGroupModal() {
+  const editId = document.getElementById('gm-edit-id').value.trim();
+  const name = document.getElementById('gm-name').value.trim();
+  if (!editId && !name) {
+    return setMsg('gm-msg', 'Group / team name is required.', false);
+  }
+  const allowedTemplates = Array.from(document.querySelectorAll('.gm-tpl-chk:not(:disabled):checked')).map(c => c.value);
+  const quotaOn = document.getElementById('gm-quota-enabled').checked;
+  const payload = {
+    name: name || editId,
+    description: document.getElementById('gm-desc').value.trim(),
+    source: document.getElementById('gm-source').value,
+    external_id: document.getElementById('gm-ext-id').value.trim(),
+    default_role: document.getElementById('gm-role').value,
+    copilot_enabled: document.getElementById('gm-copilot').checked,
+    allowed_templates: allowedTemplates,
+    has_templates: true,
+    replace_members: true,
+    members: Array.from(groupModalMembersMap.values()),
+    quota: quotaOn ? {
+      max_workspaces: Number(document.getElementById('gm-q-ws').value) || 5,
+      max_cpu: Number(document.getElementById('gm-q-cpu').value) || 16,
+      max_memory_gib: Number(document.getElementById('gm-q-ram').value) || 32,
+      max_storage_gib: Number(document.getElementById('gm-q-stor').value) || 150
+    } : null
+  };
+  const url = editId ? `/api/lifecycle/v1/groups/${encodeURIComponent(editId)}` : '/api/lifecycle/v1/groups';
+  const method = editId ? 'PUT' : 'POST';
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  if (!r.ok) {
+    return setMsg('gm-msg', await r.text(), false);
+  }
+  const saved = await r.json();
+  selectedGroupId = saved.id || editId || name.toLowerCase().replace(/\s+/g, '-');
+  closeGroupModal();
+  await refreshAll();
+}
+
+// --- Unified User Directory & Structured User Modal ---
+
+function renderUserDirectoryTable() {
+  const tb = document.getElementById('directory-users-table');
+  const cntPill = document.getElementById('dir-users-count-pill');
+  if (cntPill) cntPill.textContent = `${directoryUsersCache.length} user${directoryUsersCache.length === 1 ? '' : 's'}`;
+  if (!tb) return;
+  const isAdmin = currentUser.role === 'admin';
+  const q = (document.getElementById('dir-user-search')?.value || '').trim().toLowerCase();
+  const filtered = directoryUsersCache.filter(u => {
+    if (!q) return true;
+    return [u.email, u.display_name || '', u.source || '', u.role || '', ...(u.groups || [])].join(' ').toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    tb.innerHTML = emptyRow(6, 'No matching users in directory');
+    return;
+  }
+  tb.innerHTML = filtered.map(u => {
+    const leadSet = new Set((u.leader_groups || []).map(x => x.toLowerCase()));
+    const isPlatAdmin = u.role === 'admin' || (u.groups || []).some(g => g.toLowerCase() === 'che-admins');
+    const rolePill = isPlatAdmin
+      ? '<span class="pill pill-amber">Platform Admin</span>'
+      : (leadSet.size > 0 ? '<span class="pill pill-purple">Team Leader</span>' : '<span class="pill pill-blue">Developer</span>');
+    const grpPills = (u.groups || []).length
+      ? (u.groups || []).map(gid => {
+          const isL = leadSet.has(gid.toLowerCase());
+          return `<button type="button" class="pill ${isL ? 'pill-amber' : 'pill-neutral'}" style="cursor:pointer;margin:2px 4px 2px 0" onclick="selectGroup(${jsArg(gid)})" title="Inspect group ${esc(gid)}">${esc(gid)}${isL ? ' ★ Leader' : ''}</button>`;
+        }).join('')
+      : '<span class="sub">No groups</span>';
+    const canDel = isAdmin && String(u.source || '').includes('local') && u.email.toLowerCase() !== (currentUser.email || '').toLowerCase();
+    const actions = isAdmin
+      ? `<div class="actions">
+           <button class="btn btn-sm" onclick="openUserModal(${jsArg(u.email)})">Manage Groups &amp; Access</button>
+           ${canDel ? `<button class="btn btn-sm btn-danger" onclick="deleteUser(${jsArg(u.email)})">Delete</button>` : ''}
+         </div>`
+      : '<span class="sub">Read-only</span>';
+    return `
+      <tr>
+        <td><div style="display:flex;align-items:center;gap:8px"><div class="avatar" style="width:24px;height:24px;font-size:11px">${esc((u.email || 'U')[0].toUpperCase())}</div><div><strong>${esc(u.email)}</strong>${u.display_name && u.display_name !== u.email ? `<div class="meta">${esc(u.display_name)}</div>` : ''}</div></div></td>
+        <td>${sourceBadgePill(u.source)}</td>
+        <td>${rolePill}</td>
+        <td>${grpPills}</td>
+        <td><span class="status"><span class="dot ${u.active !== false ? 'dot-green' : 'dot-red'}"></span>${u.active !== false ? 'Active' : 'Disabled'}</span></td>
+        <td class="right">${actions}</td>
+      </tr>`;
+  }).join('');
+}
+
+let userModalMemberships = new Map(); // group_id -> 'member' | 'leader'
+
+function openUserModal(editEmail) {
+  const existing = editEmail ? directoryUsersCache.find(u => u.email.toLowerCase() === editEmail.toLowerCase()) : null;
+  document.getElementById('um-is-edit').value = existing ? 'true' : 'false';
+  document.getElementById('um-title').textContent = existing ? `Manage Access & Groups — ${existing.email}` : 'Add Platform User';
+  const emEl = document.getElementById('um-email');
+  emEl.value = existing ? existing.email : '';
+  emEl.disabled = !!existing;
+  const passEl = document.getElementById('um-pass');
+  passEl.value = '';
+  passEl.placeholder = existing ? 'Leave blank to keep existing credentials' : 'Required for new local user';
+  document.getElementById('um-active').value = (!existing || existing.active !== false) ? 'true' : 'false';
+  setMsg('um-msg', '', true);
+
+  userModalMemberships = new Map();
+  if (existing) {
+    const leadSet = new Set((existing.leader_groups || []).map(g => g.toLowerCase()));
+    for (const g of (existing.groups || [])) {
+      const gid = g.toLowerCase();
+      userModalMemberships.set(gid, leadSet.has(gid) ? 'leader' : 'member');
+    }
+  } else {
+    if (groupsCache.some(g => g.id === 'local-devs')) userModalMemberships.set('local-devs', 'member');
+    if (groupsCache.some(g => g.id === 'local-copilot')) userModalMemberships.set('local-copilot', 'member');
+  }
+  renderUserModalGroupMatrix();
+  document.getElementById('user-modal').classList.add('open');
+}
+
+function closeUserModal() {
+  document.getElementById('user-modal').classList.remove('open');
+}
+
+function renderUserModalGroupMatrix() {
+  const box = document.getElementById('um-groups-checklist');
+  if (!box) return;
+  box.innerHTML = groupsCache.map(g => {
+    const role = userModalMemberships.get(g.id);
+    const checked = role ? 'checked' : '';
+    return `
+      <div class="picker-item" style="border:1px solid var(--border);background:rgba(148,163,184,0.025);padding:7px 10px">
+        <label class="check" style="min-width:0;overflow:hidden">
+          <input type="checkbox" ${checked} onchange="toggleUserModalGroup(${jsArg(g.id)}, this.checked, 'member')"/>
+          <span><strong>${esc(g.name)}</strong> <span class="sub">(${esc(g.default_role || 'developer')})</span></span>
+        </label>
+        <div style="display:flex;align-items:center;gap:6px">
+          ${sourceBadgePill(g.source)}
+          ${role ? `<select style="width:118px;height:26px;font-size:11.5px;padding:0 22px 0 7px" onchange="toggleUserModalGroup(${jsArg(g.id)}, true, this.value)">
+            <option value="member" ${role !== 'leader' ? 'selected' : ''}>Member</option>
+            <option value="leader" ${role === 'leader' ? 'selected' : ''}>Team Leader</option>
+          </select>` : ''}
+        </div>
+      </div>`;
+  }).join('');
+
+  const preview = document.getElementById('um-effective-preview');
+  if (preview) {
+    const hasAdmin = userModalMemberships.has('che-admins') || groupsCache.some(g => userModalMemberships.has(g.id) && g.default_role === 'platform-admin');
+    const hasLeader = Array.from(userModalMemberships.values()).includes('leader');
+    if (hasAdmin) {
+      preview.className = 'pill pill-amber';
+      preview.textContent = 'Effective: Platform Admin';
+    } else if (hasLeader) {
+      preview.className = 'pill pill-purple';
+      preview.textContent = 'Effective: Team Leader';
+    } else {
+      preview.className = 'pill pill-blue';
+      preview.textContent = 'Effective: Developer';
+    }
+  }
+}
+
+function toggleUserModalGroup(gid, on, role) {
+  if (!on) userModalMemberships.delete(gid);
+  else userModalMemberships.set(gid, role === 'leader' ? 'leader' : 'member');
+  renderUserModalGroupMatrix();
+}
+
+async function submitUserModal() {
+  const isEdit = document.getElementById('um-is-edit').value === 'true';
+  const email = document.getElementById('um-email').value.trim();
+  const password = document.getElementById('um-pass').value;
+  const active = document.getElementById('um-active').value === 'true';
+  if (!email) return setMsg('um-msg', 'Corporate email (UPN) is required.', false);
+
+  const memberships = Array.from(userModalMemberships.entries()).map(([group_id, role]) => ({ group_id, role }));
+  const groups = memberships.map(m => m.group_id);
+
+  // If editing an IdP/SCIM-only user without setting a local password, sync memberships directly via /v1/groups/user-memberships
+  const existing = directoryUsersCache.find(u => u.email.toLowerCase() === email.toLowerCase());
+  const isLocalAccount = existing && String(existing.source || '').includes('local');
+
+  if (isEdit && !isLocalAccount && !password) {
+    const r = await fetch('/api/lifecycle/v1/groups/user-memberships', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, memberships, groups })
+    });
+    if (!r.ok) return setMsg('um-msg', await r.text(), false);
+    closeUserModal();
+    await refreshAll();
+    return;
+  }
+
+  const r = await fetch('/admin/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password, groups, memberships, active })
+  });
+  if (!r.ok) return setMsg('um-msg', await r.text(), false);
+  closeUserModal();
+  await refreshAll();
+}
+
 async function deleteUser(email) {
   if (!confirm(`Delete user ${email}?`)) return;
   await fetch('/admin/users?email=' + encodeURIComponent(email), { method: 'DELETE' });
@@ -1311,37 +2128,6 @@ async function saveSAML() {
   const r = await fetch('/admin/saml', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   setMsg('saml-msg', r.ok ? 'SAML 2.0 SP config saved & hot-reloaded (AES-256-GCM encrypted).' : await r.text(), r.ok);
   document.getElementById('saml-cert').value = '';
-  await refreshAll();
-}
-async function createGroup() {
-  const name = document.getElementById('grp-name').value.trim();
-  if (!name) return setMsg('grp-msg', 'Group name is required.', false);
-  const r = await fetch('/api/lifecycle/v1/groups', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, description: document.getElementById('grp-desc').value.trim(), source: 'local', default_role: document.getElementById('grp-role').value.trim() || 'developer' })
-  });
-  setMsg('grp-msg', r.ok ? `Group "${name}" saved.` : await r.text(), r.ok);
-  if (r.ok) { document.getElementById('grp-name').value = ''; document.getElementById('grp-desc').value = ''; }
-  await refreshAll();
-}
-async function addGroupMember() {
-  const gid = document.getElementById('grp-member-group').value;
-  const email = document.getElementById('grp-member-email').value.trim();
-  const role = document.getElementById('grp-member-role').value;
-  if (!gid || !email) return setMsg('grp-msg', 'Select a group and enter a member email.', false);
-  const r = await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}/members`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, role })
-  });
-  setMsg('grp-msg', r.ok ? `Added ${email} (${role}) to ${gid}.` : await r.text(), r.ok);
-  if (r.ok) document.getElementById('grp-member-email').value = '';
-  await refreshAll();
-}
-async function removeGroupMember(gid, email) {
-  await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}/members?email=${encodeURIComponent(email)}`, { method: 'DELETE' });
-  await refreshAll();
-}
-async function deleteGroup(gid) {
-  await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}`, { method: 'DELETE' });
   await refreshAll();
 }
 function renderHAQuorum(ha, consoleRep) {

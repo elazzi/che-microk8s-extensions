@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // GroupQuota defines the maximum resource budget granted to each member of an Entra ID / SAML group.
@@ -65,6 +66,11 @@ type KeyValuePersister interface {
 	SaveJSON(key string, val any) error
 }
 
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
+
 // Manager stores group quotas, per-user overrides, and workspace allocations with atomic JSON or PostgreSQL persistence.
 type Manager struct {
 	mu          sync.RWMutex
@@ -74,6 +80,8 @@ type Manager struct {
 	defaultQ    GroupQuota
 	stateFile   string
 	persister   KeyValuePersister
+	lastRev     uint64
+	lastSync    time.Time
 	onChange    func()
 }
 
@@ -197,6 +205,12 @@ func (m *Manager) persistLocked() {
 	}
 	if m.persister != nil {
 		_ = m.persister.SaveJSON("quotas", snapshot)
+		if vp, ok := m.persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.PeekRevision("quotas"); err == nil && found {
+				m.lastRev = rev
+				m.lastSync = time.Now()
+			}
+		}
 	}
 	if m.onChange != nil {
 		go m.onChange()
@@ -217,8 +231,53 @@ func (m *Manager) persistLocked() {
 	}
 }
 
+func (m *Manager) syncFromPersister(force bool) {
+	m.mu.RLock()
+	p := m.persister
+	lastRev := m.lastRev
+	recent := !force && !m.lastSync.IsZero() && time.Since(m.lastSync) < 120*time.Millisecond
+	m.mu.RUnlock()
+	if p == nil || recent {
+		return
+	}
+	vp, ok := p.(versionedKeyValuePersister)
+	if !ok {
+		return
+	}
+	rev, found, err := vp.PeekRevision("quotas")
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastSync = time.Now()
+	if !found || (rev == m.lastRev && rev == lastRev) {
+		return
+	}
+	var snap struct {
+		Quotas      map[string]GroupQuota `json:"quotas"`
+		UserQuotas  map[string]UserQuota  `json:"user_quotas"`
+		Allocations map[string]Allocation `json:"allocations"`
+	}
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON("quotas", &snap)
+	if lerr != nil || !okLoad {
+		return
+	}
+	if snap.Quotas != nil {
+		m.quotas = snap.Quotas
+	}
+	if snap.UserQuotas != nil {
+		m.userQuotas = snap.UserQuotas
+	}
+	if snap.Allocations != nil {
+		m.allocations = snap.Allocations
+	}
+	m.lastRev = loadedRev
+}
+
 // SetGroupQuota creates or updates the quota budget for an Entra ID / SAML group.
 func (m *Manager) SetGroupQuota(q GroupQuota) error {
+	m.syncFromPersister(true)
 	q.EntraGroup = strings.TrimSpace(q.EntraGroup)
 	if q.EntraGroup == "" {
 		return fmt.Errorf("entra_group is required")
@@ -232,6 +291,7 @@ func (m *Manager) SetGroupQuota(q GroupQuota) error {
 
 // ListQuotas returns all configured group quotas sorted by group name.
 func (m *Manager) ListQuotas() []GroupQuota {
+	m.syncFromPersister(false)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]GroupQuota, 0, len(m.quotas))
@@ -244,6 +304,7 @@ func (m *Manager) ListQuotas() []GroupQuota {
 
 // SetUserQuota creates or updates an individual per-user quota override.
 func (m *Manager) SetUserQuota(uq UserQuota) error {
+	m.syncFromPersister(true)
 	uq.UserUPN = strings.TrimSpace(uq.UserUPN)
 	if uq.UserUPN == "" {
 		return fmt.Errorf("user_upn is required")
@@ -269,6 +330,7 @@ func (m *Manager) SetUserQuota(uq UserQuota) error {
 
 // DeleteUserQuota removes an individual per-user quota override so group quotas apply again.
 func (m *Manager) DeleteUserQuota(userUPN string) {
+	m.syncFromPersister(true)
 	key := strings.ToLower(strings.TrimSpace(userUPN))
 	m.mu.Lock()
 	if _, ok := m.userQuotas[key]; ok {
@@ -280,6 +342,7 @@ func (m *Manager) DeleteUserQuota(userUPN string) {
 
 // ListUserQuotas returns all configured per-user quota overrides sorted by UPN.
 func (m *Manager) ListUserQuotas() []UserQuota {
+	m.syncFromPersister(false)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]UserQuota, 0, len(m.userQuotas))
@@ -292,6 +355,7 @@ func (m *Manager) ListUserQuotas() []UserQuota {
 
 // EffectiveQuota resolves the highest allowance across all Entra groups the caller belongs to.
 func (m *Manager) EffectiveQuota(groups []string) GroupQuota {
+	m.syncFromPersister(false)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.effectiveGroupQuotaLocked(groups)
@@ -300,6 +364,7 @@ func (m *Manager) EffectiveQuota(groups []string) GroupQuota {
 // EffectiveQuotaForUser returns the user's explicit per-user override if configured,
 // otherwise falling back to EffectiveQuota(groups).
 func (m *Manager) EffectiveQuotaForUser(userUPN string, groups []string) GroupQuota {
+	m.syncFromPersister(false)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if uq, ok := m.userQuotas[strings.ToLower(strings.TrimSpace(userUPN))]; ok {

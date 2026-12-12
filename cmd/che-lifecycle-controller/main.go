@@ -203,6 +203,79 @@ func main() {
 		log.Fatalf("load quotas from datastore: %v", err)
 	}
 
+	groupStore.SetOnChange(func() {
+		eventHub.Publish("group.updated", nil)
+	})
+	groupStore.SetPolicyHooks(
+		func(g groups.GroupSummary, q *groups.QuotaPolicySpec, updateTemplates bool) {
+			if q != nil && q.MaxWorkspaces > 0 && q.MaxCPU > 0 && q.MaxMemoryGiB > 0 && q.MaxStorageGiB > 0 {
+				_ = quotaMgr.SetGroupQuota(quotas.GroupQuota{
+					EntraGroup:    g.ID,
+					MaxWorkspaces: q.MaxWorkspaces,
+					MaxCPU:        q.MaxCPU,
+					MaxMemoryGiB:  q.MaxMemoryGiB,
+					MaxStorageGiB: q.MaxStorageGiB,
+				})
+				if !strings.EqualFold(g.Name, g.ID) {
+					_ = quotaMgr.SetGroupQuota(quotas.GroupQuota{
+						EntraGroup:    g.Name,
+						MaxWorkspaces: q.MaxWorkspaces,
+						MaxCPU:        q.MaxCPU,
+						MaxMemoryGiB:  q.MaxMemoryGiB,
+						MaxStorageGiB: q.MaxStorageGiB,
+					})
+				}
+			}
+			if updateTemplates {
+				allowedSet := make(map[string]bool, len(g.AllowedTemplates))
+				for _, tn := range g.AllowedTemplates {
+					allowedSet[strings.ToLower(strings.TrimSpace(tn))] = true
+				}
+				for _, tv := range templateReg.ListTemplates() {
+					tKey := strings.ToLower(tv.TemplateName)
+					if len(tv.AllowedEntraGroups) == 0 && !allowedSet[tKey] {
+						continue
+					}
+					nextGroups := make([]string, 0, len(tv.AllowedEntraGroups)+1)
+					hasGroup := false
+					for _, eg := range tv.AllowedEntraGroups {
+						if strings.EqualFold(eg, g.ID) || strings.EqualFold(eg, g.Name) {
+							hasGroup = true
+							if allowedSet[tKey] {
+								nextGroups = append(nextGroups, g.ID)
+							}
+						} else {
+							nextGroups = append(nextGroups, eg)
+						}
+					}
+					if allowedSet[tKey] && !hasGroup && len(tv.AllowedEntraGroups) > 0 {
+						nextGroups = append(nextGroups, g.ID)
+					}
+					if hasGroup != allowedSet[tKey] && len(tv.AllowedEntraGroups) > 0 {
+						tv.AllowedEntraGroups = nextGroups
+						_, _ = templateReg.Publish(tv)
+					}
+				}
+			}
+		},
+		func(groupName string) *groups.QuotaPolicySpec {
+			for _, q := range quotaMgr.ListQuotas() {
+				if strings.EqualFold(q.EntraGroup, groupName) {
+					return &groups.QuotaPolicySpec{
+						MaxWorkspaces: q.MaxWorkspaces,
+						MaxCPU:        q.MaxCPU,
+						MaxMemoryGiB:  q.MaxMemoryGiB,
+						MaxStorageGiB: q.MaxStorageGiB,
+					}
+				}
+			}
+			return nil
+		},
+	)
+	if err := groupStore.SetPersister(haStore); err != nil {
+		log.Fatalf("load groups from datastore: %v", err)
+	}
+
 	wsMgr := workspaces.NewManager(workspaces.Config{
 		WorkspacesRoot:     *workspacesRoot,
 		AgentBin:           *agentBin,
@@ -219,6 +292,7 @@ func main() {
 		BuildLogs:          buildLogs,
 		Audit:              auditLogger,
 		Persister:          haStore,
+		IsTeamLeaderOf:     groupStore.IsLeaderOfUser,
 		OnChange: func(ev string, ws *workspaces.Workspace) {
 			eventHub.Publish(ev, ws)
 		},
@@ -355,12 +429,28 @@ func main() {
 			actor = strings.TrimSpace(r.Header.Get("X-Forwarded-User"))
 		}
 		var callerGroups []string
+		seenGrp := make(map[string]bool)
 		for _, g := range strings.Split(r.Header.Get("X-Forwarded-Groups"), ",") {
 			if t := strings.TrimSpace(g); t != "" {
-				callerGroups = append(callerGroups, t)
+				k := strings.ToLower(t)
+				if !seenGrp[k] {
+					seenGrp[k] = true
+					callerGroups = append(callerGroups, t)
+				}
+			}
+		}
+		effGroups := groupStore.EffectiveForUser(actor)
+		for _, g := range effGroups.Groups {
+			k := strings.ToLower(strings.TrimSpace(g))
+			if k != "" && !seenGrp[k] {
+				seenGrp[k] = true
+				callerGroups = append(callerGroups, g)
 			}
 		}
 		role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
+		if effGroups.IsPlatformAdm {
+			role = "admin"
+		}
 
 		hbList := ctrl.Workspaces()
 		managedList := wsMgr.List()
@@ -370,7 +460,7 @@ func main() {
 		if role != "admin" {
 			filteredHB := make([]lifecycle.WorkspaceState, 0, len(hbList))
 			for _, ws := range hbList {
-				if actor != "" && strings.EqualFold(strings.TrimSpace(ws.Actor), actor) {
+				if actor != "" && (strings.EqualFold(strings.TrimSpace(ws.Actor), actor) || groupStore.IsLeaderOfUser(actor, ws.Actor)) {
 					filteredHB = append(filteredHB, ws)
 				}
 			}
@@ -378,7 +468,7 @@ func main() {
 
 			filteredManaged := make([]workspaces.Workspace, 0, len(managedList))
 			for _, ws := range managedList {
-				if actor != "" && strings.EqualFold(strings.TrimSpace(ws.OwnerUPN), actor) {
+				if actor != "" && (strings.EqualFold(strings.TrimSpace(ws.OwnerUPN), actor) || groupStore.IsLeaderOfUser(actor, ws.OwnerUPN)) {
 					filteredManaged = append(filteredManaged, ws)
 				}
 			}
@@ -404,13 +494,14 @@ func main() {
 			"templates":          tplList,
 			"shares":             sharesList,
 			"quota_usage":        quotaMgr.Usage(actor, callerGroups),
+			"effective_groups":   effGroups,
+			"groups":             groupStore.ListForCaller(actor, role == "admin"),
 			"ha":                 haInfo,
 		}
 		if role == "admin" {
 			payload["quotas"] = quotaMgr.ListQuotas()
 			payload["user_quotas"] = quotaMgr.ListUserQuotas()
 			payload["prebuilds"] = prebuildPool.Available()
-			payload["groups"] = groupStore.List()
 			payload["relay_stats"] = sshRelay.Stats()
 		}
 		w.Header().Set("Content-Type", "application/json")

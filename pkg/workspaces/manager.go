@@ -111,6 +111,7 @@ type Config struct {
 	BuildLogs          *buildlog.Store
 	Audit              audit.Recorder
 	Persister          KeyValuePersister
+	IsTeamLeaderOf     func(leaderUPN, memberUPN string) bool
 	OnChange           func(event string, ws *Workspace)
 }
 
@@ -503,7 +504,7 @@ func (m *Manager) listForOwner(ownerUPN string) []Workspace {
 	all := m.List()
 	filtered := make([]Workspace, 0, len(all))
 	for _, w := range all {
-		if strings.EqualFold(w.OwnerUPN, owner) {
+		if strings.EqualFold(w.OwnerUPN, owner) || (m.cfg.IsTeamLeaderOf != nil && m.cfg.IsTeamLeaderOf(owner, w.OwnerUPN)) {
 			filtered = append(filtered, w)
 		}
 	}
@@ -517,6 +518,16 @@ func canAccessWorkspace(actor, ownerUPN string, isAdmin bool) bool {
 	a := strings.TrimSpace(actor)
 	o := strings.TrimSpace(ownerUPN)
 	return a != "" && o != "" && strings.EqualFold(a, o)
+}
+
+func (m *Manager) canManageTeamWorkspace(actor, ownerUPN string, isAdmin bool) bool {
+	if canAccessWorkspace(actor, ownerUPN, isAdmin) {
+		return true
+	}
+	if m.cfg.IsTeamLeaderOf != nil {
+		return m.cfg.IsTeamLeaderOf(actor, ownerUPN)
+	}
+	return false
 }
 
 // Create validates Entra group template ACL + quota, claims an optional Dell PowerStore
@@ -828,10 +839,10 @@ func (m *Manager) stopWithRole(rawName, actor string, isAdmin bool) (*Workspace,
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
 	}
-	if !canAccessWorkspace(actor, ws.OwnerUPN, isAdmin) {
+	if !m.canManageTeamWorkspace(actor, ws.OwnerUPN, isAdmin) {
 		owner := ws.OwnerUPN
 		m.mu.Unlock()
-		m.recordAudit("workspace.stop.denied", actor, name, "denied", fmt.Sprintf("actor %q is not owner %q", actor, owner))
+		m.recordAudit("workspace.stop.denied", actor, name, "denied", fmt.Sprintf("actor %q is not owner or team leader of %q", actor, owner))
 		return nil, ErrForbidden
 	}
 	if cmd, running := m.procs[name]; running && cmd.Process != nil {
@@ -875,8 +886,8 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 	cp := *wsCheck
 	m.mu.RUnlock()
 
-	if !canAccessWorkspace(actor, cp.OwnerUPN, isAdmin) {
-		m.recordAudit("workspace.start.denied", actor, name, "denied", fmt.Sprintf("actor %q is not owner %q", actor, cp.OwnerUPN))
+	if !m.canManageTeamWorkspace(actor, cp.OwnerUPN, isAdmin) {
+		m.recordAudit("workspace.start.denied", actor, name, "denied", fmt.Sprintf("actor %q is not owner or team leader of %q", actor, cp.OwnerUPN))
 		return nil, ErrForbidden
 	}
 
