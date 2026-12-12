@@ -79,8 +79,9 @@
   </div>
   <div class="user-chip">
     <span class="pill pill-purple">GitHub Copilot Enterprise</span>
-    <div class="avatar">U</div>
-    <span><strong>user@localhost</strong> (local-devs)</span>
+    <div class="avatar" id="user-avatar">U</div>
+    <span id="user-label"><strong>Authenticating...</strong></span>
+    <a class="btn" href="/logout" style="padding:4px 9px;font-size:11px">Sign Out</a>
   </div>
 </header>
 
@@ -255,6 +256,11 @@ async function getJSON(url, fallback) {
 }
 
 async function refreshAll() {
+  const me = await getJSON('/auth/me', null);
+  if (me && me.email) {
+    document.getElementById('user-avatar').textContent = me.email[0].toUpperCase();
+    document.getElementById('user-label').innerHTML = `<strong>${me.email}</strong> (${(me.groups||[]).join(', ')})`;
+  }
   const [wsDoc, tel, templates, shares, insights, auditDoc, quotas, scimUsers, scimGroups, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     getJSON('/api/agent/telemetry', { system: {} }),

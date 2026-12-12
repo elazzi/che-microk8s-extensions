@@ -66,14 +66,28 @@ func main() {
 	agentURL := flag.String("agent-url", envOr("CHE_AGENT_URL", "http://127.0.0.1:13333"), "che-agent HTTP base URL")
 	vscodeWebURL := flag.String("vscode-web-url", envOr("CHE_VSCODE_WEB_URL", "http://127.0.0.1:13100/?folder=/home/user/Projects/elazzi-che/local-deploy/storage/workspaces/local-dev/projects"), "Browser VS Code Web URL")
 	vscodeSSHURI := flag.String("vscode-ssh-uri", envOr("CHE_VSCODE_SSH_URI", "vscode://vscode-remote/ssh-remote+che.local-dev/home/user/Projects/elazzi-che/local-deploy/storage/workspaces/local-dev/projects"), "Native Windows VS Code Remote-SSH URI")
+	requireAuth := flag.Bool("require-auth", envOr("CHE_CONSOLE_REQUIRE_AUTH", "true") != "false", "Require OIDC/session authentication for Console UI and APIs")
+	authUsers := flag.String("auth-users", envOr("CHE_CONSOLE_AUTH_USERS", "ubuntu@corp.internal:CheMicroK8s!2026:local-devs,local-copilot;guest@corp.internal:Guest!2026:guests"), "Semicolon-separated email:password:group1,group2 entries for standalone login")
+	authSecret := flag.String("auth-secret", os.Getenv("CHE_CONSOLE_AUTH_SECRET"), "HMAC secret for signing HttpOnly session cookies (random if omitted)")
+	oidcIssuer := flag.String("oidc-issuer", os.Getenv("ENTRA_OIDC_ISSUER"), "Optional Azure Entra ID OIDC issuer URL")
+	oidcClientID := flag.String("oidc-client-id", os.Getenv("ENTRA_CLIENT_ID"), "Optional Azure Entra ID OIDC client ID")
 	flag.Parse()
+
+	baseHandler := newConsoleHandler(*lifecycleURL, *agentURL, *vscodeWebURL, *vscodeSSHURI)
+	authCfg := &authConfig{
+		Enabled:       *requireAuth,
+		SigningSecret: []byte(*authSecret),
+		Accounts:      parseAccounts(*authUsers),
+		OIDCIssuer:    *oidcIssuer,
+		OIDCClientID:  *oidcClientID,
+	}
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newConsoleHandler(*lifecycleURL, *agentURL, *vscodeWebURL, *vscodeSSHURI),
+		Handler:           authCfg.wrap(baseHandler),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	log.Printf("che-console listening on %s (lifecycle=%s agent=%s)", *addr, *lifecycleURL, *agentURL)
+	log.Printf("che-console listening on %s (auth=%v lifecycle=%s agent=%s)", *addr, *requireAuth, *lifecycleURL, *agentURL)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("che-console error: %v", err)
 	}

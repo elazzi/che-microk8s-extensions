@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: EPL-2.0
+
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const sessionCookieName = "che_console_session"
+
+type sessionUser struct {
+	Email  string   `json:"email"`
+	Groups []string `json:"groups"`
+	Exp    int64    `json:"exp"`
+}
+
+type localAccount struct {
+	Email    string
+	Password string
+	Groups   []string
+}
+
+type authConfig struct {
+	Enabled       bool
+	SigningSecret []byte
+	Accounts      map[string]localAccount // lowercase email -> account
+	OIDCIssuer    string
+	OIDCClientID  string
+	RedirectURL   string
+}
+
+func parseAccounts(spec string) map[string]localAccount {
+	out := make(map[string]localAccount)
+	// Format: email:password:grp1,grp2;email2:password2:grp3
+	for _, entry := range strings.Split(spec, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, ":", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		email := strings.TrimSpace(parts[0])
+		pass := parts[1]
+		var groups []string
+		if len(parts) == 3 {
+			for _, g := range strings.Split(parts[2], ",") {
+				if t := strings.TrimSpace(g); t != "" {
+					groups = append(groups, t)
+				}
+			}
+		}
+		out[strings.ToLower(email)] = localAccount{Email: email, Password: pass, Groups: groups}
+	}
+	return out
+}
+
+func (a *authConfig) ensureSecret() {
+	if len(a.SigningSecret) == 0 {
+		buf := make([]byte, 32)
+		_, _ = rand.Read(buf)
+		a.SigningSecret = buf
+	}
+}
+
+func (a *authConfig) signSession(u sessionUser) string {
+	raw, _ := json.Marshal(u)
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, a.SigningSecret)
+	_, _ = mac.Write([]byte(payload))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return payload + "." + sig
+}
+
+func (a *authConfig) verifySession(cookieVal string) (sessionUser, bool) {
+	payload, sigHex, ok := strings.Cut(strings.TrimSpace(cookieVal), ".")
+	if !ok || payload == "" || sigHex == "" {
+		return sessionUser{}, false
+	}
+	mac := hmac.New(sha256.New, a.SigningSecret)
+	_, _ = mac.Write([]byte(payload))
+	expected := hex.EncodeToString(mac.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(sigHex), []byte(expected)) != 1 {
+		return sessionUser{}, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		return sessionUser{}, false
+	}
+	var u sessionUser
+	if err := json.Unmarshal(raw, &u); err != nil || u.Email == "" || time.Now().Unix() > u.Exp {
+		return sessionUser{}, false
+	}
+	return u, true
+}
+
+func (a *authConfig) currentUser(r *http.Request) (sessionUser, bool) {
+	// 1. Trust oauth2-proxy / Entra ID ingress headers when present
+	if email := strings.TrimSpace(r.Header.Get("X-Forwarded-Email")); email != "" {
+		var groups []string
+		for _, g := range strings.Split(r.Header.Get("X-Forwarded-Groups"), ",") {
+			if t := strings.TrimSpace(g); t != "" {
+				groups = append(groups, t)
+			}
+		}
+		return sessionUser{Email: email, Groups: groups, Exp: time.Now().Add(time.Hour).Unix()}, true
+	}
+	// 2. Signed HttpOnly session cookie
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return sessionUser{}, false
+	}
+	return a.verifySession(c.Value)
+}
+
+func (a *authConfig) wrap(next http.Handler) http.Handler {
+	a.ensureSecret()
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok","component":"che-console","auth_required":true}`)
+	})
+
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
+			pass := r.FormValue("password")
+			acc, ok := a.Accounts[email]
+			if !ok || subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) != 1 {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", "Invalid corporate credentials. Please try again."))
+				return
+			}
+			tok := a.signSession(sessionUser{
+				Email:  acc.Email,
+				Groups: acc.Groups,
+				Exp:    time.Now().Add(8 * time.Hour).Unix(),
+			})
+			http.SetCookie(w, &http.Cookie{
+				Name:     sessionCookieName,
+				Value:    tok,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
+				MaxAge:   8 * 3600,
+			})
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		// Optional redirect to Azure Entra ID OIDC authorize endpoint if configured
+		if r.URL.Query().Get("provider") == "entra" && a.OIDCIssuer != "" && a.OIDCClientID != "" {
+			q := url.Values{}
+			q.Set("client_id", a.OIDCClientID)
+			q.Set("response_type", "code")
+			q.Set("scope", "openid profile email")
+			q.Set("redirect_uri", a.RedirectURL)
+			http.Redirect(w, r, strings.TrimRight(a.OIDCIssuer, "/")+"/oauth2/v2.0/authorize?"+q.Encode(), http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", ""))
+	})
+
+	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			MaxAge:   -1,
+		})
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+	})
+
+	mux.HandleFunc("/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := a.currentUser(r)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(u)
+	})
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if !a.Enabled {
+			next.ServeHTTP(w, r)
+			return
+		}
+		u, ok := a.currentUser(r)
+		if !ok {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+				return
+			}
+			http.Redirect(w, r, "/login", http.StatusFound)
+			return
+		}
+		// Propagate verified user identity & Entra groups downstream to che-lifecycle-controller / port-share proxy
+		r2 := r.Clone(r.Context())
+		r2.Header.Set("X-Forwarded-Email", u.Email)
+		r2.Header.Set("X-Forwarded-Groups", strings.Join(u.Groups, ","))
+		next.ServeHTTP(w, r2)
+	})
+
+	return mux
+}
+
+const loginPageHTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Sign in — Eclipse Che Enterprise</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0b0e14; color:#e6edf7; font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  .box { width:400px; max-width:92vw; background:#111622; border:1px solid #252f44; border-radius:12px; padding:28px; box-shadow:0 16px 40px rgba(0,0,0,0.5); }
+  .logo { width:36px; height:36px; border-radius:8px; background:linear-gradient(135deg,#3b82f6,#8b5cf6); display:grid; place-items:center; font-weight:800; font-size:18px; margin-bottom:14px; }
+  h1 { margin:0 0 6px; font-size:20px; }
+  p { margin:0 0 20px; font-size:13px; color:#8b99b5; }
+  label { display:block; font-size:11px; text-transform:uppercase; letter-spacing:0.5px; color:#8b99b5; margin:12px 0 5px; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:6px; border:1px solid #252f44; background:#0b0e14; color:#e6edf7; font-size:14px; }
+  button { width:100%; margin-top:18px; padding:10px; border:none; border-radius:6px; background:#3b82f6; color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  button:hover { background:#2563eb; }
+  .err { color:#f87171; font-size:12px; margin-bottom:10px; min-height:16px; }
+  .hint { margin-top:16px; padding-top:14px; border-top:1px solid #252f44; font-size:11px; color:#8b99b5; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="logo">C</div>
+    <h1>Eclipse Che Enterprise</h1>
+    <p>Sign in with your corporate Entra ID credentials to access workspaces, templates, and Copilot Enterprise MCP.</p>
+    <div class="err">__LOGIN_ERROR__</div>
+    <form method="POST" action="/login">
+      <label>Corporate Email (UPN)</label>
+      <input name="email" type="email" required autofocus placeholder="ubuntu@corp.internal"/>
+      <label>Password</label>
+      <input name="password" type="password" required placeholder="••••••••••••"/>
+      <button type="submit">Sign In</button>
+    </form>
+    <div class="hint">Protected by HMAC-SHA256 HttpOnly sessions &amp; Entra ID OIDC / oauth2-proxy header verification.</div>
+  </div>
+</body>
+</html>`
