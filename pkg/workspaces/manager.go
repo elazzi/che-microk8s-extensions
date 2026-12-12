@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -184,12 +185,25 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 	cpu := req.CPU
 	mem := req.MemoryGiB
 	stor := req.StorageGiB
-	if req.Preset == "large-16cpu" {
-		if cpu <= 0 {
-			cpu = 16
-		}
-		if mem <= 0 {
-			mem = 32
+	if m.cfg.Templates != nil && tplName != "" {
+		if resolved, err := m.cfg.Templates.ResolvePresetParams(tplName, tplVer, req.Preset, nil); err == nil {
+			if cpu <= 0 {
+				if v, err := strconv.Atoi(strings.TrimSpace(resolved["CPU"])); err == nil && v > 0 {
+					cpu = v
+				}
+			}
+			if mem <= 0 {
+				rawRam := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(resolved["RAM"]), "Gi"), "GiB")
+				if v, err := strconv.Atoi(rawRam); err == nil && v > 0 {
+					mem = v
+				}
+			}
+			if stor <= 0 {
+				rawStor := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(resolved["STORAGE"]), "Gi"), "GiB")
+				if v, err := strconv.Atoi(rawStor); err == nil && v > 0 {
+					stor = v
+				}
+			}
 		}
 	}
 	if cpu <= 0 {
