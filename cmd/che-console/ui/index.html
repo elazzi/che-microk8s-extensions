@@ -261,6 +261,7 @@
     </div>
 
     <div class="kpis" id="ws-kpis"></div>
+    <div id="my-quota-strip" class="callout" style="margin-bottom:16px"><span class="ic" data-ic="info"></span><span id="my-quota-text">Loading your dedicated volume &amp; storage quota…</span></div>
 
     <div class="panel">
       <h2>
@@ -385,8 +386,28 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <div class="form-actions"><button id="btn-save-quota" class="btn btn-primary" onclick="saveQuota()">Save Group Quota</button></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Entra Group</th><th>Max Workspaces</th><th>Max vCPU</th><th>Max RAM</th><th>Max PowerStore PVC</th></tr></thead>
+          <thead><tr><th>Entra Group</th><th>Max Workspaces / PVCs</th><th>Max vCPU</th><th>Max RAM</th><th>Max Dedicated PVC Storage</th></tr></thead>
           <tbody id="quotas-table"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="panel">
+      <h2><span class="h2-title">Per-User Storage &amp; Compute Quota Overrides</span><span class="pill pill-blue">Individual User Cap</span></h2>
+      <div class="panel-desc">Override group storage/compute budgets for specific users; syncs directly to the user’s dedicated Kubernetes Namespace <code>ResourceQuota</code> (<code>&lt;user&gt;-che</code>).</div>
+      <div class="form-row">
+        <div><label for="uq-user">User email (UPN)</label><input id="uq-user" placeholder="ubuntu@corp.internal"/></div>
+        <div><label for="uq-ws">Max workspaces / PVCs</label><input id="uq-ws" type="number" value="6"/></div>
+        <div><label for="uq-cpu">Max vCPU</label><input id="uq-cpu" type="number" value="32"/></div>
+        <div><label for="uq-stor">Max dedicated storage GiB</label><input id="uq-stor" type="number" value="300"/></div>
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" onclick="saveUserQuota()">Save User Quota Override</button>
+        <span id="uq-msg" class="msg"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>User UPN</th><th>Max Workspaces / PVCs</th><th>Max vCPU</th><th>Max RAM</th><th>Max Dedicated PVC Storage</th><th>Action</th></tr></thead>
+          <tbody id="user-quotas-table"></tbody>
         </table>
       </div>
     </div>
@@ -755,6 +776,7 @@ function mergeWorkspaces(heartbeats, managed) {
       status: m.status === 'stopped' ? 'stopped' : 'running',
       template: m.template_name || '', version: m.template_version || '', preset: m.preset || '',
       copilot: m.copilot_policy || '', cpu: m.cpu, mem: m.memory_gib, storage: m.storage_gib,
+      pvcName: m.pvc_name || '', storageClass: m.storage_class || '', volumeBackend: m.volume_backend || '',
       workDir: m.work_dir || ('/opt/che-microk8s/storage/workspaces/' + m.name + '/projects'),
       managed: true, hb: null
     });
@@ -784,7 +806,10 @@ function renderWorkspaceRow(w) {
   const webOrigin = rawWeb.startsWith('/ide') ? `/ide/${encodeURIComponent(w.name)}/` : rawWeb;
   const running = w.status !== 'stopped';
   const tplLabel = w.template ? `<code>${esc(w.template)}${w.version ? '@' + esc(w.version) : ''}</code>` : '<span>unmanaged</span>';
-  const res = w.cpu ? ` · ${esc(w.cpu)} vCPU / ${esc(w.mem)} GiB / ${esc(w.storage)} GiB` : '';
+  const res = w.cpu ? ` · ${esc(w.cpu)} vCPU / ${esc(w.mem)} GiB` : '';
+  const pvcBadge = w.pvcName
+    ? ` · <code>pvc:${esc(w.pvcName)} (${esc(w.storage || 30)}Gi${w.storageClass ? ' · ' + esc(w.storageClass) : ''}${running ? '' : ' · retained'})</code>`
+    : (w.storage ? ` · ${esc(w.storage)} GiB` : '');
   let activity = '<span>No agent heartbeat</span>';
   if (w.hb) {
     const conns = Number(w.hb.active_connections || 0);
@@ -804,7 +829,7 @@ function renderWorkspaceRow(w) {
       <td>
         <div class="ws-name">${esc(w.name)}${w.managed ? '' : ' <span class="tag">external</span>'}</div>
         <div class="meta">${esc(w.namespace || '—')} · ${esc(w.owner || '—')}</div>
-        <div class="meta">${tplLabel}${w.preset ? ' · ' + esc(w.preset) : ''}${res} · <code>ssh che.${esc(w.name)}</code></div>
+        <div class="meta">${tplLabel}${w.preset ? ' · ' + esc(w.preset) : ''}${res}${pvcBadge} · <code>ssh che.${esc(w.name)}</code></div>
       </td>
       <td>
         <span class="status"><span class="dot ${running ? 'dot-green' : 'dot-amber'}"></span>${running ? 'Running' : 'Stopped'}</span>
@@ -839,16 +864,18 @@ async function refreshAll() {
   if (me && me.version) document.getElementById('version-badge').textContent = me.version;
   if (!routed) { routed = true; showTab((location.hash || '').replace(/^#\/?/, '') || 'workspaces'); }
 
-  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, oidcCfg, samlCfg, entGroups, relayStats, mcpRes] = await Promise.all([
+  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, myUsage, insights, auditDoc, quotas, userQuotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, oidcCfg, samlCfg, entGroups, relayStats, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
     getJSON('/api/lifecycle/v1/templates', []),
     getJSON('/api/lifecycle/v1/shares', []),
     getJSON('/api/lifecycle/v1/appearance', { org_name: 'Eclipse Che Enterprise', banner_text: '' }),
+    getJSON('/api/lifecycle/v1/quotas/usage', null),
     isAdmin ? getJSON('/api/lifecycle/v1/insights/summary', {}) : Promise.resolve({}),
     isAdmin ? getJSON('/api/lifecycle/v1/audit?limit=50', { events: [] }) : Promise.resolve({ events: [] }),
     isAdmin ? getJSON('/api/lifecycle/v1/quotas', []) : Promise.resolve([]),
+    isAdmin ? getJSON('/api/lifecycle/v1/quotas/users', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/scim/v2/Users', { Resources: [] }) : Promise.resolve({ Resources: [] }),
     isAdmin ? getJSON('/api/lifecycle/scim/v2/Groups', { Resources: [] }) : Promise.resolve({ Resources: [] }),
     isAdmin ? getJSON('/api/lifecycle/v1/roles', []) : Promise.resolve([]),
@@ -866,6 +893,25 @@ async function refreshAll() {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     }).then(r => r.json()).catch(() => ({ result: { tools: [] } }))
   ]);
+
+  // --- Personal dedicated PVC & storage quota meter ---
+  if (myUsage && myUsage.effective_quota) {
+    const eq = myUsage.effective_quota;
+    const qt = document.getElementById('my-quota-text');
+    if (qt) {
+      qt.innerHTML = `Dedicated Storage Quota (<strong>${esc(myUsage.owner_upn || '')}</strong> · policy <code>${esc(myUsage.matched_group || '_default')}</code>): <strong>${myUsage.storage_gib || 0} / ${eq.max_storage_gib} GiB</strong> across <strong>${myUsage.total_volumes || 0} / ${eq.max_workspaces}</strong> dedicated PVCs · Running compute: <strong>${myUsage.cpu || 0} / ${eq.max_cpu} vCPU</strong>, <strong>${myUsage.memory_gib || 0} / ${eq.max_memory_gib} GiB RAM</strong> (stopped workspaces release CPU/RAM while retaining their dedicated PVC).`;
+    }
+  }
+
+  // --- Per-User Quota Overrides table ---
+  if (isAdmin && Array.isArray(userQuotas)) {
+    const uqt = document.getElementById('user-quotas-table');
+    if (uqt) {
+      uqt.innerHTML = userQuotas.length ? userQuotas.map(u =>
+        `<tr><td><strong>${esc(u.user_upn)}</strong></td><td>${u.max_workspaces}</td><td>${u.max_cpu} vCPU</td><td>${u.max_memory_gib} GiB</td><td><strong>${u.max_storage_gib} GiB</strong></td><td><button class="btn btn-sm btn-danger" onclick="deleteUserQuota(${jsArg(u.user_upn)})">Remove Override</button></td></tr>`
+      ).join('') : emptyRow(6, 'No per-user overrides', 'All users currently inherit their Entra ID / SAML group storage quota.');
+    }
+  }
 
   // --- Identity (single source of truth: /admin/oidc) ---
   if (isAdmin && oidcCfg) {
@@ -1195,6 +1241,25 @@ async function testOIDC() {
   } else {
     setMsg('oidc-msg', 'Discovery failed: ' + await r.text(), false);
   }
+}
+async function saveUserQuota() {
+  const user_upn = document.getElementById('uq-user').value.trim();
+  if (!user_upn) return setMsg('uq-msg', 'User UPN is required.', false);
+  const body = {
+    user_upn,
+    max_workspaces: Number(document.getElementById('uq-ws').value) || 5,
+    max_cpu: Number(document.getElementById('uq-cpu').value) || 32,
+    max_memory_gib: (Number(document.getElementById('uq-cpu').value) || 32) * 2,
+    max_storage_gib: Number(document.getElementById('uq-stor').value) || 200
+  };
+  const r = await fetch('/api/lifecycle/v1/quotas/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  setMsg('uq-msg', r.ok ? `Per-user quota override saved for ${user_upn}.` : await r.text(), r.ok);
+  if (r.ok) document.getElementById('uq-user').value = '';
+  await refreshAll();
+}
+async function deleteUserQuota(upn) {
+  await fetch('/api/lifecycle/v1/quotas/users?user_upn=' + encodeURIComponent(upn), { method: 'DELETE' });
+  await refreshAll();
 }
 async function saveSAML() {
   const body = {

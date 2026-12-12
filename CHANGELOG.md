@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.0 (2026-12-12)
+
+Dedicated Per-Workspace Kubernetes Volumes, Per-User Namespace `ResourceQuota`, Stopped Storage Accounting & Individual User Quota Overrides:
+
+- **Per-User Kubernetes Namespace, `ResourceQuota` & Dedicated `PersistentVolumeClaim` Provisioner (`pkg/workspaces/k8s_storage.go`)**: creating a workspace (`POST /v1/ws`) now automatically provisions the user's isolated `<user>-che` Namespace (`PodSecurity=restricted`), upserts a Kubernetes `ResourceQuota` (`user-storage-quota` enforcing `requests.storage`, `persistentvolumeclaims`, `limits.cpu`, `limits.memory`), creates a dedicated `ReadWriteOnce` `PersistentVolumeClaim` (`ws-<name>-pvc` on `powerstore-ext4` or `microk8s-hostpath`), and mounts it into an isolated non-root workspace Pod (`ws-<name>`). Stopping a workspace terminates only the Pod while retaining the dedicated PVC on disk; deleting removes both Pod and PVC.
+- **Persistent Storage Quota Accounting While Stopped (`pkg/quotas`)**: added `SuspendCompute()` so stopping a workspace releases CPU & RAM immediately while keeping its dedicated `StorageGiB` and PVC slot counted against `MaxStorageGiB` until `Delete()`.
+- **Per-User Individual Quota Overrides (`GET/POST/DELETE /v1/quotas/users` & `GET /v1/quotas/usage` + Admin UI)**: admins can override storage/compute quotas per individual user UPN (synced to `<user>-che` `ResourceQuota`), and developers see a live personal dedicated-PVC & storage quota meter on Workspaces.
+
 ## v1.5.0 (2026-12-12)
 
 Corporate Readiness Pre-GA Hardening Release (closing P0–P2 audit findings):

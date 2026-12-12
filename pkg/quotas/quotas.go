@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: EPL-2.0
 
 // Package quotas enforces clean-room per-Entra-group and per-user resource budgets
-// (max running workspaces, vCPU, RAM GiB, and Dell PowerStore PVC GiB).
+// (max workspaces / PVCs, vCPU, RAM GiB, and dedicated Dell PowerStore / K8s PVC GiB),
+// keeping persistent volume storage accounted while workspaces are stopped until deleted.
 package quotas
 
 import (
@@ -16,40 +17,54 @@ import (
 	"sync"
 )
 
-// GroupQuota defines the maximum resource budget granted to members of an Azure Entra ID group.
+// GroupQuota defines the maximum resource budget granted to each member of an Entra ID / SAML group.
 type GroupQuota struct {
-	EntraGroup     string `yaml:"entra_group" json:"entra_group"`
-	MaxWorkspaces  int    `yaml:"max_workspaces" json:"max_workspaces"`
-	MaxCPU         int    `yaml:"max_cpu" json:"max_cpu"`
-	MaxMemoryGiB   int    `yaml:"max_memory_gib" json:"max_memory_gib"`
-	MaxStorageGiB  int    `yaml:"max_storage_gib" json:"max_storage_gib"`
+	EntraGroup    string `yaml:"entra_group" json:"entra_group"`
+	MaxWorkspaces int    `yaml:"max_workspaces" json:"max_workspaces"`
+	MaxCPU        int    `yaml:"max_cpu" json:"max_cpu"`
+	MaxMemoryGiB  int    `yaml:"max_memory_gib" json:"max_memory_gib"`
+	MaxStorageGiB int    `yaml:"max_storage_gib" json:"max_storage_gib"`
 }
 
-// Allocation tracks resources consumed by a single workspace owned by an Entra ID user.
+// UserQuota defines an individual per-user resource quota override (taking precedence over group quotas).
+type UserQuota struct {
+	UserUPN       string `yaml:"user_upn" json:"user_upn"`
+	MaxWorkspaces int    `yaml:"max_workspaces" json:"max_workspaces"`
+	MaxCPU        int    `yaml:"max_cpu" json:"max_cpu"`
+	MaxMemoryGiB  int    `yaml:"max_memory_gib" json:"max_memory_gib"`
+	MaxStorageGiB int    `yaml:"max_storage_gib" json:"max_storage_gib"`
+}
+
+// Allocation tracks resources consumed by a single workspace owned by an Entra ID / SAML user.
+// When Stopped is true, CPU and MemoryGiB are released while StorageGiB (the dedicated PVC)
+// remains counted against the user's storage quota until Delete() calls Release().
 type Allocation struct {
 	Workspace  string `json:"workspace"`
 	OwnerUPN   string `json:"owner_upn"`
 	CPU        int    `json:"cpu"`
 	MemoryGiB  int    `json:"memory_gib"`
 	StorageGiB int    `json:"storage_gib"`
+	Stopped    bool   `json:"stopped,omitempty"`
 }
 
-// UsageSummary reports a user's current usage against their effective (highest-privilege) Entra group quota.
+// UsageSummary reports a user's current usage against their effective quota (user override or highest group).
 type UsageSummary struct {
-	OwnerUPN       string     `json:"owner_upn"`
-	MatchedGroup   string     `json:"matched_group"`
-	Workspaces     int        `json:"workspaces"`
-	CPU            int        `json:"cpu"`
-	MemoryGiB      int        `json:"memory_gib"`
-	StorageGiB     int        `json:"storage_gib"`
-	EffectiveQuota GroupQuota `json:"effective_quota"`
+	OwnerUPN        string     `json:"owner_upn"`
+	MatchedGroup    string     `json:"matched_group"`
+	Workspaces      int        `json:"workspaces"`       // running workspaces
+	TotalVolumes    int        `json:"total_volumes"`    // running + stopped dedicated PVCs
+	CPU             int        `json:"cpu"`              // running vCPU
+	MemoryGiB       int        `json:"memory_gib"`       // running RAM GiB
+	StorageGiB      int        `json:"storage_gib"`      // total dedicated PVC GiB (running + stopped)
+	EffectiveQuota  GroupQuota `json:"effective_quota"`
 }
 
-// Manager stores Entra group quotas and active workspace allocations with optional JSON persistence.
+// Manager stores group quotas, per-user overrides, and workspace allocations with atomic JSON persistence.
 type Manager struct {
 	mu          sync.RWMutex
-	quotas      map[string]GroupQuota          // entraGroup -> GroupQuota
-	allocations map[string]Allocation          // owner/workspace -> Allocation
+	quotas      map[string]GroupQuota // entraGroup -> GroupQuota
+	userQuotas  map[string]UserQuota  // lowercase userUPN -> UserQuota
+	allocations map[string]Allocation // owner/workspace -> Allocation
 	defaultQ    GroupQuota
 	stateFile   string
 }
@@ -73,12 +88,13 @@ func NewManager(defaultQuota GroupQuota) *Manager {
 	}
 	return &Manager{
 		quotas:      make(map[string]GroupQuota),
+		userQuotas:  make(map[string]UserQuota),
 		allocations: make(map[string]Allocation),
 		defaultQ:    defaultQuota,
 	}
 }
 
-// SetStateFile loads persisted quotas/allocations and persists future mutations atomically.
+// SetStateFile loads persisted quotas, user overrides, and allocations and persists future mutations atomically.
 func (m *Manager) SetStateFile(path string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -95,6 +111,7 @@ func (m *Manager) SetStateFile(path string) error {
 	}
 	var snap struct {
 		Quotas      map[string]GroupQuota `json:"quotas"`
+		UserQuotas  map[string]UserQuota  `json:"user_quotas"`
 		Allocations map[string]Allocation `json:"allocations"`
 	}
 	if err := json.Unmarshal(raw, &snap); err != nil {
@@ -102,6 +119,9 @@ func (m *Manager) SetStateFile(path string) error {
 	}
 	if snap.Quotas != nil {
 		m.quotas = snap.Quotas
+	}
+	if snap.UserQuotas != nil {
+		m.userQuotas = snap.UserQuotas
 	}
 	if snap.Allocations != nil {
 		m.allocations = snap.Allocations
@@ -118,6 +138,7 @@ func (m *Manager) persistLocked() {
 	}
 	raw, err := json.MarshalIndent(map[string]any{
 		"quotas":      m.quotas,
+		"user_quotas": m.userQuotas,
 		"allocations": m.allocations,
 	}, "", "  ")
 	if err != nil {
@@ -129,7 +150,7 @@ func (m *Manager) persistLocked() {
 	}
 }
 
-// SetGroupQuota creates or updates the quota budget for an Entra ID group.
+// SetGroupQuota creates or updates the quota budget for an Entra ID / SAML group.
 func (m *Manager) SetGroupQuota(q GroupQuota) error {
 	q.EntraGroup = strings.TrimSpace(q.EntraGroup)
 	if q.EntraGroup == "" {
@@ -142,7 +163,7 @@ func (m *Manager) SetGroupQuota(q GroupQuota) error {
 	return nil
 }
 
-// ListQuotas returns all configured Entra ID group quotas sorted by group name.
+// ListQuotas returns all configured group quotas sorted by group name.
 func (m *Manager) ListQuotas() []GroupQuota {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -154,10 +175,79 @@ func (m *Manager) ListQuotas() []GroupQuota {
 	return out
 }
 
+// SetUserQuota creates or updates an individual per-user quota override.
+func (m *Manager) SetUserQuota(uq UserQuota) error {
+	uq.UserUPN = strings.TrimSpace(uq.UserUPN)
+	if uq.UserUPN == "" {
+		return fmt.Errorf("user_upn is required")
+	}
+	if uq.MaxWorkspaces <= 0 {
+		uq.MaxWorkspaces = m.defaultQ.MaxWorkspaces
+	}
+	if uq.MaxCPU <= 0 {
+		uq.MaxCPU = m.defaultQ.MaxCPU
+	}
+	if uq.MaxMemoryGiB <= 0 {
+		uq.MaxMemoryGiB = m.defaultQ.MaxMemoryGiB
+	}
+	if uq.MaxStorageGiB <= 0 {
+		uq.MaxStorageGiB = m.defaultQ.MaxStorageGiB
+	}
+	m.mu.Lock()
+	m.userQuotas[strings.ToLower(uq.UserUPN)] = uq
+	m.persistLocked()
+	m.mu.Unlock()
+	return nil
+}
+
+// DeleteUserQuota removes an individual per-user quota override so group quotas apply again.
+func (m *Manager) DeleteUserQuota(userUPN string) {
+	key := strings.ToLower(strings.TrimSpace(userUPN))
+	m.mu.Lock()
+	if _, ok := m.userQuotas[key]; ok {
+		delete(m.userQuotas, key)
+		m.persistLocked()
+	}
+	m.mu.Unlock()
+}
+
+// ListUserQuotas returns all configured per-user quota overrides sorted by UPN.
+func (m *Manager) ListUserQuotas() []UserQuota {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]UserQuota, 0, len(m.userQuotas))
+	for _, uq := range m.userQuotas {
+		out = append(out, uq)
+	}
+	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].UserUPN) < strings.ToLower(out[j].UserUPN) })
+	return out
+}
+
 // EffectiveQuota resolves the highest allowance across all Entra groups the caller belongs to.
 func (m *Manager) EffectiveQuota(groups []string) GroupQuota {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.effectiveGroupQuotaLocked(groups)
+}
+
+// EffectiveQuotaForUser returns the user's explicit per-user override if configured,
+// otherwise falling back to EffectiveQuota(groups).
+func (m *Manager) EffectiveQuotaForUser(userUPN string, groups []string) GroupQuota {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if uq, ok := m.userQuotas[strings.ToLower(strings.TrimSpace(userUPN))]; ok {
+		return GroupQuota{
+			EntraGroup:    "user:" + uq.UserUPN,
+			MaxWorkspaces: uq.MaxWorkspaces,
+			MaxCPU:        uq.MaxCPU,
+			MaxMemoryGiB:  uq.MaxMemoryGiB,
+			MaxStorageGiB: uq.MaxStorageGiB,
+		}
+	}
+	return m.effectiveGroupQuotaLocked(groups)
+}
+
+func (m *Manager) effectiveGroupQuotaLocked(groups []string) GroupQuota {
 	eff := m.defaultQ
 	matched := false
 	for _, g := range groups {
@@ -187,33 +277,70 @@ func (m *Manager) EffectiveQuota(groups []string) GroupQuota {
 	return eff
 }
 
+// Usage computes a user's live compute and persistent storage consumption.
+func (m *Manager) Usage(ownerUPN string, groups []string) UsageSummary {
+	ownerUPN = strings.TrimSpace(ownerUPN)
+	eff := m.EffectiveQuotaForUser(ownerUPN, groups)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var runWS, totVols, usedCPU, usedMem, usedStor int
+	for _, existing := range m.allocations {
+		if !strings.EqualFold(existing.OwnerUPN, ownerUPN) {
+			continue
+		}
+		totVols++
+		usedStor += existing.StorageGiB
+		if !existing.Stopped {
+			runWS++
+			usedCPU += existing.CPU
+			usedMem += existing.MemoryGiB
+		}
+	}
+	return UsageSummary{
+		OwnerUPN:       ownerUPN,
+		MatchedGroup:   eff.EntraGroup,
+		Workspaces:     runWS,
+		TotalVolumes:   totVols,
+		CPU:            usedCPU,
+		MemoryGiB:      usedMem,
+		StorageGiB:     usedStor,
+		EffectiveQuota: eff,
+	}
+}
+
 // CheckAndAllocate atomically validates a proposed workspace allocation against the user's
-// effective Entra group quota and records it if permitted.
+// effective quota (per-user override or group quota) and records it if permitted.
 func (m *Manager) CheckAndAllocate(alloc Allocation, groups []string) (UsageSummary, error) {
 	alloc.OwnerUPN = strings.TrimSpace(alloc.OwnerUPN)
 	alloc.Workspace = strings.TrimSpace(alloc.Workspace)
+	alloc.Stopped = false
 	if alloc.OwnerUPN == "" || alloc.Workspace == "" {
 		return UsageSummary{}, fmt.Errorf("owner_upn and workspace are required")
 	}
 
-	eff := m.EffectiveQuota(groups)
-	key := alloc.OwnerUPN + "/" + alloc.Workspace
+	eff := m.EffectiveQuotaForUser(alloc.OwnerUPN, groups)
+	key := strings.ToLower(alloc.OwnerUPN) + "/" + alloc.Workspace
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var usedWS, usedCPU, usedMem, usedStor int
+	var usedWS, totalVols, usedCPU, usedMem, usedStor int
 	for k, existing := range m.allocations {
-		if existing.OwnerUPN != alloc.OwnerUPN || k == key {
+		if !strings.EqualFold(existing.OwnerUPN, alloc.OwnerUPN) || strings.EqualFold(k, key) {
 			continue
 		}
-		usedWS++
-		usedCPU += existing.CPU
-		usedMem += existing.MemoryGiB
+		// StorageGiB and TotalVolumes stay allocated even when a workspace is stopped!
+		totalVols++
 		usedStor += existing.StorageGiB
+		if !existing.Stopped {
+			usedWS++
+			usedCPU += existing.CPU
+			usedMem += existing.MemoryGiB
+		}
 	}
 
 	nextWS := usedWS + 1
+	nextVols := totalVols + 1
 	nextCPU := usedCPU + alloc.CPU
 	nextMem := usedMem + alloc.MemoryGiB
 	nextStor := usedStor + alloc.StorageGiB
@@ -222,14 +349,15 @@ func (m *Manager) CheckAndAllocate(alloc Allocation, groups []string) (UsageSumm
 		OwnerUPN:       alloc.OwnerUPN,
 		MatchedGroup:   eff.EntraGroup,
 		Workspaces:     usedWS,
+		TotalVolumes:   totalVols,
 		CPU:            usedCPU,
 		MemoryGiB:      usedMem,
 		StorageGiB:     usedStor,
 		EffectiveQuota: eff,
 	}
 
-	if nextWS > eff.MaxWorkspaces {
-		return summary, fmt.Errorf("quota exceeded: max_workspaces %d reached for %s (group %s)", eff.MaxWorkspaces, alloc.OwnerUPN, eff.EntraGroup)
+	if nextWS > eff.MaxWorkspaces || nextVols > eff.MaxWorkspaces {
+		return summary, fmt.Errorf("quota exceeded: max_workspaces %d reached for %s (%s)", eff.MaxWorkspaces, alloc.OwnerUPN, eff.EntraGroup)
 	}
 	if nextCPU > eff.MaxCPU {
 		return summary, fmt.Errorf("quota exceeded: requested CPU %d exceeds limit %d for %s", nextCPU, eff.MaxCPU, alloc.OwnerUPN)
@@ -238,30 +366,59 @@ func (m *Manager) CheckAndAllocate(alloc Allocation, groups []string) (UsageSumm
 		return summary, fmt.Errorf("quota exceeded: requested memory %dGi exceeds limit %dGi for %s", nextMem, eff.MaxMemoryGiB, alloc.OwnerUPN)
 	}
 	if nextStor > eff.MaxStorageGiB {
-		return summary, fmt.Errorf("quota exceeded: requested PowerStore storage %dGi exceeds limit %dGi for %s", nextStor, eff.MaxStorageGiB, alloc.OwnerUPN)
+		return summary, fmt.Errorf("quota exceeded: requested dedicated storage %dGi exceeds limit %dGi for %s", nextStor, eff.MaxStorageGiB, alloc.OwnerUPN)
 	}
 
+	// Clean up any legacy case-sensitive key before writing canonical key
+	for k := range m.allocations {
+		if strings.EqualFold(k, key) && k != key {
+			delete(m.allocations, k)
+		}
+	}
 	m.allocations[key] = alloc
 	m.persistLocked()
 	summary.Workspaces = nextWS
+	summary.TotalVolumes = nextVols
 	summary.CPU = nextCPU
 	summary.MemoryGiB = nextMem
 	summary.StorageGiB = nextStor
 	return summary, nil
 }
 
-// Release removes a stopped/deleted workspace allocation.
-func (m *Manager) Release(ownerUPN, workspace string) {
-	key := strings.TrimSpace(ownerUPN) + "/" + strings.TrimSpace(workspace)
+// SuspendCompute marks a stopped workspace's compute (CPU & RAM) released while keeping
+// its dedicated storage volume (StorageGiB) counted against MaxStorageGiB until Delete().
+func (m *Manager) SuspendCompute(ownerUPN, workspace string) {
+	target := strings.ToLower(strings.TrimSpace(ownerUPN)) + "/" + strings.TrimSpace(workspace)
 	m.mu.Lock()
-	if _, ok := m.allocations[key]; ok {
-		delete(m.allocations, key)
-		m.persistLocked()
+	for k, existing := range m.allocations {
+		if strings.EqualFold(k, target) {
+			existing.Stopped = true
+			m.allocations[k] = existing
+			m.persistLocked()
+			break
+		}
 	}
 	m.mu.Unlock()
 }
 
-// HTTPHandler serves GET/POST /v1/quotas and POST /v1/quotas/check.
+// Release removes a deleted workspace allocation completely (freeing both compute and dedicated PVC storage).
+func (m *Manager) Release(ownerUPN, workspace string) {
+	target := strings.ToLower(strings.TrimSpace(ownerUPN)) + "/" + strings.TrimSpace(workspace)
+	m.mu.Lock()
+	for k := range m.allocations {
+		if strings.EqualFold(k, target) {
+			delete(m.allocations, k)
+			m.persistLocked()
+		}
+	}
+	m.mu.Unlock()
+}
+
+// HTTPHandler serves:
+//   - GET/POST /v1/quotas
+//   - GET/POST/DELETE /v1/quotas/users
+//   - GET /v1/quotas/usage
+//   - POST /v1/quotas/check
 func (m *Manager) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/quotas", func(w http.ResponseWriter, r *http.Request) {
@@ -285,6 +442,60 @@ func (m *Manager) HTTPHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
+
+	mux.HandleFunc("/v1/quotas/users", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(m.ListUserQuotas())
+		case http.MethodPost, http.MethodPut:
+			var uq UserQuota
+			if err := json.NewDecoder(r.Body).Decode(&uq); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := m.SetUserQuota(uq); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(uq)
+		case http.MethodDelete:
+			upn := strings.TrimSpace(r.URL.Query().Get("user_upn"))
+			if upn == "" {
+				http.Error(w, "user_upn query param required", http.StatusBadRequest)
+				return
+			}
+			m.DeleteUserQuota(upn)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "user_upn": upn})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/v1/quotas/usage", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		user := strings.TrimSpace(r.URL.Query().Get("user"))
+		if user == "" {
+			user = strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
+		}
+		rawGroups := strings.TrimSpace(r.URL.Query().Get("groups"))
+		if rawGroups == "" {
+			rawGroups = r.Header.Get("X-Forwarded-Groups")
+		}
+		var groups []string
+		for _, g := range strings.Split(rawGroups, ",") {
+			if t := strings.TrimSpace(g); t != "" {
+				groups = append(groups, t)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(m.Usage(user, groups))
+	})
+
 	mux.HandleFunc("/v1/quotas/check", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
