@@ -10,8 +10,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +33,8 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if defaultTok == "" {
 		defaultTok = strings.TrimSpace(os.Getenv("ENTRA_ID_TOKEN"))
 	}
-	token := fs.String("token", defaultTok, "Optional SSH relay / Entra ID / service account bearer token")
+	token := fs.String("token", defaultTok, "Optional SSH relay / Entra ID / service account bearer token (prefer CHE_SSH_RELAY_TOKEN or --token-file)")
+	tokenFile := fs.String("token-file", strings.TrimSpace(os.Getenv("CHE_SSH_RELAY_TOKEN_FILE")), "Optional 0600 file containing SSH relay bearer token")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -46,29 +49,47 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if ws == "" {
 		return errors.New("workspace name must not be empty")
 	}
+	if err := validateSSHWorkspace(ws); err != nil {
+		return err
+	}
+
+	resolvedTok, err := readTokenFromFileOrStdin(*tokenFile)
+	if err != nil {
+		return err
+	}
+	if resolvedTok == "" {
+		resolvedTok = strings.TrimSpace(*token)
+	}
 
 	var conn net.Conn
 	var reader io.Reader
 
-	// 300-user scale fast-path: if the workspace exposes a routable Calico BGP / Multus IPv4
-	// (pod_ip != "" && pod_ip != "127.0.0.1") reachable from this LAN/VPN client, dial PodIP:SSHPort
-	// directly at line rate (zero control-plane relay hop), falling back seamlessly to /v1/ssh-relay/<ws>.
 	if *autoDirect {
-		if directConn := tryDialDirectWorkspacePod(base, ws); directConn != nil {
+		if directConn := tryDialDirectWorkspacePod(base, ws, resolvedTok); directConn != nil {
 			conn = directConn
 			reader = directConn
 		}
 	}
 
 	if conn == nil && *relayMode {
-		c, br, err := sshrelay.DialRelay(base, ws, *token)
+		c, br, err := sshrelay.DialRelay(base, ws, resolvedTok)
 		if err != nil {
 			return err
 		}
 		conn = c
 		reader = br
 	} else if conn == nil {
-		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(base + "/v1/ssh-endpoints/" + ws)
+		req, err := http.NewRequest(http.MethodGet, base+"/v1/ssh-endpoints/"+url.PathEscape(ws), nil)
+		if err != nil {
+			return err
+		}
+		if resolvedTok != "" {
+			req.Header.Set("Authorization", "Bearer "+resolvedTok)
+		}
+		if intTok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN")); intTok != "" {
+			req.Header.Set("X-Che-Internal-Token", intTok)
+		}
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 		if err != nil {
 			return fmt.Errorf("resolve workspace %q endpoint: %w", ws, err)
 		}
@@ -77,10 +98,13 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return fmt.Errorf("workspace %q endpoint not found (HTTP %d)", ws, resp.StatusCode)
 		}
 		var ep sshrelay.Endpoint
-		if err := json.NewDecoder(resp.Body).Decode(&ep); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&ep); err != nil {
 			return err
 		}
-		c, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", ep.Host, ep.Port), 10*time.Second)
+		if err := sshrelay.ValidateTargetHost(ep.Host); err != nil {
+			return fmt.Errorf("unsafe endpoint host for workspace %q: %w", ws, err)
+		}
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port)), 10*time.Second)
 		if err != nil {
 			return fmt.Errorf("dial workspace %s:%d: %w", ep.Host, ep.Port, err)
 		}
@@ -111,9 +135,19 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return <-done
 }
 
-func tryDialDirectWorkspacePod(base, ws string) net.Conn {
+func tryDialDirectWorkspacePod(base, ws, tok string) net.Conn {
 	client := &http.Client{Timeout: 350 * time.Millisecond}
-	resp, err := client.Get(strings.TrimRight(base, "/") + "/v1/ws/" + ws)
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+"/v1/ws/"+url.PathEscape(ws), nil)
+	if err != nil {
+		return nil
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if intTok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN")); intTok != "" {
+		req.Header.Set("X-Che-Internal-Token", intTok)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil
 	}
@@ -126,18 +160,21 @@ func tryDialDirectWorkspacePod(base, ws string) net.Conn {
 		SSHPort int    `json:"ssh_port"`
 		Status  string `json:"status"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&doc) != nil {
+	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc) != nil {
 		return nil
 	}
 	ip := strings.TrimSpace(doc.PodIP)
 	if ip == "" || ip == "127.0.0.1" || doc.Status == "stopped" {
 		return nil
 	}
+	if sshrelay.ValidateTargetHost(ip) != nil {
+		return nil
+	}
 	port := doc.SSHPort
 	if port <= 0 {
 		port = 2222
 	}
-	c, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", ip, port), 300*time.Millisecond)
+	c, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), 300*time.Millisecond)
 	if err != nil {
 		return nil
 	}
@@ -151,7 +188,7 @@ func tryDialDirectWorkspacePod(base, ws string) net.Conn {
 
 // renderWildcardSSHBlock generates a single Coder-style `Host che.*` ProxyCommand block
 // so EVERY workspace works in VS Code Remote-SSH without per-workspace config-ssh runs.
-func renderWildcardSSHBlock(exePath, lifecycleURL string, relay bool, user, identityFile, certFile, strictHostKeyChecking string) string {
+func renderWildcardSSHBlock(exePath, lifecycleURL string, relay bool, user, identityFile, certFile, strictHostKeyChecking, knownHostsFile string) string {
 	if user == "" {
 		user = "ubuntu"
 	}
@@ -174,9 +211,14 @@ func renderWildcardSSHBlock(exePath, lifecycleURL string, relay bool, user, iden
 		fmt.Sprintf("  CertificateFile %s", quoteSSHPath(certFile)),
 		"  IdentitiesOnly yes",
 		fmt.Sprintf("  StrictHostKeyChecking %s", strictHostKeyChecking),
+	}
+	if knownHostsFile != "" {
+		lines = append(lines, fmt.Sprintf("  UserKnownHostsFile %s", quoteSSHPath(knownHostsFile)))
+	}
+	lines = append(lines,
 		"  ServerAliveInterval 30",
 		fmt.Sprintf("  ProxyCommand %s stdio --lifecycle-url %s %s %%n", quoteSSHPath(absExe), lifecycleURL, relayFlag),
 		managedEndMarker("che.*"),
-	}
+	)
 	return strings.Join(lines, "\n")
 }

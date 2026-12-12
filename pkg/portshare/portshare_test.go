@@ -3,6 +3,8 @@
 package portshare
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -109,5 +111,73 @@ func TestPortShare_OwnerGroupAuthenticatedACLsAndReverseProxy(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || string(body) != "APP_OK path=/ping caller=alice@corp.example" {
 		t.Fatalf("unexpected owner response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+}
+
+func TestPortShare_BlocksIMDSControlPlaneLoopbackSSRFAndCrossUserIDOR(t *testing.T) {
+	mgr := NewManager(nil, nil)
+
+	// 1. Direct Upsert to Cloud IMDS (169.254.169.254) and control-plane loopback (18090 / 8090) MUST fail!
+	for _, tc := range []struct {
+		ip   string
+		port int
+	}{
+		{"169.254.169.254", 80},
+		{"fe80::1", 80},
+		{"fd00:ec2::254", 80},
+		{"0.0.0.0", 8080},
+		{"127.0.0.1", 18090},
+		{"127.0.0.1", 8090},
+		{"127.0.0.1", 18088},
+	} {
+		if _, err := mgr.Upsert(ShareGrant{
+			ID: "ssrf", Workspace: "ws-1", OwnerUPN: "alice@corp.example",
+			TargetIP: tc.ip, TargetPort: tc.port, Visibility: VisibilityOwner,
+		}); err == nil {
+			t.Fatalf("CRITICAL SSRF: expected %s:%d blocked in portshare.Upsert", tc.ip, tc.port)
+		}
+	}
+
+	// 2. Wire authoritative workspace resolver: non-owner Bob cannot share Alice's workspace,
+	//    and client-supplied TargetIP/OwnerUPN are overridden by workspace metadata!
+	mgr.SetWorkspaceResolver(func(workspace string) (string, string, bool) {
+		if workspace == "ws-alice" {
+			return "alice@corp.example", "10.220.42.15", true
+		}
+		return "", "", false
+	})
+	srv := httptest.NewServer(mgr.HTTPHandler())
+	defer srv.Close()
+
+	// Bob tries to create a share for ws-alice -> 403 Forbidden
+	bobCreate, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/shares", bytes.NewBufferString(`{"id":"s1","workspace":"ws-alice","target_ip":"169.254.169.254","target_port":3000}`))
+	bobCreate.Header.Set("X-Forwarded-Email", "bob@corp.example")
+	bobResp, _ := http.DefaultClient.Do(bobCreate)
+	bobResp.Body.Close()
+	if bobResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected Bob blocked (403) from sharing Alice's workspace, got %d", bobResp.StatusCode)
+	}
+
+	// Alice creates share s1 trying to smuggle target_ip=169.254.169.254 -> bound safely to 10.220.42.15!
+	aliceCreate, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/shares", bytes.NewBufferString(`{"id":"s1","workspace":"ws-alice","owner_upn":"spoofed@corp.example","target_ip":"169.254.169.254","target_port":3000}`))
+	aliceCreate.Header.Set("X-Forwarded-Email", "alice@corp.example")
+	aliceResp, err := http.DefaultClient.Do(aliceCreate)
+	if err != nil || aliceResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected Alice share creation to succeed (201), got %v %v", err, aliceResp)
+	}
+	var saved ShareGrant
+	_ = json.NewDecoder(aliceResp.Body).Decode(&saved)
+	aliceResp.Body.Close()
+	if saved.TargetIP != "10.220.42.15" || saved.OwnerUPN != "alice@corp.example" {
+		t.Fatalf("expected TargetIP/OwnerUPN bound to resolved workspace, got %+v", saved)
+	}
+
+	// Bob tries to delete Alice's share s1 -> 403 Forbidden!
+	bobDel, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v1/shares?id=s1", nil)
+	bobDel.Header.Set("X-Forwarded-Email", "bob@corp.example")
+	bobDelResp, _ := http.DefaultClient.Do(bobDel)
+	bobDelResp.Body.Close()
+	if bobDelResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected Bob blocked (403) from deleting Alice's share, got %d", bobDelResp.StatusCode)
 	}
 }

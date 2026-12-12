@@ -113,6 +113,18 @@ EOF
     --groups "local-devs,local-copilot"
   wait_http "http://127.0.0.1:${OIDC_PORT}/healthz"
 
+  STAMP_SECRET_FILE="${CFG_DIR}/stamp-secret"
+  INTERNAL_TOKEN_FILE="${CFG_DIR}/internal-api-token"
+  JWT_TOKEN_FILE="${CFG_DIR}/local-jwt"
+  if [ ! -f "${STAMP_SECRET_FILE}" ]; then
+    openssl rand -hex 32 >"${STAMP_SECRET_FILE}"
+  fi
+  if [ ! -f "${INTERNAL_TOKEN_FILE}" ]; then
+    openssl rand -hex 32 >"${INTERNAL_TOKEN_FILE}"
+  fi
+  chmod 600 "${STAMP_SECRET_FILE}" "${INTERNAL_TOKEN_FILE}"
+  export CHE_INTERNAL_API_TOKEN="$(cat "${INTERNAL_TOKEN_FILE}")"
+
   start_daemon che-lifecycle-controller \
     "${BIN_DIR}/che-lifecycle-controller" \
     --addr "127.0.0.1:${LIFECYCLE_PORT}" \
@@ -127,7 +139,7 @@ EOF
     --addr "127.0.0.1:${WEBHOOK_PORT}" \
     --policy-config "${CFG_DIR}/policy.yaml" \
     --audit-url "http://127.0.0.1:${LIFECYCLE_PORT}/v1/audit" \
-    --stamp-secret "local-dev-hmac-stamp-secret"
+    --stamp-secret-file "${STAMP_SECRET_FILE}"
   wait_http "http://127.0.0.1:${WEBHOOK_PORT}/healthz"
 
   start_daemon che-copilot-egress-proxy \
@@ -167,13 +179,16 @@ EOF
   echo "=== [5/6] Registering local pod IP in Copilot proxy & authenticating local user (${LOCAL_USER}) ==="
   curl -fsS -X POST "http://127.0.0.1:${PROXY_PORT}/v1/pods" \
     -H "Content-Type: application/json" \
+    -H "X-Che-Internal-Token: ${CHE_INTERNAL_API_TOKEN}" \
     -d "{\"ip\":\"127.0.0.1\",\"workspace\":\"${WORKSPACE_NAME}\",\"namespace\":\"local-che\",\"actor\":\"${LOCAL_USER}\"}" >/dev/null
 
-  LOCAL_JWT="$(curl -fsS "http://127.0.0.1:${OIDC_PORT}/token" | jq -r '.id_token')"
+  curl -fsS "http://127.0.0.1:${OIDC_PORT}/token" | jq -r '.id_token' >"${JWT_TOKEN_FILE}"
+  chmod 600 "${JWT_TOKEN_FILE}"
   "${BIN_DIR}/che-ssh-auth" login \
     --ca-url "http://127.0.0.1:${SSHCA_PORT}" \
-    --token "${LOCAL_JWT}" \
+    --token-file "${JWT_TOKEN_FILE}" \
     --key "${SSH_DIR}/che_ed25519"
+  rm -f "${JWT_TOKEN_FILE}"
   "${BIN_DIR}/che-ssh-auth" config-ssh \
     --workspace "${WORKSPACE_NAME}" \
     --host "127.0.0.1" \
@@ -181,7 +196,7 @@ EOF
     --user "dev" \
     --key "${SSH_DIR}/che_ed25519" \
     --ssh-config "${SSH_DIR}/config" \
-    --strict-host-key-checking no
+    --strict-host-key-checking accept-new
 
   echo "=== [6/6] Local stack running ==="
   echo "  Local User:          ${LOCAL_USER}"

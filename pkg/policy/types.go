@@ -15,6 +15,10 @@ const (
 
 	// LabelCopilotAccess is the immutable pod label enforced by zero-trust NetworkPolicies.
 	LabelCopilotAccess = "ai.che.eclipse.org/copilot-access"
+	// LabelWorkspaceApp is the unified workspace pod label selected by K8s & Calico NetworkPolicies.
+	LabelWorkspaceApp = "app"
+	// ValueWorkspaceApp is the canonical value for LabelWorkspaceApp ("che-workspace").
+	ValueWorkspaceApp = "che-workspace"
 	// AnnotationPolicyStamp carries an HMAC-SHA256 signature proving the webhook
 	// stamped LabelCopilotAccess rather than a user attempting to spoof it.
 	AnnotationPolicyStamp = "ai.che.eclipse.org/policy-stamp"
@@ -59,16 +63,17 @@ type AdmissionReview struct {
 
 // AdmissionRequest models Kubernetes admission.k8s.io/v1 AdmissionRequest.
 type AdmissionRequest struct {
-	UID       string          `json:"uid"`
-	Kind      GroupVersionKind `json:"kind,omitempty"`
-	Resource  GroupVersionResource `json:"resource,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Namespace string          `json:"namespace,omitempty"`
-	Operation string          `json:"operation"`
-	UserInfo  UserInfo        `json:"userInfo"`
-	Object    json.RawMessage `json:"object,omitempty"`
-	OldObject json.RawMessage `json:"oldObject,omitempty"`
-	DryRun    *bool           `json:"dryRun,omitempty"`
+	UID         string               `json:"uid"`
+	Kind        GroupVersionKind     `json:"kind,omitempty"`
+	Resource    GroupVersionResource `json:"resource,omitempty"`
+	SubResource string               `json:"subResource,omitempty"`
+	Name        string               `json:"name,omitempty"`
+	Namespace   string               `json:"namespace,omitempty"`
+	Operation   string               `json:"operation"`
+	UserInfo    UserInfo             `json:"userInfo"`
+	Object      json.RawMessage      `json:"object,omitempty"`
+	OldObject   json.RawMessage      `json:"oldObject,omitempty"`
+	DryRun      *bool                `json:"dryRun,omitempty"`
 }
 
 // AdmissionResponse models Kubernetes admission.k8s.io/v1 AdmissionResponse.
@@ -151,10 +156,10 @@ type ParameterSchema struct {
 
 // DevWorkspace is a structural projection of workspace.devfile.io/v1alpha2 DevWorkspace.
 type DevWorkspace struct {
-	APIVersion string             `json:"apiVersion,omitempty"`
-	Kind       string             `json:"kind,omitempty"`
-	Metadata   ObjectMeta         `json:"metadata"`
-	Spec       DevWorkspaceSpec   `json:"spec"`
+	APIVersion string           `json:"apiVersion,omitempty"`
+	Kind       string           `json:"kind,omitempty"`
+	Metadata   ObjectMeta       `json:"metadata"`
+	Spec       DevWorkspaceSpec `json:"spec"`
 }
 
 // ObjectMeta models standard Kubernetes object metadata.
@@ -177,6 +182,21 @@ type DevWorkspaceTemplateSpec struct {
 	Attributes map[string]any     `json:"attributes,omitempty"`
 	Variables  map[string]string  `json:"variables,omitempty"`
 	Components []DevfileComponent `json:"components,omitempty"`
+	Commands   []DevfileCommand   `json:"commands,omitempty"`
+}
+
+// DevfileCommand models a command entry in a Devfile v2 template.
+type DevfileCommand struct {
+	ID   string              `json:"id,omitempty"`
+	Exec *DevfileExecCommand `json:"exec,omitempty"`
+}
+
+// DevfileExecCommand models an exec command in a Devfile v2 template.
+type DevfileExecCommand struct {
+	Component   string       `json:"component,omitempty"`
+	CommandLine string       `json:"commandLine,omitempty"`
+	WorkingDir  string       `json:"workingDir,omitempty"`
+	Env         []DevfileEnv `json:"env,omitempty"`
 }
 
 // DevfileComponent models a component entry in a Devfile v2 template.
@@ -187,8 +207,9 @@ type DevfileComponent struct {
 
 // DevfileContainer models a container component in a Devfile v2 template.
 type DevfileContainer struct {
-	Image string       `json:"image,omitempty"`
-	Env   []DevfileEnv `json:"env,omitempty"`
+	Image   string           `json:"image,omitempty"`
+	Env     []DevfileEnv     `json:"env,omitempty"`
+	EnvFrom []map[string]any `json:"envFrom,omitempty"`
 }
 
 // DevfileEnv models a name/value environment variable pair in a Devfile v2 container.

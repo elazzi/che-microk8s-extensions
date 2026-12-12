@@ -351,3 +351,42 @@ func TestCronAutostartScheduleTriggersOncePerMinute(t *testing.T) {
 		t.Fatalf("expected 1 workspace.autostart audit event, got %+v", evts)
 	}
 }
+
+func TestRecordActivity_CannotExtendMaxDeadlineBeyondStartedAtPlusMaxLifetime(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	ctrl, err := NewController(Config{
+		DefaultIdleTTL:     30 * time.Minute,
+		DefaultMaxLifetime: 2 * time.Hour,
+		Patcher:            &fakePatcher{},
+		Clock:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	farFuture := now.Add(99 * time.Hour)
+	st0, err := ctrl.RecordActivity(ActivityHeartbeat{
+		Workspace:   "ws-alice",
+		Namespace:   "alice-che",
+		Actor:       "alice@corp.internal",
+		MaxDeadline: &farFuture,
+	})
+	if err != nil {
+		t.Fatalf("RecordActivity initial: %v", err)
+	}
+	wantCap := now.Add(2 * time.Hour)
+	if !st0.MaxDeadline.Equal(wantCap) {
+		t.Fatalf("expected initial MaxDeadline clamped to %s, got %s", wantCap, st0.MaxDeadline)
+	}
+
+	evenLater := now.Add(200 * time.Hour)
+	st1, err := ctrl.RecordActivity(ActivityHeartbeat{
+		Workspace:   "ws-alice",
+		Namespace:   "alice-che",
+		MaxDeadline: &evenLater,
+	})
+	if err != nil || !st1.MaxDeadline.Equal(wantCap) {
+		t.Fatalf("expected subsequent heartbeat unable to push MaxDeadline past %s, got %s", wantCap, st1.MaxDeadline)
+	}
+}

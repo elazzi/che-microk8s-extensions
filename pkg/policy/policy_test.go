@@ -524,6 +524,174 @@ func TestTypedParameterValidationErrors(t *testing.T) {
 	}
 }
 
+func TestPolicyHardening_PodAdmissionCommandsEnvFromPrivEscAndLowercaseProxy(t *testing.T) {
+	t.Parallel()
+	srv, _ := newTestPolicyServer(t)
+	h := srv.Handler()
+
+	authorizedUser := UserInfo{
+		Username: "entra:alice@contoso.com",
+		Groups: []string{
+			"entra-group:11111111-1111-1111-1111-111111111111",
+			"entra-group:22222222-2222-2222-2222-222222222222",
+		},
+	}
+
+	// 1. BYO AI keys inside spec.template.commands[].exec.env MUST be denied!
+	cmdBYO := []byte(`{
+		"metadata": {"name": "cmd-byo", "namespace": "alice-che", "annotations": {"che.eclipse.org/template-name": "java-backend-copilot"}},
+		"spec": {
+			"template": {
+				"variables": {"SERVICE_NAME": "orders-svc"},
+				"commands": [{"id": "run", "exec": {"component": "dev", "commandLine": "python app.py", "env": [{"name": "OPENAI_API_KEY", "value": "sk-cmd"}]}}]
+			}
+		}
+	}`)
+	if resp := postAdmissionReview(t, h, "/validate", &AdmissionRequest{UID: "u-cmd", Operation: "CREATE", Namespace: "alice-che", UserInfo: authorizedUser, Object: cmdBYO}); resp.Allowed {
+		t.Fatal("expected BYO key in spec.template.commands[].exec.env to be denied")
+	}
+
+	// 2. Arbitrary envFrom secretRef MUST be denied!
+	envFromBYO := []byte(`{
+		"metadata": {"name": "ef-byo", "namespace": "alice-che", "annotations": {"che.eclipse.org/template-name": "java-backend-copilot"}},
+		"spec": {
+			"template": {
+				"variables": {"SERVICE_NAME": "orders-svc"},
+				"components": [{"name": "dev", "container": {"image": "img:1", "envFrom": [{"secretRef": {"name": "my-openai-secret"}}]}}]
+			}
+		}
+	}`)
+	if resp := postAdmissionReview(t, h, "/validate", &AdmissionRequest{UID: "u-ef", Operation: "CREATE", Namespace: "alice-che", UserInfo: authorizedUser, Object: envFromBYO}); resp.Allowed {
+		t.Fatal("expected arbitrary envFrom secretRef to be denied")
+	}
+
+	// 3. Privileged / hostNetwork / hostPath / runAsUser:0 in pod-overrides MUST be denied!
+	for name, poSpec := range map[string]string{
+		"privileged":  `{"containers":[{"name":"c","securityContext":{"privileged":true}}]}`,
+		"hostNetwork": `{"hostNetwork":true}`,
+		"hostPath":    `{"volumes":[{"name":"hp","hostPath":{"path":"/"}}]}`,
+		"rootUID":     `{"securityContext":{"runAsUser":0}}`,
+		"automountSA": `{"automountServiceAccountToken":true}`,
+	} {
+		privDW := []byte(`{
+			"metadata": {"name": "priv-ws", "namespace": "alice-che", "annotations": {"che.eclipse.org/template-name": "java-backend-copilot"}},
+			"spec": {
+				"template": {
+					"variables": {"SERVICE_NAME": "orders-svc"},
+					"attributes": {"controller.devfile.io/pod-overrides": {"spec": ` + poSpec + `}}
+				}
+			}
+		}`)
+		if resp := postAdmissionReview(t, h, "/validate", &AdmissionRequest{UID: "u-" + name, Operation: "CREATE", Namespace: "alice-che", UserInfo: authorizedUser, Object: privDW}); resp.Allowed {
+			t.Fatalf("expected dangerous pod-overrides (%s) to be denied", name)
+		}
+	}
+
+	// 4. Lowercase no_proxy="*" / https_proxy MUST be stripped on /mutate and unified app=che-workspace stamped!
+	lowerProxyDW := []byte(`{
+		"metadata": {"name": "lower-proxy", "namespace": "alice-che", "annotations": {"che.eclipse.org/template-name": "java-backend-copilot"}},
+		"spec": {
+			"template": {
+				"variables": {"SERVICE_NAME": "orders-svc"},
+				"components": [{
+					"name": "dev",
+					"container": {
+						"image": "img:1",
+						"env": [
+							{"name": "no_proxy", "value": "*"},
+							{"name": "https_proxy", "value": "http://evil.proxy:8080"},
+							{"name": "KEEP_ME", "value": "1"}
+						]
+					}
+				}]
+			}
+		}
+	}`)
+	mutResp := postAdmissionReview(t, h, "/mutate", &AdmissionRequest{UID: "u-lower", Operation: "CREATE", Namespace: "alice-che", UserInfo: authorizedUser, Object: lowerProxyDW})
+	if !mutResp.Allowed {
+		t.Fatalf("expected mutate ALLOW, got %+v", mutResp.Status)
+	}
+	var ops []JSONPatchOp
+	_ = json.Unmarshal(mutResp.Patch, &ops)
+	patchedRaw := applyRFC6902Patch(t, lowerProxyDW, ops)
+	var patchedDW DevWorkspace
+	_ = json.Unmarshal(patchedRaw, &patchedDW)
+	for _, e := range patchedDW.Spec.Template.Components[0].Container.Env {
+		if e.Name == "no_proxy" || e.Name == "https_proxy" {
+			t.Fatalf("expected lowercase proxy env %s stripped, got %+v", e.Name, patchedDW.Spec.Template.Components[0].Container.Env)
+		}
+	}
+	poMap := asMap(patchedDW.Spec.Template.Attributes[AttrPodOverrides])
+	poLabels := asMap(asMap(poMap["metadata"])["labels"])
+	if poLabels["app"] != "che-workspace" {
+		t.Fatalf("expected unified app=che-workspace label in pod-overrides, got %+v", poLabels)
+	}
+
+	// 5. Direct v1/Pod & pods/ephemeralcontainers interception: blocks BYO AI key, blocks spoofed copilot-access=true, and stamps app=che-workspace + automountServiceAccountToken=false!
+	ephemeralBYOPod := []byte(`{
+		"apiVersion": "v1",
+		"kind": "Pod",
+		"metadata": {"name": "ws-debug", "namespace": "alice-che"},
+		"spec": {
+			"containers": [{"name": "ws", "image": "busybox:1.37.0"}],
+			"ephemeralContainers": [{"name": "debugger", "image": "busybox:1.37.0", "env": [{"name": "ANTHROPIC_API_KEY", "value": "sk-ant-123"}]}]
+		}
+	}`)
+	if resp := postAdmissionReview(t, h, "/validate", &AdmissionRequest{
+		UID:         "u-ephem",
+		Kind:        GroupVersionKind{Version: "v1", Kind: "Pod"},
+		Resource:    GroupVersionResource{Version: "v1", Resource: "pods"},
+		SubResource: "ephemeralcontainers",
+		Operation:   "UPDATE",
+		Namespace:   "alice-che",
+		UserInfo:    authorizedUser,
+		Object:      ephemeralBYOPod,
+	}); resp.Allowed {
+		t.Fatal("expected ephemeralContainer with ANTHROPIC_API_KEY to be denied")
+	}
+
+	spoofedRawPod := []byte(`{
+		"apiVersion": "v1",
+		"kind": "Pod",
+		"metadata": {"name": "rogue-pod", "namespace": "alice-che", "labels": {"ai.che.eclipse.org/copilot-access": "true"}},
+		"spec": {"containers": [{"name": "c", "image": "busybox:1.37.0"}]}
+	}`)
+	if resp := postAdmissionReview(t, h, "/validate", &AdmissionRequest{
+		UID:       "u-spoof-pod",
+		Kind:      GroupVersionKind{Version: "v1", Kind: "Pod"},
+		Operation: "CREATE",
+		Namespace: "alice-che",
+		UserInfo:  authorizedUser,
+		Object:    spoofedRawPod,
+	}); resp.Allowed {
+		t.Fatal("expected raw Pod with spoofed ai.che.eclipse.org/copilot-access=true to be denied")
+	}
+
+	cleanRawPod := []byte(`{
+		"apiVersion": "v1",
+		"kind": "Pod",
+		"metadata": {"name": "ws-raw", "namespace": "alice-che"},
+		"spec": {"containers": [{"name": "c", "image": "busybox:1.37.0"}]}
+	}`)
+	podMut := postAdmissionReview(t, h, "/mutate", &AdmissionRequest{
+		UID:       "u-clean-pod",
+		Kind:      GroupVersionKind{Version: "v1", Kind: "Pod"},
+		Operation: "CREATE",
+		Namespace: "alice-che",
+		UserInfo:  authorizedUser,
+		Object:    cleanRawPod,
+	})
+	if !podMut.Allowed {
+		t.Fatalf("expected clean raw Pod admitted on /mutate, got %+v", podMut.Status)
+	}
+	var podOps []JSONPatchOp
+	_ = json.Unmarshal(podMut.Patch, &podOps)
+	patchedPodRaw := applyRFC6902Patch(t, cleanRawPod, podOps)
+	if !strings.Contains(string(patchedPodRaw), `"app":"che-workspace"`) || !strings.Contains(string(patchedPodRaw), `"automountServiceAccountToken":false`) {
+		t.Fatalf("expected app=che-workspace and automountServiceAccountToken=false on mutated Pod, got %s", string(patchedPodRaw))
+	}
+}
+
 // applyRFC6902Patch applies add/replace JSON Patch operations to verify RFC 6902 validity.
 func applyRFC6902Patch(t *testing.T, doc []byte, ops []JSONPatchOp) []byte {
 	t.Helper()

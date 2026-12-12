@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -50,5 +51,48 @@ func TestSCIM_EntraUserGroupSyncAndDeprovisionHook(t *testing.T) {
 	_ = pResp.Body.Close()
 	if deprovisioned != "alice@corp.example" {
 		t.Fatalf("expected deprovision hook for alice@corp.example, got %q", deprovisioned)
+	}
+
+	// 4. Fail-closed check when SCIM bearer token is empty!
+	emptyStore := NewStore("", nil)
+	emptySrv := httptest.NewServer(emptyStore.HTTPHandler())
+	defer emptySrv.Close()
+	failClosedResp, _ := http.Get(emptySrv.URL + "/scim/v2/Users")
+	failClosedResp.Body.Close()
+	if failClosedResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected fail-closed 401 when SCIM bearer token is empty, got %d", failClosedResp.StatusCode)
+	}
+
+	// 5. SCIM DELETE persists deleted users across restart with 0600 file permissions!
+	stateFile := filepath.Join(t.TempDir(), "scim-del.json")
+	st1 := NewStore("tok-1", nil)
+	_ = st1.SetStateFile(stateFile)
+	s1 := httptest.NewServer(st1.HTTPHandler())
+	defer s1.Close()
+
+	cReq, _ := http.NewRequest(http.MethodPost, s1.URL+"/scim/v2/Users", bytes.NewBufferString(`{"userName":"terminated@corp.example","active":true}`))
+	cReq.Header.Set("Authorization", "Bearer tok-1")
+	cResp, _ := http.DefaultClient.Do(cReq)
+	var u User
+	_ = json.NewDecoder(cResp.Body).Decode(&u)
+	cResp.Body.Close()
+
+	dReq, _ := http.NewRequest(http.MethodDelete, s1.URL+"/scim/v2/Users/"+u.ID, nil)
+	dReq.Header.Set("Authorization", "Bearer tok-1")
+	dResp, _ := http.DefaultClient.Do(dReq)
+	dResp.Body.Close()
+
+	info, err := os.Stat(stateFile)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on scim.json, got err=%v mode=%v", err, info)
+	}
+
+	st2 := NewStore("tok-1", nil)
+	if err := st2.SetStateFile(stateFile); err != nil {
+		t.Fatalf("reload scim.json: %v", err)
+	}
+	rev := st2.DeactivatedUsers()
+	if len(rev) != 1 || rev[0] != "terminated@corp.example" {
+		t.Fatalf("expected deleted SCIM user persisted across restart, got %v", rev)
 	}
 }

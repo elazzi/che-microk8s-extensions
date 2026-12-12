@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: EPL-2.0
 #
-# Worker node kernel tuning DaemonSet for 300-user x 50-million-LOC monorepo scale:
-# - Raises fs.inotify.max_user_watches to 4,194,304 and max_user_instances to 8,192
-#   (paired with unique per-workspace UIDs in [100000, 599999] from pkg/workspaces/k8s_storage.go)
-# - Raises fs.file-max and net.core.somaxconn for high-concurrency SSH/Copilot/LSP traffic
+# Worker node kernel tuning DaemonSet for 300-user x 50-million-LOC monorepo scale.
+# NOTE: On dedicated hosts, prefer `/etc/sysctl.d/99-che-50mloc.conf` via OS config
+# management so zero privileged containers run in `kube-system`. When deployed as a
+# DaemonSet, ServiceAccount token automount is disabled, image tags are pinned, and
+# the resident pause container enforces full PSS-restricted non-root isolation.
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -23,10 +24,15 @@ spec:
         app.kubernetes.io/name: che-50mloc-node-tuning
         app.kubernetes.io/part-of: che-microk8s-extensions
     spec:
+      automountServiceAccountToken: false
       hostPID: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         - name: apply-sysctl
-          image: busybox:1.36
+          image: busybox:1.37.0
+          imagePullPolicy: IfNotPresent
           command:
             - sh
             - -c
@@ -34,12 +40,30 @@ spec:
               sysctl -w fs.inotify.max_user_watches=4194304 || true
               sysctl -w fs.inotify.max_user_instances=8192 || true
               sysctl -w fs.file-max=4194304 || true
-              sysctl -w net.core.somaxconn=32768 || true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
           securityContext:
             privileged: true
       containers:
         - name: pause
           image: registry.k8s.io/pause:3.10
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop:
+                - ALL
           resources:
             requests:
               cpu: 5m

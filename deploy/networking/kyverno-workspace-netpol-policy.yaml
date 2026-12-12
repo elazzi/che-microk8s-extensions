@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: EPL-2.0
 #
 # Kyverno ClusterPolicy that automatically provisions Zero-Trust Workspace
-# NetworkPolicies into every Eclipse Che user namespace (`*-che`, labeled
-# `app.kubernetes.io/part-of: che.eclipse.org`).
+# NetworkPolicies into every Eclipse Che user namespace (`*-che`).
 #
-# This closes che-operator's vanilla K8s `allow-all` NetworkPolicy gap on
-# MicroK8s clusters with routable pod IPv4 addresses and enforces L3/L4
-# GitHub Copilot Enterprise-only proxy isolation per pod label.
+# Enforces unified `app: che-workspace` selector (stamped on both raw workspace
+# Pods and che-policy-webhook DevWorkspace pod-overrides), default-deny Ingress
+# AND Egress, Cloud IMDS (169.254.0.0/16) & Pod CIDR (10.220.0.0/16) exclusions,
+# kube-dns-only port 53, and Copilot Enterprise L7 proxy isolation.
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
@@ -16,6 +16,35 @@ metadata:
 spec:
   generateExisting: true
   rules:
+    - name: generate-workspace-default-deny
+      match:
+        any:
+          - resources:
+              kinds:
+                - Namespace
+              selector:
+                matchLabels:
+                  app.kubernetes.io/component: workspaces-namespace
+          - resources:
+              kinds:
+                - Namespace
+              selector:
+                matchLabels:
+                  che.microk8s.io/workspace-ns: "true"
+      generate:
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        name: che-ws-default-deny
+        namespace: "{{request.object.metadata.name}}"
+        synchronize: true
+        data:
+          spec:
+            podSelector:
+              matchLabels:
+                app: che-workspace
+            policyTypes:
+              - Ingress
+              - Egress
     - name: generate-workspace-ssh-and-gateway-ingress
       match:
         any:
@@ -24,8 +53,13 @@ spec:
                 - Namespace
               selector:
                 matchLabels:
-                  app.kubernetes.io/part-of: che.eclipse.org
                   app.kubernetes.io/component: workspaces-namespace
+          - resources:
+              kinds:
+                - Namespace
+              selector:
+                matchLabels:
+                  che.microk8s.io/workspace-ns: "true"
       generate:
         apiVersion: networking.k8s.io/v1
         kind: NetworkPolicy
@@ -35,27 +69,114 @@ spec:
         data:
           spec:
             podSelector:
-              matchExpressions:
-                - key: controller.devfile.io/devworkspace_id
-                  operator: Exists
+              matchLabels:
+                app: che-workspace
             policyTypes:
               - Ingress
             ingress:
               - from:
                   - ipBlock:
                       cidr: 10.10.0.0/16
+                      except:
+                        - 10.220.0.0/16
+                        - 169.254.0.0/16
                 ports:
                   - protocol: TCP
                     port: 2222
               - from:
                   - namespaceSelector:
                       matchLabels:
+                        kubernetes.io/metadata.name: che-extensions
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: che-ssh-relay
+                ports:
+                  - protocol: TCP
+                    port: 2222
+              - from:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: che-extensions
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: che-console
+                ports:
+                  - protocol: TCP
+                    port: 3100
+              - from:
+                  - namespaceSelector:
+                      matchLabels:
                         kubernetes.io/metadata.name: eclipse-che
+                    podSelector:
+                      matchLabels:
+                        component: che-gateway
                 ports:
                   - protocol: TCP
                     port: 3030
                   - protocol: TCP
                     port: 3100
+    - name: generate-workspace-core-egress
+      match:
+        any:
+          - resources:
+              kinds:
+                - Namespace
+              selector:
+                matchLabels:
+                  app.kubernetes.io/component: workspaces-namespace
+          - resources:
+              kinds:
+                - Namespace
+              selector:
+                matchLabels:
+                  che.microk8s.io/workspace-ns: "true"
+      generate:
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        name: che-ws-allow-egress-core
+        namespace: "{{request.object.metadata.name}}"
+        synchronize: true
+        data:
+          spec:
+            podSelector:
+              matchLabels:
+                app: che-workspace
+            policyTypes:
+              - Egress
+            egress:
+              - to:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: kube-system
+                    podSelector:
+                      matchLabels:
+                        k8s-app: kube-dns
+                ports:
+                  - protocol: UDP
+                    port: 53
+                  - protocol: TCP
+                    port: 53
+              - to:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: che-extensions
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: che-lifecycle-controller
+                ports:
+                  - protocol: TCP
+                    port: 8090
+              - to:
+                  - ipBlock:
+                      cidr: 10.50.0.0/16
+                      except:
+                        - 10.220.0.0/16
+                        - 169.254.0.0/16
+                ports:
+                  - protocol: TCP
+                    port: 443
+                  - protocol: TCP
+                    port: 22
     - name: generate-copilot-only-egress-policy
       match:
         any:
@@ -64,8 +185,13 @@ spec:
                 - Namespace
               selector:
                 matchLabels:
-                  app.kubernetes.io/part-of: che.eclipse.org
                   app.kubernetes.io/component: workspaces-namespace
+          - resources:
+              kinds:
+                - Namespace
+              selector:
+                matchLabels:
+                  che.microk8s.io/workspace-ns: "true"
       generate:
         apiVersion: networking.k8s.io/v1
         kind: NetworkPolicy
@@ -76,6 +202,7 @@ spec:
           spec:
             podSelector:
               matchLabels:
+                app: che-workspace
                 ai.che.eclipse.org/copilot-access: "true"
             policyTypes:
               - Egress

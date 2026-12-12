@@ -43,6 +43,7 @@ func TestConsole_FullEntraOIDCDiscoveryLoginCallbackAndJWKS(t *testing.T) {
 
 	// Real RS256 Mock Entra ID Provider
 	var idpURL string
+	var lastNonce string
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -64,6 +65,7 @@ func TestConsole_FullEntraOIDCDiscoveryLoginCallbackAndJWKS(t *testing.T) {
 		case "/oauth2/v2.0/authorize":
 			redir := r.URL.Query().Get("redirect_uri")
 			state := r.URL.Query().Get("state")
+			lastNonce = r.URL.Query().Get("nonce")
 			http.Redirect(w, r, redir+"?code=entra-auth-code-123&state="+url.QueryEscape(state), http.StatusFound)
 		case "/oauth2/v2.0/token":
 			_ = r.ParseForm()
@@ -77,6 +79,7 @@ func TestConsole_FullEntraOIDCDiscoveryLoginCallbackAndJWKS(t *testing.T) {
 				"aud":                "che-entra-app",
 				"sub":                "oid-alice",
 				"preferred_username": "alice@corp.internal",
+				"nonce":              lastNonce,
 				"groups":             []string{"che-admins", "local-devs"},
 				"nbf":                now - 10,
 				"exp":                now + 3600,

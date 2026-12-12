@@ -32,7 +32,7 @@ spec:
   components:
     - name: tooling
       container:
-        image: quay.io/devfile/universal-developer-image:ubi9-latest
+        image: quay.io/devfile/universal-developer-image:v9.0
         memoryLimit: 4Gi
         memoryRequest: 1Gi
         cpuLimit: "2"
@@ -79,7 +79,7 @@ spec:
   components:
     - name: tooling
       container:
-        image: quay.io/devfile/universal-developer-image:ubi9-latest
+        image: quay.io/devfile/universal-developer-image:v9.0
         memoryLimit: 4Gi
         memoryRequest: 1Gi
         cpuLimit: "2"

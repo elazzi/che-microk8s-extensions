@@ -6,9 +6,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	// MaxSSESubscribers caps concurrent SSE connections across the process to prevent memory exhaustion.
+	MaxSSESubscribers = 1024
+	// MaxSSESubscribersPerUser caps concurrent SSE tabs per authenticated user.
+	MaxSSESubscribersPerUser = 16
 )
 
 // DeltaEvent is pushed over GET /v1/events/stream (SSE) whenever workspaces, quotas,
@@ -20,19 +28,38 @@ type DeltaEvent struct {
 	Data      any       `json:"data,omitempty"`
 }
 
-// EventHub broadcasts non-blocking SSE delta events to connected Console subscribers.
-type EventHub struct {
-	mu      sync.RWMutex
-	seq     atomic.Uint64
-	clients map[uint64]chan DeltaEvent
-	nextID  uint64
+type sseSubscriber struct {
+	ch    chan DeltaEvent
+	email string
+	role  string
 }
 
-// NewEventHub constructs an SSE EventHub.
+// EventHub broadcasts non-blocking SSE delta events to connected Console subscribers.
+type EventHub struct {
+	mu             sync.RWMutex
+	seq            atomic.Uint64
+	clients        map[uint64]*sseSubscriber
+	userCounts     map[string]int
+	nextID         uint64
+	maxSubscribers int
+}
+
+// NewEventHub constructs an SSE EventHub capped at 1024 subscribers.
 func NewEventHub() *EventHub {
 	return &EventHub{
-		clients: make(map[uint64]chan DeltaEvent),
+		clients:        make(map[uint64]*sseSubscriber),
+		userCounts:     make(map[string]int),
+		maxSubscribers: MaxSSESubscribers,
 	}
+}
+
+// SetMaxSubscribers overrides the global SSE subscriber cap (useful in unit tests).
+func (h *EventHub) SetMaxSubscribers(max int) {
+	h.mu.Lock()
+	if max > 0 {
+		h.maxSubscribers = max
+	}
+	h.mu.Unlock()
 }
 
 // SubscriberCount returns the number of active SSE browser clients.
@@ -42,19 +69,73 @@ func (h *EventHub) SubscriberCount() int {
 	return len(h.clients)
 }
 
-// Publish fans out a topic delta to all subscribers without blocking slow readers.
+func extractEventOwner(data any) string {
+	if data == nil {
+		return ""
+	}
+	if m, ok := data.(map[string]string); ok {
+		if v := strings.TrimSpace(m["owner_upn"]); v != "" {
+			return v
+		}
+		if v := strings.TrimSpace(m["actor"]); v != "" {
+			return v
+		}
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return ""
+	}
+	var doc struct {
+		OwnerUPN string `json:"owner_upn"`
+		Actor    string `json:"actor"`
+		Owner    string `json:"owner"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	for _, v := range []string{doc.OwnerUPN, doc.Actor, doc.Owner} {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// Publish fans out a topic delta to all authorized subscribers without blocking slow readers.
 func (h *EventHub) Publish(topic string, data any) {
-	ev := DeltaEvent{
-		Seq:       h.seq.Add(1),
+	seq := h.seq.Add(1)
+	now := time.Now().UTC()
+	owner := extractEventOwner(data)
+
+	fullEv := DeltaEvent{
+		Seq:       seq,
 		Topic:     topic,
-		Timestamp: time.Now().UTC(),
+		Timestamp: now,
 		Data:      data,
 	}
+	redactedEv := DeltaEvent{
+		Seq:       seq,
+		Topic:     topic,
+		Timestamp: now,
+	}
+
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	for _, ch := range h.clients {
+	for _, sub := range h.clients {
+		toSend := fullEv
+		// Scope workspace and sensitive payloads when subscriber identity is present and non-admin.
+		if sub.email != "" && sub.role != "admin" {
+			if owner != "" {
+				if !strings.EqualFold(owner, sub.email) {
+					continue
+				}
+			} else {
+				// Non-user-scoped delta (e.g. quota.updated): notify refresh without leaking payload details.
+				toSend = redactedEv
+			}
+		}
 		select {
-		case ch <- ev:
+		case sub.ch <- toSend:
 		default:
 			// Slow consumer: drop delta; client refreshes on reconnect/keepalive
 		}
@@ -68,23 +149,48 @@ func (h *EventHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-store")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
+
+	email := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Email")))
+	if email == "" {
+		email = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-User")))
+	}
+	role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
 
 	ch := make(chan DeltaEvent, 32)
 	h.mu.Lock()
+	maxCap := h.maxSubscribers
+	if maxCap <= 0 {
+		maxCap = MaxSSESubscribers
+	}
+	if len(h.clients) >= maxCap || (email != "" && h.userCounts[email] >= MaxSSESubscribersPerUser) {
+		h.mu.Unlock()
+		http.Error(w, "too many SSE subscribers", http.StatusServiceUnavailable)
+		return
+	}
 	h.nextID++
 	id := h.nextID
-	h.clients[id] = ch
+	h.clients[id] = &sseSubscriber{ch: ch, email: email, role: role}
+	if email != "" {
+		h.userCounts[email]++
+	}
 	h.mu.Unlock()
 
 	defer func() {
 		h.mu.Lock()
 		delete(h.clients, id)
+		if email != "" {
+			h.userCounts[email]--
+			if h.userCounts[email] <= 0 {
+				delete(h.userCounts, email)
+			}
+		}
 		h.mu.Unlock()
 	}()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 
 	// Initial connected handshake frame
 	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"status\":\"streaming\"}\n\n")

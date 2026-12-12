@@ -2,16 +2,22 @@
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
-  name: che-policy-webhook
+  name: che-policy-webhook-mutating
   labels:
     {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Values.namespace }}/che-policy-webhook-tls
 webhooks:
   - name: mutate.policy.che.eclipse.org
     admissionReviewVersions: ["v1"]
     sideEffects: None
     failurePolicy: Fail
     timeoutSeconds: 10
+    reinvocationPolicy: IfNeeded
     clientConfig:
+      {{- if .Values.policyWebhook.caBundle }}
+      caBundle: {{ .Values.policyWebhook.caBundle | quote }}
+      {{- end }}
       service:
         name: che-policy-webhook
         namespace: {{ .Values.namespace }}
@@ -22,13 +28,57 @@ webhooks:
         apiVersions: ["v1alpha2"]
         operations: ["CREATE", "UPDATE"]
         resources: ["devworkspaces"]
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - {{ .Values.namespace }}
+  - name: mutate-pods.policy.che.eclipse.org
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    reinvocationPolicy: IfNeeded
+    clientConfig:
+      {{- if .Values.policyWebhook.caBundle }}
+      caBundle: {{ .Values.policyWebhook.caBundle | quote }}
+      {{- end }}
+      service:
+        name: che-policy-webhook
+        namespace: {{ .Values.namespace }}
+        path: /mutate
+        port: 443
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - {{ .Values.namespace }}
+            - {{ .Values.templatesNamespace }}
+            - eclipse-che
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
-  name: che-policy-webhook
+  name: che-policy-webhook-validating
   labels:
     {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Values.namespace }}/che-policy-webhook-tls
 webhooks:
   - name: validate.policy.che.eclipse.org
     admissionReviewVersions: ["v1"]
@@ -36,6 +86,9 @@ webhooks:
     failurePolicy: Fail
     timeoutSeconds: 10
     clientConfig:
+      {{- if .Values.policyWebhook.caBundle }}
+      caBundle: {{ .Values.policyWebhook.caBundle | quote }}
+      {{- end }}
       service:
         name: che-policy-webhook
         namespace: {{ .Values.namespace }}
@@ -46,3 +99,44 @@ webhooks:
         apiVersions: ["v1alpha2"]
         operations: ["CREATE", "UPDATE"]
         resources: ["devworkspaces"]
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - {{ .Values.namespace }}
+  - name: validate-pods.policy.che.eclipse.org
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      {{- if .Values.policyWebhook.caBundle }}
+      caBundle: {{ .Values.policyWebhook.caBundle | quote }}
+      {{- end }}
+      service:
+        name: che-policy-webhook
+        namespace: {{ .Values.namespace }}
+        path: /validate
+        port: 443
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - {{ .Values.namespace }}
+            - {{ .Values.templatesNamespace }}
+            - eclipse-che

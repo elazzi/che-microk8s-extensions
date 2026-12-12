@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+var validStoreKeyRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 type versionedEnvelope struct {
 	Revision  uint64          `json:"revision"`
@@ -37,7 +40,7 @@ type FileStore struct {
 func NewFileStore(stateDir string) (*FileStore, error) {
 	clean := strings.TrimSpace(stateDir)
 	if clean != "" {
-		if err := os.MkdirAll(filepath.Join(clean, "kv"), 0o750); err != nil {
+		if err := os.MkdirAll(filepath.Join(clean, "kv"), 0o700); err != nil {
 			return nil, fmt.Errorf("init filestore dir %q: %w", clean, err)
 		}
 	}
@@ -50,18 +53,29 @@ func NewFileStore(stateDir string) (*FileStore, error) {
 
 func (f *FileStore) Mode() string { return "file" }
 
-func (f *FileStore) kvPath(key string) string {
-	safe := strings.ReplaceAll(strings.TrimSpace(key), "/", "_")
-	return filepath.Join(f.dir, "kv", safe+".json")
+func validateStoreKey(key string) (string, error) {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || !validStoreKeyRe.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid store key %q (must match ^[a-zA-Z0-9._-]+$)", key)
+	}
+	return trimmed, nil
+}
+
+func (f *FileStore) kvPath(cleanKey string) string {
+	return filepath.Join(f.dir, "kv", cleanKey+".json")
 }
 
 func (f *FileStore) LoadVersionedJSON(key string, dst any) (uint64, bool, error) {
+	cleanKey, err := validateStoreKey(key)
+	if err != nil {
+		return 0, false, err
+	}
 	f.mu.RLock()
-	env, ok := f.mem[key]
+	env, ok := f.mem[cleanKey]
 	f.mu.RUnlock()
 
 	if !ok && f.dir != "" {
-		raw, err := os.ReadFile(f.kvPath(key))
+		raw, err := os.ReadFile(f.kvPath(cleanKey))
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return 0, false, nil
@@ -72,7 +86,7 @@ func (f *FileStore) LoadVersionedJSON(key string, dst any) (uint64, bool, error)
 			return 0, false, err
 		}
 		f.mu.Lock()
-		f.mem[key] = env
+		f.mem[cleanKey] = env
 		f.mu.Unlock()
 		ok = true
 	}
@@ -93,32 +107,40 @@ func (f *FileStore) LoadJSON(key string, dst any) (bool, error) {
 }
 
 func (f *FileStore) SaveJSON(key string, val any) error {
+	cleanKey, err := validateStoreKey(key)
+	if err != nil {
+		return err
+	}
 	raw, err := json.Marshal(val)
 	if err != nil {
 		return err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	cur := f.mem[key]
+	cur := f.mem[cleanKey]
 	next := versionedEnvelope{
 		Revision:  cur.Revision + 1,
 		UpdatedAt: time.Now().UTC(),
 		Payload:   raw,
 	}
-	f.mem[key] = next
-	return f.writeDiskLocked(key, next)
+	f.mem[cleanKey] = next
+	return f.writeDiskLocked(cleanKey, next)
 }
 
 func (f *FileStore) CompareAndSwapJSON(key string, expectedRev uint64, val any) (uint64, error) {
+	cleanKey, err := validateStoreKey(key)
+	if err != nil {
+		return 0, err
+	}
 	raw, err := json.Marshal(val)
 	if err != nil {
 		return 0, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	cur, ok := f.mem[key]
+	cur, ok := f.mem[cleanKey]
 	if !ok && f.dir != "" {
-		if diskRaw, err := os.ReadFile(f.kvPath(key)); err == nil {
+		if diskRaw, err := os.ReadFile(f.kvPath(cleanKey)); err == nil {
 			_ = json.Unmarshal(diskRaw, &cur)
 		}
 	}
@@ -130,14 +152,14 @@ func (f *FileStore) CompareAndSwapJSON(key string, expectedRev uint64, val any) 
 		UpdatedAt: time.Now().UTC(),
 		Payload:   raw,
 	}
-	f.mem[key] = next
-	if err := f.writeDiskLocked(key, next); err != nil {
+	f.mem[cleanKey] = next
+	if err := f.writeDiskLocked(cleanKey, next); err != nil {
 		return cur.Revision, err
 	}
 	return next.Revision, nil
 }
 
-func (f *FileStore) writeDiskLocked(key string, env versionedEnvelope) error {
+func (f *FileStore) writeDiskLocked(cleanKey string, env versionedEnvelope) error {
 	if f.dir == "" {
 		return nil
 	}
@@ -145,9 +167,9 @@ func (f *FileStore) writeDiskLocked(key string, env versionedEnvelope) error {
 	if err != nil {
 		return err
 	}
-	p := f.kvPath(key)
+	p := f.kvPath(cleanKey)
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o640); err != nil {
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, p)

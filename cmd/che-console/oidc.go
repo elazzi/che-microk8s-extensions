@@ -5,6 +5,7 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -21,10 +22,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/elazzi/che-microk8s-extensions/pkg/netguard"
 	"github.com/elazzi/che-microk8s-extensions/pkg/sshca"
 )
 
-const oidcStateCookieName = "che_oidc_state"
+const (
+	oidcStateCookieName = "che_oidc_state"
+	maxOIDCRespBytes    = 256 << 10 // 256 KiB
+)
 
 // OIDCConfig holds hot-reloadable Microsoft Entra ID OIDC settings managed via Admin UI.
 type OIDCConfig struct {
@@ -153,7 +158,7 @@ func (a *authConfig) persistOIDCLocked() error {
 	_, _ = rand.Read(nonce)
 	sealed := gcm.Seal(nonce, nonce, plain, nil)
 	if dir := filepath.Dir(a.OIDCFile); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o750)
+		_ = os.MkdirAll(dir, 0o700)
 	}
 	tmp := a.OIDCFile + ".tmp"
 	if err := os.WriteFile(tmp, sealed, 0o600); err != nil {
@@ -162,35 +167,83 @@ func (a *authConfig) persistOIDCLocked() error {
 	return os.Rename(tmp, a.OIDCFile)
 }
 
-func fetchOIDCDiscovery(client *http.Client, issuerURL string) (*oidcDiscoveryDoc, error) {
+func validateOIDCEndpointScheme(rawURL string, allowHTTP bool) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid OIDC endpoint URL %q", rawURL)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if allowHTTP && u.Scheme == "http" {
+		return nil
+	}
+	return fmt.Errorf("OIDC URL %q must use https://", rawURL)
+}
+
+func fetchOIDCDiscovery(client *http.Client, issuerURL string, allowHTTP bool) (*oidcDiscoveryDoc, error) {
 	base := strings.TrimRight(strings.TrimSpace(issuerURL), "/")
 	if base == "" {
 		return nil, errors.New("issuer_url is required")
 	}
+	if err := validateOIDCEndpointScheme(base, allowHTTP); err != nil {
+		return nil, err
+	}
 	discURL := base + "/.well-known/openid-configuration"
 	resp, err := client.Get(discURL)
 	if err != nil {
-		return nil, fmt.Errorf("fetch %s: %w", discURL, err)
+		return nil, fmt.Errorf("OIDC discovery request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return nil, fmt.Errorf("discovery HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return nil, fmt.Errorf("OIDC discovery endpoint returned HTTP %d", resp.StatusCode)
 	}
 	var doc oidcDiscoveryDoc
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
-		return nil, fmt.Errorf("decode discovery doc: %w", err)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOIDCRespBytes)).Decode(&doc); err != nil {
+		return nil, errors.New("invalid OIDC discovery JSON document")
+	}
+	if strings.TrimRight(strings.TrimSpace(doc.Issuer), "/") != base {
+		return nil, fmt.Errorf("OIDC discovery issuer mismatch: got %q, expected %q", doc.Issuer, base)
 	}
 	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
 		return nil, errors.New("discovery document missing required endpoints (authorization_endpoint, token_endpoint, jwks_uri)")
 	}
+	for _, ep := range []string{doc.AuthorizationEndpoint, doc.TokenEndpoint, doc.JWKSURI} {
+		if err := validateOIDCEndpointScheme(ep, allowHTTP); err != nil {
+			return nil, err
+		}
+	}
 	return &doc, nil
+}
+
+func (a *authConfig) signOIDCStateCookie(state, codeVerifier, nonce string) string {
+	payload := state + "." + codeVerifier + "." + nonce
+	mac := hmac.New(sha256.New, a.SigningSecret)
+	_, _ = mac.Write([]byte(payload))
+	return payload + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (a *authConfig) parseOIDCStateCookie(val string) (state, codeVerifier, nonce string, ok bool) {
+	parts := strings.Split(strings.TrimSpace(val), ".")
+	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
+		return "", "", "", false
+	}
+	payload := parts[0] + "." + parts[1] + "." + parts[2]
+	mac := hmac.New(sha256.New, a.SigningSecret)
+	_, _ = mac.Write([]byte(payload))
+	expected := hex.EncodeToString(mac.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(parts[3]), []byte(expected)) != 1 {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
 }
 
 func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 	httpClient := a.HTTPClient
+	allowHTTPForTest := a.HTTPClient != nil || a.AllowLoopbackOIDC
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		httpClient = netguard.NewSafeHTTPClient(10*time.Second, a.AllowLoopbackOIDC)
 	}
 
 	// Admin-only OIDC configuration CRUD (never returns plaintext client_secret)
@@ -222,10 +275,17 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 				"admin_group":       cfg.AdminGroup,
 			})
 		case http.MethodPut, http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
 			var cfg OIDCConfig
 			if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
+			}
+			if iss := strings.TrimSpace(cfg.IssuerURL); iss != "" {
+				if err := validateOIDCEndpointScheme(iss, allowHTTPForTest); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
 			}
 			if err := a.setOIDC(cfg); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -237,7 +297,7 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		}
 	})
 
-	// Admin-only live OIDC Discovery + JWKS connectivity test
+	// Admin-only live OIDC Discovery + JWKS connectivity test (SSRF-guarded, no raw body leak)
 	mux.HandleFunc("/admin/oidc/test", func(w http.ResponseWriter, r *http.Request) {
 		u, ok := a.currentUser(r)
 		if !ok {
@@ -252,6 +312,7 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
 		var body struct {
 			IssuerURL string `json:"issuer_url"`
 		}
@@ -260,22 +321,27 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		if issuer == "" {
 			issuer = a.getOIDC().IssuerURL
 		}
-		doc, err := fetchOIDCDiscovery(httpClient, issuer)
+		doc, err := fetchOIDCDiscovery(httpClient, issuer, allowHTTPForTest)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
 		jwksResp, err := httpClient.Get(doc.JWKSURI)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("fetch JWKS %s: %v", doc.JWKSURI, err), http.StatusBadGateway)
+			http.Error(w, "failed to reach JWKS endpoint", http.StatusBadGateway)
 			return
 		}
 		defer jwksResp.Body.Close()
+		if jwksResp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(jwksResp.Body, 4<<10))
+			http.Error(w, fmt.Sprintf("JWKS endpoint returned HTTP %d", jwksResp.StatusCode), http.StatusBadGateway)
+			return
+		}
 		var jwks struct {
 			Keys []map[string]any `json:"keys"`
 		}
-		if err := json.NewDecoder(jwksResp.Body).Decode(&jwks); err != nil {
-			http.Error(w, fmt.Sprintf("decode JWKS: %v", err), http.StatusBadGateway)
+		if err := json.NewDecoder(io.LimitReader(jwksResp.Body, maxOIDCRespBytes)).Decode(&jwks); err != nil {
+			http.Error(w, "invalid JWKS JSON document", http.StatusBadGateway)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -289,14 +355,14 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		})
 	})
 
-	// Initiate Entra ID OIDC Authorization Code redirect with CSRF state cookie
+	// Initiate Entra ID OIDC Authorization Code redirect with HMAC-signed CSRF state, PKCE S256 & nonce
 	mux.HandleFunc("/auth/oidc/login", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.getOIDC()
 		if !cfg.Enabled || cfg.IssuerURL == "" || cfg.ClientID == "" {
 			http.Error(w, "Microsoft Entra ID OIDC is not enabled or configured", http.StatusBadRequest)
 			return
 		}
-		doc, err := fetchOIDCDiscovery(httpClient, cfg.IssuerURL)
+		doc, err := fetchOIDCDiscovery(httpClient, cfg.IssuerURL, allowHTTPForTest)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("OIDC discovery failed: %v", err), http.StatusBadGateway)
 			return
@@ -304,6 +370,10 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		stateBytes := make([]byte, 16)
 		_, _ = rand.Read(stateBytes)
 		state := hex.EncodeToString(stateBytes)
+
+		nonceBytes := make([]byte, 16)
+		_, _ = rand.Read(nonceBytes)
+		nonce := hex.EncodeToString(nonceBytes)
 
 		// RFC 7636 PKCE (S256) code_verifier + code_challenge
 		verifierBytes := make([]byte, 32)
@@ -314,20 +384,21 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 
 		http.SetCookie(w, &http.Cookie{
 			Name:     oidcStateCookieName,
-			Value:    state + "." + codeVerifier,
+			Value:    a.signOIDCStateCookie(state, codeVerifier, nonce),
 			Path:     "/",
 			HttpOnly: true,
-			Secure:   isHTTPS(r),
+			Secure:   a.isHTTPS(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   600,
 		})
-		redirectURI := cfg.RedirectURI
+		redirectURI := strings.TrimSpace(cfg.RedirectURI)
 		if redirectURI == "" {
-			scheme := "http"
-			if isHTTPS(r) {
-				scheme = "https"
+			baseURL, err := a.resolvePublicBaseURL(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
 			}
-			redirectURI = fmt.Sprintf("%s://%s/auth/oidc/callback", scheme, r.Host)
+			redirectURI = baseURL + "/auth/oidc/callback"
 		}
 		q := url.Values{}
 		q.Set("client_id", cfg.ClientID)
@@ -335,12 +406,13 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		q.Set("scope", cfg.Scopes)
 		q.Set("redirect_uri", redirectURI)
 		q.Set("state", state)
+		q.Set("nonce", nonce)
 		q.Set("code_challenge", codeChallenge)
 		q.Set("code_challenge_method", "S256")
 		http.Redirect(w, r, doc.AuthorizationEndpoint+"?"+q.Encode(), http.StatusFound)
 	})
 
-	// Complete Entra ID OIDC Authorization Code callback: verify state, exchange code + PKCE verifier, verify RS256 id_token via JWKS!
+	// Complete Entra ID OIDC Authorization Code callback: verify state, PKCE, RS256 JWKS, nonce & SCIM revocation!
 	mux.HandleFunc("/auth/oidc/callback", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.getOIDC()
 		if !cfg.Enabled || cfg.IssuerURL == "" || cfg.ClientID == "" {
@@ -349,34 +421,42 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		}
 		stateCookie, err := r.Cookie(oidcStateCookieName)
 		gotState := r.URL.Query().Get("state")
-		cookieState, codeVerifier := "", ""
+		cookieState, codeVerifier, expectedNonce, validCookie := "", "", "", false
 		if err == nil {
-			cookieState, codeVerifier, _ = strings.Cut(stateCookie.Value, ".")
+			cookieState, codeVerifier, expectedNonce, validCookie = a.parseOIDCStateCookie(stateCookie.Value)
 		}
-		if err != nil || gotState == "" || cookieState == "" || subtle.ConstantTimeCompare([]byte(cookieState), []byte(gotState)) != 1 {
+		if !validCookie || gotState == "" || subtle.ConstantTimeCompare([]byte(cookieState), []byte(gotState)) != 1 {
 			http.Error(w, "invalid OIDC state parameter (CSRF check failed)", http.StatusBadRequest)
 			return
 		}
-		// Clear state cookie
-		http.SetCookie(w, &http.Cookie{Name: oidcStateCookieName, Value: "", Path: "/", HttpOnly: true, Secure: isHTTPS(r), MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{
+			Name:     oidcStateCookieName,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   a.isHTTPS(r),
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+		})
 
 		code := strings.TrimSpace(r.URL.Query().Get("code"))
 		if code == "" {
 			http.Error(w, "missing authorization code", http.StatusBadRequest)
 			return
 		}
-		doc, err := fetchOIDCDiscovery(httpClient, cfg.IssuerURL)
+		doc, err := fetchOIDCDiscovery(httpClient, cfg.IssuerURL, allowHTTPForTest)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("OIDC discovery failed: %v", err), http.StatusBadGateway)
+			http.Error(w, "OIDC discovery failed", http.StatusBadGateway)
 			return
 		}
-		redirectURI := cfg.RedirectURI
+		redirectURI := strings.TrimSpace(cfg.RedirectURI)
 		if redirectURI == "" {
-			scheme := "http"
-			if isHTTPS(r) {
-				scheme = "https"
+			baseURL, err := a.resolvePublicBaseURL(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
 			}
-			redirectURI = fmt.Sprintf("%s://%s/auth/oidc/callback", scheme, r.Host)
+			redirectURI = baseURL + "/auth/oidc/callback"
 		}
 
 		form := url.Values{}
@@ -393,17 +473,20 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 
 		tokResp, err := httpClient.PostForm(doc.TokenEndpoint, form)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("token exchange failed: %v", err), http.StatusBadGateway)
+			http.Error(w, "OIDC token exchange failed", http.StatusBadGateway)
 			return
 		}
 		defer tokResp.Body.Close()
 		var tokDoc struct {
 			IDToken string `json:"id_token"`
 			Error   string `json:"error"`
-			Desc    string `json:"error_description"`
 		}
-		if err := json.NewDecoder(tokResp.Body).Decode(&tokDoc); err != nil || tokResp.StatusCode != http.StatusOK || tokDoc.IDToken == "" {
-			http.Error(w, fmt.Sprintf("token exchange rejected (%s): %s", tokDoc.Error, tokDoc.Desc), http.StatusUnauthorized)
+		if err := json.NewDecoder(io.LimitReader(tokResp.Body, maxOIDCRespBytes)).Decode(&tokDoc); err != nil || tokResp.StatusCode != http.StatusOK || tokDoc.IDToken == "" {
+			errCode := strings.TrimSpace(tokDoc.Error)
+			if errCode == "" || len(errCode) > 64 {
+				errCode = "invalid_grant"
+			}
+			http.Error(w, fmt.Sprintf("OIDC token exchange rejected (%s)", errCode), http.StatusUnauthorized)
 			return
 		}
 
@@ -414,7 +497,7 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 			HTTPClient: httpClient,
 		})
 		if err != nil {
-			http.Error(w, fmt.Sprintf("init OIDC verifier: %v", err), http.StatusInternalServerError)
+			http.Error(w, "OIDC verifier initialization failed", http.StatusInternalServerError)
 			return
 		}
 		claims, err := verifier.Verify(r.Context(), tokDoc.IDToken)
@@ -422,8 +505,16 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 			http.Error(w, fmt.Sprintf("id_token verification failed: %v", err), http.StatusUnauthorized)
 			return
 		}
+		if expectedNonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
+			http.Error(w, "invalid or missing OIDC id_token nonce", http.StatusUnauthorized)
+			return
+		}
 
 		email := claims.Principal()
+		if a.isUserRevoked(email) {
+			http.Error(w, "user account is deactivated or revoked", http.StatusForbidden)
+			return
+		}
 		a.syncGroupsWithLifecycle(email, "oidc", claims.Groups)
 		tok := a.signSession(sessionUser{
 			Email:  email,
@@ -436,7 +527,7 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 			Value:    tok,
 			Path:     "/",
 			HttpOnly: true,
-			Secure:   isHTTPS(r),
+			Secure:   a.isHTTPS(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   8 * 3600,
 		})

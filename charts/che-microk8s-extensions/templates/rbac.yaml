@@ -4,6 +4,8 @@ kind: Namespace
 metadata:
   name: {{ .Values.namespace }}
   labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
     {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
 ---
 apiVersion: v1
@@ -11,9 +13,23 @@ kind: Namespace
 metadata:
   name: {{ .Values.templatesNamespace }}
   labels:
+    pod-security.kubernetes.io/enforce: restricted
+    templates.che.eclipse.org/catalog: "true"
     {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
 ---
-{{- range $name := list "che-policy-webhook" "che-ssh-ca" "che-copilot-egress-proxy" "che-lifecycle-controller" "che-pod-sync" }}
+{{- range $name := list "che-policy-webhook" "che-ssh-ca" "che-copilot-egress-proxy" "che-ssh-relay" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Values.namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    {{- include "che-microk8s-extensions.labels" $ | nindent 4 }}
+automountServiceAccountToken: false
+---
+{{- end }}
+{{- range $name := list "che-lifecycle-controller" "che-pod-sync" }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -27,6 +43,20 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
+  name: che-workspace-manager
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims", "resourcequotas"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
   name: che-lifecycle-controller
   labels:
     {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
@@ -35,8 +65,24 @@ rules:
     resources: ["devworkspaces"]
     verbs: ["get", "list", "watch", "patch"]
   - apiGroups: [""]
-    resources: ["namespaces", "resourcequotas", "persistentvolumeclaims", "pods"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims", "resourcequotas"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "create", "update", "patch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["che-workspace-manager"]
+    verbs: ["bind"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -53,6 +99,42 @@ subjects:
     name: che-lifecycle-controller
     namespace: {{ .Values.namespace }}
 ---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: che-deny-lifecycle-reserved-namespaces
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["", "rbac.authorization.k8s.io", "snapshot.storage.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "PATCH", "DELETE"]
+        resources: ["pods", "persistentvolumeclaims", "resourcequotas", "rolebindings", "volumesnapshots"]
+        scope: Namespaced
+  validations:
+    - expression: >-
+        request.userInfo.username != 'system:serviceaccount:{{ .Values.namespace }}:che-lifecycle-controller' ||
+        (
+          request.namespace.endsWith('-che') &&
+          !request.namespace.startsWith('kube-') &&
+          !(request.namespace in ['default', '{{ .Values.namespace }}', '{{ .Values.templatesNamespace }}', 'eclipse-che'])
+        )
+      message: "che-lifecycle-controller may only manage resources inside isolated <user>-che workspace namespaces."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: che-deny-lifecycle-reserved-namespaces
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+spec:
+  policyName: che-deny-lifecycle-reserved-namespaces
+  validationActions:
+    - Deny
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -66,9 +148,6 @@ rules:
   - apiGroups: ["workspace.devfile.io"]
     resources: ["devworkspaces"]
     verbs: ["get", "list", "patch"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "create", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -80,6 +159,35 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: che-pod-sync
+subjects:
+  - kind: ServiceAccount
+    name: che-pod-sync
+    namespace: {{ .Values.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: che-pod-sync-dns
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .Values.podSync.coreDNSConfigMap | quote }}]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: che-pod-sync-dns
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: che-pod-sync-dns
 subjects:
   - kind: ServiceAccount
     name: che-pod-sync

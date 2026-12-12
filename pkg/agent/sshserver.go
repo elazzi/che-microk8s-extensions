@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,8 +27,14 @@ import (
 )
 
 const (
-	defaultSSHListenAddr = "0.0.0.0:2222"
-	defaultDialTimeout   = 10 * time.Second
+	defaultSSHListenAddr    = "0.0.0.0:2222"
+	defaultDialTimeout      = 10 * time.Second
+	defaultHandshakeTimeout = 15 * time.Second
+)
+
+var (
+	agentIMDSv4Prefix = netip.MustParsePrefix("169.254.0.0/16")
+	agentIMDSv6Prefix = netip.MustParsePrefix("fd00:ec2::254/128")
 )
 
 // SSHServerConfig configures the embedded RFC 4251-4254 OpenSSH server in che-agent.
@@ -54,28 +61,44 @@ type SSHServerConfig struct {
 	Clock func() time.Time
 	// DialTimeout is the TCP dial timeout for direct-tcpip port forwarding.
 	DialTimeout time.Duration
+	// HandshakeTimeout caps pre-auth SSH handshake duration (defaults to 15s).
+	HandshakeTimeout time.Duration
+	// AllowNonLoopbackForward permits direct-tcpip port-forwarding to non-loopback hosts (default false; Cloud IMDS/link-local is always blocked).
+	AllowNonLoopbackForward bool
 	// Logger receives operational logs.
 	Logger *log.Logger
 }
 
 // SSHServer implements a zero-trust, certificate-authenticated OpenSSH server.
 type SSHServer struct {
-	listenAddr      string
-	caPubKeyBytes   []byte
-	ownerUPN        string
-	adminPrincipals []string
-	sshConfig       *ssh.ServerConfig
-	defaultShell    string
-	workDir         string
-	tracker         *ActivityTracker
-	clock           func() time.Time
-	dialTimeout     time.Duration
-	logger          *log.Logger
+	listenAddr              string
+	caPubKeyBytes           []byte
+	ownerUPN                string
+	adminPrincipals         []string
+	hostPublicKey           ssh.PublicKey
+	sshConfig               *ssh.ServerConfig
+	defaultShell            string
+	workDir                 string
+	tracker                 *ActivityTracker
+	clock                   func() time.Time
+	dialTimeout             time.Duration
+	handshakeTimeout        time.Duration
+	allowNonLoopbackForward bool
+	logger                  *log.Logger
 
 	mu       sync.Mutex
 	listener net.Listener
 	closed   bool
 	wg       sync.WaitGroup
+}
+
+type principalConnMetadata struct {
+	ssh.ConnMetadata
+	principal string
+}
+
+func (p principalConnMetadata) User() string {
+	return p.principal
 }
 
 // NewSSHServer initializes an SSHServer enforcing OpenSSH User Certificate authentication.
@@ -130,6 +153,11 @@ func NewSSHServer(cfg SSHServerConfig) (*SSHServer, error) {
 		dialTimeout = defaultDialTimeout
 	}
 
+	handshakeTimeout := cfg.HandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = defaultHandshakeTimeout
+	}
+
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.Default()
@@ -144,16 +172,19 @@ func NewSSHServer(cfg SSHServerConfig) (*SSHServer, error) {
 	}
 
 	s := &SSHServer{
-		listenAddr:      listenAddr,
-		caPubKeyBytes:   cfg.CAPublicKey.Marshal(),
-		ownerUPN:        ownerUPN,
-		adminPrincipals: admins,
-		defaultShell:    shellPath,
-		workDir:         workDir,
-		tracker:         cfg.Tracker,
-		clock:           clockFn,
-		dialTimeout:     dialTimeout,
-		logger:          logger,
+		listenAddr:              listenAddr,
+		caPubKeyBytes:           cfg.CAPublicKey.Marshal(),
+		ownerUPN:                ownerUPN,
+		adminPrincipals:         admins,
+		hostPublicKey:           hostSigner.PublicKey(),
+		defaultShell:            shellPath,
+		workDir:                 workDir,
+		tracker:                 cfg.Tracker,
+		clock:                   clockFn,
+		dialTimeout:             dialTimeout,
+		handshakeTimeout:        handshakeTimeout,
+		allowNonLoopbackForward: cfg.AllowNonLoopbackForward,
+		logger:                  logger,
 	}
 
 	serverCfg := &ssh.ServerConfig{
@@ -166,8 +197,14 @@ func NewSSHServer(cfg SSHServerConfig) (*SSHServer, error) {
 	return s, nil
 }
 
+// HostPublicKey returns the server's active SSH host public key (or host certificate).
+func (s *SSHServer) HostPublicKey() ssh.PublicKey {
+	return s.hostPublicKey
+}
+
 // authenticatePublicKey strictly enforces CA-signed OpenSSH user certificates belonging to
-// the workspace owner (or an explicitly configured break-glass admin principal).
+// the workspace owner (or an explicitly configured break-glass admin principal), including
+// CriticalOptions["source-address"] verification via ssh.CertChecker.Authenticate.
 func (s *SSHServer) authenticatePublicKey(conn ssh.ConnMetadata, pubKey ssh.PublicKey) (*ssh.Permissions, error) {
 	cert, ok := pubKey.(*ssh.Certificate)
 	if !ok {
@@ -175,6 +212,7 @@ func (s *SSHServer) authenticatePublicKey(conn ssh.ConnMetadata, pubKey ssh.Publ
 	}
 
 	checker := &ssh.CertChecker{
+		SupportedCriticalOptions: []string{"force-command"},
 		IsUserAuthority: func(auth ssh.PublicKey) bool {
 			return auth != nil && bytes.Equal(auth.Marshal(), s.caPubKeyBytes)
 		},
@@ -182,13 +220,14 @@ func (s *SSHServer) authenticatePublicKey(conn ssh.ConnMetadata, pubKey ssh.Publ
 	}
 
 	matchedPrincipal := ""
-	ownerErr := checker.CheckCert(s.ownerUPN, cert)
+	authPerms, ownerErr := checker.Authenticate(principalConnMetadata{ConnMetadata: conn, principal: s.ownerUPN}, cert)
 	if ownerErr == nil {
 		matchedPrincipal = s.ownerUPN
 	} else {
 		for _, adminPrincipal := range s.adminPrincipals {
-			if err := checker.CheckCert(adminPrincipal, cert); err == nil {
+			if p, err := checker.Authenticate(principalConnMetadata{ConnMetadata: conn, principal: adminPrincipal}, cert); err == nil {
 				matchedPrincipal = adminPrincipal
+				authPerms = p
 				break
 			}
 		}
@@ -203,6 +242,14 @@ func (s *SSHServer) authenticatePublicKey(conn ssh.ConnMetadata, pubKey ssh.Publ
 	perms := &ssh.Permissions{
 		CriticalOptions: make(map[string]string, len(cert.CriticalOptions)),
 		Extensions:      make(map[string]string, len(cert.Extensions)+2),
+	}
+	if authPerms != nil {
+		for k, v := range authPerms.CriticalOptions {
+			perms.CriticalOptions[k] = v
+		}
+		for k, v := range authPerms.Extensions {
+			perms.Extensions[k] = v
+		}
 	}
 	for k, v := range cert.CriticalOptions {
 		perms.CriticalOptions[k] = v
@@ -308,10 +355,13 @@ func (s *SSHServer) handleConn(parentCtx context.Context, rawConn net.Conn) {
 		_ = tc.SetKeepAlivePeriod(15 * time.Second)
 	}
 
+	// Enforce strict pre-authentication handshake deadline (15s default) to block slowloris / socket-exhaustion DoS.
+	_ = rawConn.SetDeadline(time.Now().Add(s.handshakeTimeout))
 	sshConn, chans, reqs, err := ssh.NewServerConn(rawConn, s.sshConfig)
 	if err != nil {
 		return
 	}
+	_ = rawConn.SetDeadline(time.Time{})
 	defer sshConn.Close()
 
 	connCtx, cancel := context.WithCancel(parentCtx)
@@ -377,6 +427,14 @@ type exitStatusPayload struct {
 	Status uint32
 }
 
+func forcedCommandFromPerms(perms *ssh.Permissions) (string, bool) {
+	if perms == nil || len(perms.CriticalOptions) == 0 {
+		return "", false
+	}
+	cmd, exists := perms.CriticalOptions["force-command"]
+	return strings.TrimSpace(cmd), exists
+}
+
 func (s *SSHServer) handleSessionChannel(ctx context.Context, sshConn *ssh.ServerConn, newChan ssh.NewChannel) {
 	ch, requests, err := newChan.Accept()
 	if err != nil {
@@ -385,12 +443,13 @@ func (s *SSHServer) handleSessionChannel(ctx context.Context, sshConn *ssh.Serve
 	defer ch.Close()
 
 	sessionEnv := make(map[string]string)
+	forcedCmd, hasForcedCmd := forcedCommandFromPerms(sshConn.Permissions)
 
 	for req := range requests {
 		switch req.Type {
 		case "env":
 			var ep envPayload
-			if err := ssh.Unmarshal(req.Payload, &ep); err == nil && isSafeEnvName(ep.Name) {
+			if err := ssh.Unmarshal(req.Payload, &ep); err == nil && isAllowedSSHEnv(ep.Name, ep.Value) {
 				sessionEnv[ep.Name] = ep.Value
 				if req.WantReply {
 					_ = req.Reply(true, nil)
@@ -423,14 +482,38 @@ func (s *SSHServer) handleSessionChannel(ctx context.Context, sshConn *ssh.Serve
 				}
 				return
 			}
+			cmdToRun := ep.Command
+			if hasForcedCmd {
+				if forcedCmd == "" {
+					if req.WantReply {
+						_ = req.Reply(false, nil)
+					}
+					return
+				}
+				cmdToRun = forcedCmd
+			}
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
-			exitCode := s.runCommand(ctx, ch, SourceSSHExec, sessionEnv, s.defaultShell, "-c", ep.Command)
+			exitCode := s.runCommand(ctx, ch, SourceSSHExec, sessionEnv, s.defaultShell, "-c", cmdToRun)
 			sendExitStatus(ch, exitCode)
 			return
 
 		case "shell":
+			if hasForcedCmd {
+				if forcedCmd == "" {
+					if req.WantReply {
+						_ = req.Reply(false, nil)
+					}
+					return
+				}
+				if req.WantReply {
+					_ = req.Reply(true, nil)
+				}
+				exitCode := s.runCommand(ctx, ch, SourceSSHExec, sessionEnv, s.defaultShell, "-c", forcedCmd)
+				sendExitStatus(ch, exitCode)
+				return
+			}
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
@@ -447,6 +530,12 @@ func (s *SSHServer) handleSessionChannel(ctx context.Context, sshConn *ssh.Serve
 				return
 			}
 			if sp.Name == "sftp" {
+				if hasForcedCmd && forcedCmd != "internal-sftp" && !strings.HasSuffix(forcedCmd, "/sftp-server") {
+					if req.WantReply {
+						_ = req.Reply(false, nil)
+					}
+					return
+				}
 				if sftpBin := findSFTPServer(); sftpBin != "" {
 					if req.WantReply {
 						_ = req.Reply(true, nil)
@@ -535,6 +624,46 @@ type directTCPIPRequest struct {
 	OrigPort uint32
 }
 
+func resolveDirectTCPIPTarget(ctx context.Context, destAddr string, allowNonLoopback bool, timeout time.Duration) (string, error) {
+	host := strings.TrimSpace(destAddr)
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if host == "" {
+		return "", errors.New("empty direct-tcpip destination")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return "127.0.0.1", nil
+	}
+	checkIP := func(addr netip.Addr) (string, error) {
+		u := addr.Unmap()
+		if !u.IsValid() || u.IsUnspecified() || u.IsMulticast() || u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() ||
+			agentIMDSv4Prefix.Contains(u) || agentIMDSv6Prefix.Contains(u) {
+			return "", fmt.Errorf("direct-tcpip target %q is blocked (IMDS/link-local/multicast/unspecified forbidden)", u.String())
+		}
+		if !allowNonLoopback && !u.IsLoopback() {
+			return "", fmt.Errorf("direct-tcpip target %q denied: only loopback (127.0.0.1/::1/localhost) forwarding is permitted", u.String())
+		}
+		return u.String(), nil
+	}
+	if parsed, err := netip.ParseAddr(host); err == nil {
+		return checkIP(parsed)
+	}
+	if !allowNonLoopback {
+		return "", fmt.Errorf("direct-tcpip hostname %q denied: only loopback (127.0.0.1/::1/localhost) forwarding is permitted", host)
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(rctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return "", fmt.Errorf("resolve direct-tcpip target %q failed", host)
+	}
+	for _, ip := range ips {
+		if _, err := checkIP(ip); err != nil {
+			return "", err
+		}
+	}
+	return ips[0].Unmap().String(), nil
+}
+
 func (s *SSHServer) handleDirectTCPIPChannel(ctx context.Context, sshConn *ssh.ServerConn, newChan ssh.NewChannel) {
 	if !hasCertExtension(sshConn.Permissions, "permit-port-forwarding") {
 		_ = newChan.Reject(ssh.Prohibited, "port forwarding not permitted by SSH certificate")
@@ -551,7 +680,13 @@ func (s *SSHServer) handleDirectTCPIPChannel(ctx context.Context, sshConn *ssh.S
 		return
 	}
 
-	target := net.JoinHostPort(req.DestAddr, strconv.Itoa(int(req.DestPort)))
+	validatedIP, err := resolveDirectTCPIPTarget(ctx, req.DestAddr, s.allowNonLoopbackForward, s.dialTimeout)
+	if err != nil {
+		_ = newChan.Reject(ssh.Prohibited, err.Error())
+		return
+	}
+
+	target := net.JoinHostPort(validatedIP, strconv.Itoa(int(req.DestPort)))
 	dialer := &net.Dialer{Timeout: s.dialTimeout}
 	dstConn, err := dialer.DialContext(ctx, "tcp", target)
 	if err != nil {
@@ -608,26 +743,29 @@ func sendExitStatus(ch ssh.Channel, code uint32) {
 	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&exitStatusPayload{Status: code}))
 }
 
-func isSafeEnvName(name string) bool {
-	if name == "" {
+// isAllowedSSHEnv restricts client-supplied SSH `env` requests strictly to safe
+// locale/terminal variables (`TERM`, `COLORTERM`, `LANG`, `LC_*`), preventing
+// override of `PATH`, `BASH_ENV`, `HTTP_PROXY`/`NO_PROXY`, or injection of BYO AI keys.
+func isAllowedSSHEnv(name, value string) bool {
+	if name == "" || len(name) > 64 || len(value) > 256 {
 		return false
 	}
-	// Block dangerous dynamic linker injection variables.
-	upper := strings.ToUpper(name)
-	if strings.HasPrefix(upper, "LD_") || strings.HasPrefix(upper, "DYLD_") {
+	if strings.ContainsAny(value, "\x00\r\n") {
 		return false
 	}
-	for i, r := range name {
-		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
-		isDigit := r >= '0' && r <= '9'
-		if i == 0 && !isLetter {
-			return false
+	switch {
+	case name == "TERM", name == "COLORTERM", name == "LANG":
+		return true
+	case strings.HasPrefix(name, "LC_") && len(name) > 3:
+		for _, r := range name[3:] {
+			if !((r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+				return false
+			}
 		}
-		if !isLetter && !isDigit {
-			return false
-		}
+		return true
+	default:
+		return false
 	}
-	return true
 }
 
 func mergeEnv(base []string, extra map[string]string) []string {

@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	SchemaUser        = "urn:ietf:params:scim:schemas:core:2.0:User"
-	SchemaGroup       = "urn:ietf:params:scim:schemas:core:2.0:Group"
-	SchemaList        = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
-	SchemaPatchOp     = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+	SchemaUser    = "urn:ietf:params:scim:schemas:core:2.0:User"
+	SchemaGroup   = "urn:ietf:params:scim:schemas:core:2.0:Group"
+	SchemaList    = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+	SchemaPatchOp = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+
+	maxSCIMBodyBytes = 256 << 10 // 256 KiB
 )
 
 // User represents a SCIM 2.0 provisioned Entra ID user.
@@ -52,19 +54,21 @@ type Group struct {
 // DeprovisionHook is called when Entra ID SCIM sets a user's active=false or deletes the user.
 type DeprovisionHook func(userName string)
 
-// Store manages SCIM 2.0 users and groups with optional bearer auth and atomic JSON persistence.
+// Store manages SCIM 2.0 users and groups with fail-closed bearer auth and atomic JSON persistence.
 type Store struct {
-	mu          sync.RWMutex
-	users       map[string]*User
-	groups      map[string]*Group
-	deleted     map[string]bool
-	bearerToken string
-	stateFile   string
-	onDeprov    DeprovisionHook
-	seq         uint64
+	mu                      sync.RWMutex
+	users                   map[string]*User
+	groups                  map[string]*Group
+	deleted                 map[string]bool
+	bearerToken             string
+	allowUnauthenticatedDev bool
+	stateFile               string
+	onDeprov                DeprovisionHook
+	seq                     uint64
 }
 
-// NewStore creates a SCIM 2.0 Store. If bearerToken is non-empty, /scim/v2/* requires Authorization: Bearer <token>.
+// NewStore creates a SCIM 2.0 Store. By default /scim/v2/* fails closed (401) if bearerToken
+// is empty unless SetAllowUnauthenticatedDev(true) is explicitly enabled for local dev/tests.
 func NewStore(bearerToken string, onDeprov DeprovisionHook) *Store {
 	return &Store{
 		users:       make(map[string]*User),
@@ -75,7 +79,15 @@ func NewStore(bearerToken string, onDeprov DeprovisionHook) *Store {
 	}
 }
 
-// SetStateFile loads persisted SCIM users/groups and writes future updates atomically.
+// SetAllowUnauthenticatedDev explicitly opts into unauthenticated SCIM access when bearerToken
+// is empty (strictly for isolated local development / test harnesses).
+func (s *Store) SetAllowUnauthenticatedDev(allow bool) {
+	s.mu.Lock()
+	s.allowUnauthenticatedDev = allow
+	s.mu.Unlock()
+}
+
+// SetStateFile loads persisted SCIM users/groups/deleted-users and writes future updates atomically.
 func (s *Store) SetStateFile(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -91,8 +103,9 @@ func (s *Store) SetStateFile(path string) error {
 		return err
 	}
 	var snap struct {
-		Users  map[string]*User  `json:"users"`
-		Groups map[string]*Group `json:"groups"`
+		Users   map[string]*User  `json:"users"`
+		Groups  map[string]*Group `json:"groups"`
+		Deleted map[string]bool   `json:"deleted"`
 	}
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return err
@@ -103,6 +116,9 @@ func (s *Store) SetStateFile(path string) error {
 	if snap.Groups != nil {
 		s.groups = snap.Groups
 	}
+	if snap.Deleted != nil {
+		s.deleted = snap.Deleted
+	}
 	return nil
 }
 
@@ -111,17 +127,18 @@ func (s *Store) persistLocked() {
 		return
 	}
 	if dir := filepath.Dir(s.stateFile); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o750)
+		_ = os.MkdirAll(dir, 0o700)
 	}
 	raw, err := json.MarshalIndent(map[string]any{
-		"users":  s.users,
-		"groups": s.groups,
+		"users":   s.users,
+		"groups":  s.groups,
+		"deleted": s.deleted,
 	}, "", "  ")
 	if err != nil {
 		return
 	}
 	tmp := s.stateFile + ".tmp"
-	if os.WriteFile(tmp, raw, 0o640) == nil {
+	if os.WriteFile(tmp, raw, 0o600) == nil {
 		_ = os.Rename(tmp, s.stateFile)
 	}
 }
@@ -164,12 +181,28 @@ func (s *Store) HTTPHandler() http.Handler {
 
 func (s *Store) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.bearerToken != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(s.bearerToken)) != 1 {
-				writeSCIMJSON(w, http.StatusUnauthorized, map[string]any{"detail": "invalid SCIM bearer token"})
+		s.mu.RLock()
+		tok := s.bearerToken
+		allowDev := s.allowUnauthenticatedDev
+		s.mu.RUnlock()
+
+		if tok == "" {
+			if !allowDev {
+				writeSCIMJSON(w, http.StatusUnauthorized, map[string]any{"detail": "SCIM bearer token is not configured (fail-closed)"})
 				return
 			}
+			next(w, r)
+			return
+		}
+		authz := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(authz) < 7 || !strings.EqualFold(authz[:7], "Bearer ") {
+			writeSCIMJSON(w, http.StatusUnauthorized, map[string]any{"detail": "missing SCIM bearer token"})
+			return
+		}
+		got := strings.TrimSpace(authz[7:])
+		if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
+			writeSCIMJSON(w, http.StatusUnauthorized, map[string]any{"detail": "invalid SCIM bearer token"})
+			return
 		}
 		next(w, r)
 	}
@@ -185,6 +218,7 @@ func (s *Store) handleUsers(w http.ResponseWriter, r *http.Request) {
 			"Resources":    users,
 		})
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyBytes)
 		var u User
 		if err := json.NewDecoder(r.Body).Decode(&u); err != nil || strings.TrimSpace(u.UserName) == "" {
 			writeSCIMJSON(w, http.StatusBadRequest, map[string]any{"detail": "valid SCIM User with userName required"})
@@ -197,6 +231,9 @@ func (s *Store) handleUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(u.Schemas) == 0 {
 			u.Schemas = []string{SchemaUser}
+		}
+		if u.Active && s.deleted != nil {
+			delete(s.deleted, strings.ToLower(strings.TrimSpace(u.UserName)))
 		}
 		cp := u
 		s.users[u.ID] = &cp
@@ -221,6 +258,7 @@ func (s *Store) handleUserByID(w http.ResponseWriter, r *http.Request) {
 		}
 		writeSCIMJSON(w, http.StatusOK, u)
 	case http.MethodPatch:
+		r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyBytes)
 		var patch struct {
 			Operations []struct {
 				Op    string `json:"op"`
@@ -295,6 +333,7 @@ func (s *Store) handleGroups(w http.ResponseWriter, r *http.Request) {
 			"Resources":    groups,
 		})
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyBytes)
 		var g Group
 		if err := json.NewDecoder(r.Body).Decode(&g); err != nil || strings.TrimSpace(g.DisplayName) == "" {
 			writeSCIMJSON(w, http.StatusBadRequest, map[string]any{"detail": "valid SCIM Group with displayName required"})
@@ -360,7 +399,6 @@ func (s *Store) DeactivatedUsers() []string {
 		}
 	}
 	for k := range s.deleted {
-		// Only consider deleted if not re-provisioned as an active user
 		reprov := false
 		for _, u := range s.users {
 			if u != nil && u.Active && strings.EqualFold(strings.TrimSpace(u.UserName), k) {

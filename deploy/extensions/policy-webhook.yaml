@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: EPL-2.0
 #
 # che-policy-webhook: Validating + Mutating Admission Webhook targeting
-# workspace.devfile.io/v1alpha2 DevWorkspaces on Ubuntu MicroK8s.
+# workspace.devfile.io/v1alpha2 DevWorkspaces AND v1 Pods / EphemeralContainers
+# on Ubuntu MicroK8s.
 #
 # Enforces:
 #   1. Entra ID group-based template RBAC (UserInfo.Groups vs allowedEntraGroups)
 #   2. GitHub Copilot Enterprise-only AI RBAC (immutable ai.che.eclipse.org/copilot-access
-#      pod label + HMAC policy stamp + rejection of spoofed labels & BYO LLM keys)
-#   3. Typed Devfile v2 template parameter validation & expansion
-#   4. Automatic injection of CHE_WORKSPACE_OWNER_UPN and copilot egress proxy env vars
-#
-# TLS prerequisite:
-#   Provision Secret `che-policy-webhook-tls` in `che-extensions` (e.g. via
-#   cert-manager) and set `caBundle` (base64 PEM CA cert) on both webhook
-#   configurations below, or enable cert-manager.io/inject-ca-from.
+#      pod label + mandatory shared HMAC policy stamp + rejection of spoofed labels & BYO LLM keys
+#      across containers, commands, ephemeralContainers, and envFrom)
+#   3. Sanitization/rejection of privileged pod-overrides and lowercase proxy env bypasses
+#   4. Typed Devfile v2 template parameter validation & expansion
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -94,6 +91,7 @@ spec:
         app.kubernetes.io/part-of: che-microk8s-extensions
     spec:
       serviceAccountName: che-policy-webhook
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -103,7 +101,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: che-policy-webhook
-          image: ghcr.io/elazzi/che-policy-webhook:latest
+          image: ghcr.io/elazzi/che-policy-webhook:v2.0.1
           imagePullPolicy: IfNotPresent
           env:
             - name: POLICY_WEBHOOK_ADDR
@@ -114,14 +112,22 @@ spec:
               value: "/etc/che-policy/tls/tls.key"
             - name: POLICY_CONFIG_PATH
               value: "/etc/che-policy/policy.yaml"
+            - name: POLICY_REQUIRE_CATALOG_TEMPLATE
+              value: "true"
             - name: AUDIT_REMOTE_URL
               value: "http://che-lifecycle-controller.che-extensions.svc:8090/v1/audit"
+            - name: CHE_INTERNAL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: che-control-plane-secrets
+                  key: internal-api-token
+                  optional: true
             - name: POLICY_STAMP_SECRET
               valueFrom:
                 secretKeyRef:
                   name: che-policy-webhook-stamp
                   key: stamp-secret
-                  optional: true
+                  optional: false
           ports:
             - name: https
               containerPort: 8443
@@ -229,7 +235,45 @@ webhooks:
           operator: NotIn
           values:
             - kube-system
+            - kube-public
+            - kube-node-lease
             - che-extensions
+  - name: mutate-pods.policy.che.eclipse.org
+    admissionReviewVersions:
+      - v1
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    reinvocationPolicy: IfNeeded
+    clientConfig:
+      service:
+        namespace: che-extensions
+        name: che-policy-webhook
+        path: /mutate
+        port: 443
+    rules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+          - pods/ephemeralcontainers
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - che-extensions
+            - eclipse-che
+            - che-templates
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
@@ -270,4 +314,41 @@ webhooks:
           operator: NotIn
           values:
             - kube-system
+            - kube-public
+            - kube-node-lease
             - che-extensions
+  - name: validate-pods.policy.che.eclipse.org
+    admissionReviewVersions:
+      - v1
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      service:
+        namespace: che-extensions
+        name: che-policy-webhook
+        path: /validate
+        port: 443
+    rules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+          - pods/ephemeralcontainers
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - che-extensions
+            - eclipse-che
+            - che-templates

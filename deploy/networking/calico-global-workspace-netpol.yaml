@@ -1,12 +1,36 @@
 # SPDX-License-Identifier: EPL-2.0
 #
-# O(1) Cluster-Wide Calico GlobalNetworkPolicy for 300+ User Namespaces (<user>-che):
-# Replaces 300 x 4 per-namespace NetworkPolicy objects (1,200+ rule reconciliations)
-# with 2 cluster-wide label-matched rules enforcing:
-#   1. Zero lateral cross-workspace traffic; SSH (:2222) allowed only from corporate/VPN
-#      CIDRs & che-ssh-relay; Browser IDE (:3100) allowed only from che-console.
-#   2. Outbound AI/LLM internet egress blocked directly; TCP/3128 to che-copilot-egress-proxy
-#      permitted strictly for workspace pods stamped ai.che.eclipse.org/copilot-access="true".
+# O(1) Cluster-Wide Calico GlobalNetworkPolicies for 300+ User Namespaces (<user>-che):
+#   1. Order 10: Universal Cloud IMDS / link-local egress block (169.254.0.0/16 & fd00:ec2::254/128)
+#      across all non-kube-system pods.
+#   2. Order 90: Copilot Enterprise L7 proxy (:3128) allowed strictly for pods stamped
+#      app == 'che-workspace' && ai.che.eclipse.org/copilot-access == 'true'.
+#   3. Order 100: Zero lateral cross-workspace SSH (Pod CIDR 10.220.0.0/16 excluded via notNets);
+#      che-extensions ingress scoped strictly to che-ssh-relay (:2222) and che-console (:3100);
+#      DNS UDP/TCP 53 scoped strictly to kube-system k8s-app == 'kube-dns'.
+---
+apiVersion: crd.projectcalico.org/v1
+kind: GlobalNetworkPolicy
+metadata:
+  name: che-block-cloud-imds
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  order: 10
+  namespaceSelector: kubernetes.io/metadata.name != 'kube-system'
+  selector: all()
+  types:
+    - Egress
+  egress:
+    - action: Deny
+      destination:
+        nets:
+          - 169.254.0.0/16
+    - action: Deny
+      destination:
+        nets:
+          - fd00:ec2::254/128
+    - action: Pass
 ---
 apiVersion: crd.projectcalico.org/v1
 kind: GlobalNetworkPolicy
@@ -28,6 +52,9 @@ spec:
           - 10.0.0.0/8
           - 172.16.0.0/12
           - 192.168.0.0/16
+        notNets:
+          - 10.220.0.0/16
+          - 169.254.0.0/16
       destination:
         ports:
           - 2222
@@ -35,27 +62,65 @@ spec:
       protocol: TCP
       source:
         namespaceSelector: kubernetes.io/metadata.name == 'che-extensions'
+        selector: app.kubernetes.io/name == 'che-ssh-relay'
       destination:
         ports:
           - 2222
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == 'che-extensions'
+        selector: app.kubernetes.io/name == 'che-console'
+      destination:
+        ports:
+          - 3100
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == 'eclipse-che'
+        selector: component == 'che-gateway'
+      destination:
+        ports:
+          - 3030
           - 3100
   egress:
+    - action: Deny
+      destination:
+        nets:
+          - 169.254.0.0/16
+    - action: Deny
+      destination:
+        nets:
+          - fd00:ec2::254/128
     - action: Allow
       protocol: UDP
       destination:
+        namespaceSelector: kubernetes.io/metadata.name == 'kube-system'
+        selector: k8s-app == 'kube-dns'
+        ports:
+          - 53
+    - action: Allow
+      protocol: TCP
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == 'kube-system'
+        selector: k8s-app == 'kube-dns'
         ports:
           - 53
     - action: Allow
       protocol: TCP
       destination:
         namespaceSelector: kubernetes.io/metadata.name == 'che-extensions'
+        selector: app.kubernetes.io/name == 'che-lifecycle-controller'
         ports:
           - 8090
     - action: Allow
       protocol: TCP
       destination:
         nets:
-          - 10.0.0.0/8
+          - 10.50.0.0/16
+        notNets:
+          - 10.220.0.0/16
+          - 169.254.0.0/16
         ports:
           - 22
           - 443

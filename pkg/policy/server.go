@@ -3,10 +3,13 @@
 package policy
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
 	"github.com/elazzi/che-microk8s-extensions/pkg/metrics"
@@ -42,7 +45,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/readyz", s.handleHealth)
 	mux.Handle("/metrics", s.metrics)
 	if s.audit != nil {
-		mux.HandleFunc("/v1/audit", s.audit.HandleAudit)
+		mux.HandleFunc("/v1/audit", func(w http.ResponseWriter, r *http.Request) {
+			if expected := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN")); expected != "" {
+				cand := strings.TrimSpace(r.Header.Get("X-Che-Internal-Token"))
+				if cand == "" {
+					auth := strings.TrimSpace(r.Header.Get("Authorization"))
+					if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+						cand = strings.TrimSpace(auth[7:])
+					}
+				}
+				if cand == "" || subtle.ConstantTimeCompare([]byte(cand), []byte(expected)) != 1 {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+			}
+			s.audit.HandleAudit(w, r)
+		})
 	}
 	return mux
 }

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +59,20 @@ func TestFileStore_CompareAndSwapLeaderLeasesAndFailClosedPostgres(t *testing.T)
 	okFailover, _ := fs.TryAcquireLease(context.Background(), "autostop-sweeper", "replica-2", 200*time.Millisecond)
 	if !okFailover {
 		t.Fatal("expected replica-2 automatic leader failover after TTL expiry")
+	}
+
+	// 4. Key validation rejects path traversal and files are written 0600.
+	if err := fs.SaveJSON("../traversal", map[string]int{"x": 1}); err == nil {
+		t.Fatal("expected path traversal key rejected by FileStore")
+	}
+	dir := t.TempDir()
+	fsDisk, _ := NewFileStore(dir)
+	if err := fsDisk.SaveJSON("workspaces", map[string]string{"ok": "1"}); err != nil {
+		t.Fatalf("SaveJSON: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(dir, "kv", "workspaces.json"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on filestore JSON, got err=%v mode=%v", err, info)
 	}
 }
 

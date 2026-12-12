@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: EPL-2.0
 
 // Package buildlog provides clean-room workspace build, startup-script, and provisioner
-// log collection with both snapshot queries and Server-Sent Events (SSE) live streaming.
+// log collection with workspace-owner authorization, snapshot queries, and bounded
+// Server-Sent Events (SSE) live streaming.
 package buildlog
 
 import (
@@ -16,6 +17,12 @@ import (
 	"time"
 )
 
+const (
+	// MaxBuildLogSSESubscribers caps active build-log SSE connections across the process.
+	MaxBuildLogSSESubscribers = 1024
+	maxBuildLogBodyBytes      = 256 << 10 // 256 KiB
+)
+
 // Entry represents a single timestamped workspace build or startup log line.
 type Entry struct {
 	Seq       uint64    `json:"seq"`
@@ -27,15 +34,27 @@ type Entry struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+// WorkspaceAuthorizer checks whether callerUPN (with callerRole) is allowed to inspect workspace logs.
+type WorkspaceAuthorizer func(workspace, callerUPN, callerRole string) bool
+
 // Store retains bounded per-workspace build log history and fans out live SSE events.
 type Store struct {
-	mu        sync.RWMutex
-	maxLines  int
-	seq       uint64
-	logs      map[string][]Entry
-	subs      map[string]map[chan Entry]struct{}
-	clock     func() time.Time
-	stateFile string
+	mu         sync.RWMutex
+	maxLines   int
+	seq        uint64
+	logs       map[string][]Entry
+	subs       map[string]map[chan Entry]struct{}
+	totalSubs  int
+	clock      func() time.Time
+	stateFile  string
+	authorizer WorkspaceAuthorizer
+}
+
+// SetAuthorizer configures workspace-level access checks on GET /v1/builds/logs and /v1/builds/stream.
+func (s *Store) SetAuthorizer(fn WorkspaceAuthorizer) {
+	s.mu.Lock()
+	s.authorizer = fn
+	s.mu.Unlock()
 }
 
 // SetStateFile loads persisted build logs and writes future Append calls atomically to disk.
@@ -74,7 +93,7 @@ func (s *Store) persistLocked() {
 		return
 	}
 	if dir := filepath.Dir(s.stateFile); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o750)
+		_ = os.MkdirAll(dir, 0o700)
 	}
 	raw, err := json.Marshal(struct {
 		Seq  uint64             `json:"seq"`
@@ -84,7 +103,7 @@ func (s *Store) persistLocked() {
 		return
 	}
 	tmp := s.stateFile + ".tmp"
-	if os.WriteFile(tmp, raw, 0o640) == nil {
+	if os.WriteFile(tmp, raw, 0o600) == nil {
 		_ = os.Rename(tmp, s.stateFile)
 	}
 }
@@ -156,26 +175,61 @@ func (s *Store) List(workspace string, sinceSeq uint64) []Entry {
 
 // Subscribe returns a channel receiving live log entries for workspace and an unsubscribe func.
 func (s *Store) Subscribe(workspace string) (<-chan Entry, func()) {
+	ch, unsub, _ := s.trySubscribe(workspace)
+	return ch, unsub
+}
+
+func (s *Store) trySubscribe(workspace string) (<-chan Entry, func(), error) {
 	ws := strings.TrimSpace(workspace)
 	ch := make(chan Entry, 64)
 	s.mu.Lock()
+	if s.totalSubs >= MaxBuildLogSSESubscribers {
+		s.mu.Unlock()
+		return nil, nil, errors.New("too many build log SSE subscribers")
+	}
 	if s.subs[ws] == nil {
 		s.subs[ws] = make(map[chan Entry]struct{})
 	}
 	s.subs[ws][ch] = struct{}{}
+	s.totalSubs++
 	s.mu.Unlock()
 
+	var once sync.Once
 	return ch, func() {
-		s.mu.Lock()
-		if m := s.subs[ws]; m != nil {
-			delete(m, ch)
-			if len(m) == 0 {
-				delete(s.subs, ws)
+		once.Do(func() {
+			s.mu.Lock()
+			if m := s.subs[ws]; m != nil {
+				if _, exists := m[ch]; exists {
+					delete(m, ch)
+					s.totalSubs--
+				}
+				if len(m) == 0 {
+					delete(s.subs, ws)
+				}
 			}
-		}
-		s.mu.Unlock()
-		close(ch)
+			s.mu.Unlock()
+			close(ch)
+		})
+	}, nil
+}
+
+func (s *Store) checkReadAccess(w http.ResponseWriter, r *http.Request, ws string) bool {
+	s.mu.RLock()
+	authFn := s.authorizer
+	s.mu.RUnlock()
+	if authFn == nil {
+		return true
 	}
+	caller := strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
+	if caller == "" {
+		caller = strings.TrimSpace(r.Header.Get("X-Forwarded-User"))
+	}
+	role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
+	if !authFn(ws, caller, role) {
+		http.Error(w, "forbidden: workspace build logs restricted to owner or admin", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 // HTTPHandler serves:
@@ -189,6 +243,14 @@ func (s *Store) HTTPHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		caller := strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
+		role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
+		// End-user browser sessions (where che-console sets X-Forwarded-Email) cannot inject build logs unless admin.
+		if caller != "" && role != "admin" {
+			http.Error(w, "forbidden: only internal control-plane or admin may append build logs", http.StatusForbidden)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBuildLogBodyBytes)
 		var e Entry
 		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -210,6 +272,9 @@ func (s *Store) HTTPHandler() http.Handler {
 			return
 		}
 		ws := strings.TrimSpace(r.URL.Query().Get("workspace"))
+		if !s.checkReadAccess(w, r, ws) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(s.List(ws, 0))
 	})
@@ -224,17 +289,24 @@ func (s *Store) HTTPHandler() http.Handler {
 			http.Error(w, "workspace query parameter is required", http.StatusBadRequest)
 			return
 		}
+		if !s.checkReadAccess(w, r, ws) {
+			return
+		}
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
+		ch, unsub, err := s.trySubscribe(ws)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		defer unsub()
+
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
-
-		ch, unsub := s.Subscribe(ws)
-		defer unsub()
 
 		var lastSeq uint64
 		for _, hist := range s.List(ws, 0) {

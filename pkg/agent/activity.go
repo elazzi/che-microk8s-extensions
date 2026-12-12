@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -162,6 +163,12 @@ func (a *ActivityTracker) SendHeartbeat(ctx context.Context, lifecycleURL string
 		return fmt.Errorf("build heartbeat request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if hbTok := strings.TrimSpace(os.Getenv("CHE_AGENT_HEARTBEAT_TOKEN")); hbTok != "" {
+		req.Header.Set("Authorization", "Bearer "+hbTok)
+		req.Header.Set("X-Che-Agent-Token", hbTok)
+	} else if intTok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN")); intTok != "" {
+		req.Header.Set("X-Che-Internal-Token", intTok)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

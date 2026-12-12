@@ -4,11 +4,15 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -40,32 +44,36 @@ import (
 
 func main() {
 	var (
-		addr               = flag.String("addr", envFirstOrDefault([]string{"LIFECYCLE_ADDR", "LIFECYCLE_LISTEN_ADDR"}, ":8090"), "HTTP listen address for activity heartbeats and audit API")
-		defaultIdleTTL     = flag.Duration("default-idle-ttl", envFirstDuration([]string{"LIFECYCLE_DEFAULT_IDLE_TTL", "LIFECYCLE_IDLE_TTL"}, lifecycle.DefaultIdleTTL), "Default inactivity timeout before autostopping workspaces")
-		defaultMaxLifetime = flag.Duration("default-max-lifetime", envFirstDuration([]string{"LIFECYCLE_MAX_DEADLINE", "LIFECYCLE_MAX_LIFETIME"}, lifecycle.DefaultMaxLifetime), "Default hard compliance deadline for running workspaces")
-		checkInterval      = flag.Duration("check-interval", envFirstDuration([]string{"LIFECYCLE_SWEEP_INTERVAL", "LIFECYCLE_CHECK_INTERVAL"}, lifecycle.DefaultCheckInterval), "Sweep interval for autostop and cron autostart evaluation")
-		auditFile          = flag.String("audit-file", os.Getenv("AUDIT_LOG_FILE"), "Path to append-only JSONL SIEM audit log file")
-		stateDir           = flag.String("state-dir", os.Getenv("LIFECYCLE_STATE_DIR"), "Optional directory for persistent templates.json, shares.json, and quotas.json across restarts")
-		notifyWebhookURL   = flag.String("notify-webhook-url", os.Getenv("NOTIFY_WEBHOOK_URL"), "Optional webhook URL (Teams/Slack/generic) for lifecycle and security notifications")
-		scimBearerToken    = flag.String("scim-token", os.Getenv("SCIM_BEARER_TOKEN"), "Optional bearer token protecting Azure Entra ID /scim/v2/* provisioning endpoints")
-		relayAuthToken     = flag.String("relay-token", os.Getenv("CHE_SSH_RELAY_TOKEN"), "Optional bearer token (or active che_sa_* service account token) required at /v1/ssh-relay/<ws> HTTP Upgrade edge")
-		tlsCert            = flag.String("tls-cert", os.Getenv("LIFECYCLE_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
-		tlsKey             = flag.String("tls-key", os.Getenv("LIFECYCLE_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
-		workspacesRoot     = flag.String("workspaces-root", os.Getenv("CHE_WORKSPACES_ROOT"), "Optional directory where newly created workspaces store persistent /projects folders")
-		agentBin           = flag.String("agent-bin", os.Getenv("CHE_AGENT_BIN"), "Optional che-agent binary path spawned per newly created workspace")
-		caPubKeyFile       = flag.String("ca-pubkey-file", os.Getenv("CHE_SSH_CA_PUBKEY_FILE"), "Optional SSH CA public key passed to spawned che-agent instances")
-		schedulesFile      = flag.String("schedules-file", os.Getenv("LIFECYCLE_SCHEDULES_FILE"), "Optional YAML file defining cron autostart schedules")
-		kubeAPIURL         = flag.String("kube-api-url", os.Getenv("KUBE_API_URL"), "Optional explicit Kubernetes API server URL (defaults to in-cluster ServiceAccount config)")
-		kubeBearerToken    = flag.String("kube-token", os.Getenv("KUBE_BEARER_TOKEN"), "Optional bearer token when --kube-api-url is specified")
-		kubeInsecureTLS    = flag.Bool("kube-insecure-skip-tls-verify", envBool("KUBE_INSECURE_SKIP_TLS_VERIFY", false), "Skip TLS certificate hostname check for local loopback Kubernetes API (e.g. MicroK8s 127.0.0.1:16443)")
-		kubeCAFile         = flag.String("kube-ca-file", os.Getenv("KUBE_CA_FILE"), "Optional Kubernetes CA certificate PEM file")
-		wsStorageClass     = flag.String("workspace-storage-class", envFirstOrDefault([]string{"CHE_WORKSPACE_STORAGE_CLASS"}, "powerstore-ext4"), "Kubernetes StorageClass used for dedicated per-workspace ReadWriteOnce PVCs (e.g. powerstore-ext4 or microk8s-hostpath)")
-		labResourceCap     = flag.Bool("lab-resource-cap", envBool("CHE_LAB_RESOURCE_CAP", false), "Cap K8s workspace Pod container requests/limits to 500m/256Mi for single-node lab VMs (disable on multi-node 50M-LOC clusters)")
-		agentExecMode      = flag.String("agent-execution-mode", envFirstOrDefault([]string{"CHE_AGENT_EXECUTION_MODE"}, "local-process"), "Workspace che-agent execution mode: in-pod (multi-node 300-user cluster) or local-process")
-		databaseMode       = flag.String("database-mode", envFirstOrDefault([]string{"CHE_DATABASE_MODE"}, "file"), "Control-plane persistence mode: file (single-node default) or postgres (3+ replica HA)")
-		databaseURL        = flag.String("database-url", os.Getenv("CHE_DATABASE_URL"), "PostgreSQL connection URL when --database-mode=postgres (fails closed if unreachable)")
-		replicaID          = flag.String("replica-id", envFirstOrDefault([]string{"CHE_REPLICA_ID", "HOSTNAME"}, "che-lifecycle-0"), "Unique replica identifier used for distributed HA leader leases")
-		dryRun             = flag.Bool("dry-run", envBool("LIFECYCLE_DRY_RUN", false), "Log DevWorkspace stop/start actions without patching Kubernetes")
+		addr                 = flag.String("addr", envFirstOrDefault([]string{"LIFECYCLE_ADDR", "LIFECYCLE_LISTEN_ADDR"}, "127.0.0.1:8090"), "HTTP listen address for activity heartbeats and control-plane API")
+		internalAPIToken     = flag.String("internal-api-token", os.Getenv("CHE_INTERNAL_API_TOKEN"), "Shared secret required in X-Che-Internal-Token for internal control-plane API calls")
+		agentHeartbeatToken  = flag.String("agent-heartbeat-token", os.Getenv("CHE_AGENT_HEARTBEAT_TOKEN"), "Dedicated least-privilege token accepted only on POST /v1/activity heartbeats")
+		extAuthKey           = flag.String("extauth-encryption-key", os.Getenv("EXTAUTH_ENCRYPTION_KEY"), "AES-256-GCM passphrase for extauth.enc (auto-generated as 0600 .extauth.key in --state-dir if omitted)")
+		devAllowUnauthSCIM   = flag.Bool("dev-allow-unauthenticated-scim", envBool("CHE_DEV_ALLOW_UNAUTHENTICATED_SCIM", false), "Allow unauthenticated /scim/v2/* in isolated local dev when --scim-token is unset")
+		defaultIdleTTL       = flag.Duration("default-idle-ttl", envFirstDuration([]string{"LIFECYCLE_DEFAULT_IDLE_TTL", "LIFECYCLE_IDLE_TTL"}, lifecycle.DefaultIdleTTL), "Default inactivity timeout before autostopping workspaces")
+		defaultMaxLifetime   = flag.Duration("default-max-lifetime", envFirstDuration([]string{"LIFECYCLE_MAX_DEADLINE", "LIFECYCLE_MAX_LIFETIME"}, lifecycle.DefaultMaxLifetime), "Default hard compliance deadline for running workspaces")
+		checkInterval        = flag.Duration("check-interval", envFirstDuration([]string{"LIFECYCLE_SWEEP_INTERVAL", "LIFECYCLE_CHECK_INTERVAL"}, lifecycle.DefaultCheckInterval), "Sweep interval for autostop and cron autostart evaluation")
+		auditFile            = flag.String("audit-file", os.Getenv("AUDIT_LOG_FILE"), "Path to append-only JSONL SIEM audit log file")
+		stateDir             = flag.String("state-dir", os.Getenv("LIFECYCLE_STATE_DIR"), "Optional directory for persistent templates.json, shares.json, and quotas.json across restarts")
+		notifyWebhookURL     = flag.String("notify-webhook-url", os.Getenv("NOTIFY_WEBHOOK_URL"), "Optional webhook URL (Teams/Slack/generic) for lifecycle and security notifications")
+		scimBearerToken      = flag.String("scim-token", os.Getenv("SCIM_BEARER_TOKEN"), "Bearer token protecting Azure Entra ID /scim/v2/* provisioning endpoints (fails closed if empty)")
+		relayAuthToken       = flag.String("relay-token", os.Getenv("CHE_SSH_RELAY_TOKEN"), "Bearer token (or active che_sa_* service account token) required at /v1/ssh-relay/<ws> HTTP Upgrade edge")
+		tlsCert              = flag.String("tls-cert", os.Getenv("LIFECYCLE_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
+		tlsKey               = flag.String("tls-key", os.Getenv("LIFECYCLE_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
+		workspacesRoot       = flag.String("workspaces-root", os.Getenv("CHE_WORKSPACES_ROOT"), "Optional directory where newly created workspaces store persistent /projects folders")
+		agentBin             = flag.String("agent-bin", os.Getenv("CHE_AGENT_BIN"), "Optional che-agent binary path spawned per newly created workspace")
+		caPubKeyFile         = flag.String("ca-pubkey-file", os.Getenv("CHE_SSH_CA_PUBKEY_FILE"), "Optional SSH CA public key passed to spawned che-agent instances")
+		schedulesFile        = flag.String("schedules-file", os.Getenv("LIFECYCLE_SCHEDULES_FILE"), "Optional YAML file defining cron autostart schedules")
+		kubeAPIURL           = flag.String("kube-api-url", os.Getenv("KUBE_API_URL"), "Optional explicit Kubernetes API server URL (defaults to in-cluster ServiceAccount config)")
+		kubeBearerToken      = flag.String("kube-token", os.Getenv("KUBE_BEARER_TOKEN"), "Optional bearer token when --kube-api-url is specified")
+		kubeInsecureTLS      = flag.Bool("kube-insecure-skip-tls-verify", envBool("KUBE_INSECURE_SKIP_TLS_VERIFY", false), "Skip TLS certificate hostname check for local loopback Kubernetes API (e.g. MicroK8s 127.0.0.1:16443)")
+		kubeCAFile           = flag.String("kube-ca-file", os.Getenv("KUBE_CA_FILE"), "Optional Kubernetes CA certificate PEM file")
+		wsStorageClass       = flag.String("workspace-storage-class", envFirstOrDefault([]string{"CHE_WORKSPACE_STORAGE_CLASS"}, "powerstore-ext4"), "Kubernetes StorageClass used for dedicated per-workspace ReadWriteOnce PVCs (e.g. powerstore-ext4 or microk8s-hostpath)")
+		labResourceCap       = flag.Bool("lab-resource-cap", envBool("CHE_LAB_RESOURCE_CAP", false), "Cap K8s workspace Pod container requests/limits to 500m/256Mi for single-node lab VMs (disable on multi-node 50M-LOC clusters)")
+		agentExecMode        = flag.String("agent-execution-mode", envFirstOrDefault([]string{"CHE_AGENT_EXECUTION_MODE"}, "local-process"), "Workspace che-agent execution mode: in-pod (multi-node 300-user cluster) or local-process")
+		databaseMode         = flag.String("database-mode", envFirstOrDefault([]string{"CHE_DATABASE_MODE"}, "file"), "Control-plane persistence mode: file (single-node default) or postgres (3+ replica HA)")
+		databaseURL          = flag.String("database-url", os.Getenv("CHE_DATABASE_URL"), "PostgreSQL connection URL when --database-mode=postgres (fails closed if unreachable)")
+		replicaID            = flag.String("replica-id", envFirstOrDefault([]string{"CHE_REPLICA_ID", "HOSTNAME"}, "che-lifecycle-0"), "Unique replica identifier used for distributed HA leader leases")
+		dryRun               = flag.Bool("dry-run", envBool("LIFECYCLE_DRY_RUN", false), "Log DevWorkspace stop/start actions without patching Kubernetes")
 	)
 	flag.Parse()
 
@@ -133,6 +141,8 @@ func main() {
 			Reason:  "Entra ID SCIM deactivated user",
 		})
 	})
+	scimStore.SetAllowUnauthenticatedDev(*devAllowUnauthSCIM)
+
 	gitAuth := extauth.NewBroker(nil, true, nil)
 	entStore := enterprise.NewStore()
 	groupStore := groups.NewStore()
@@ -140,7 +150,7 @@ func main() {
 	if strings.TrimSpace(*relayAuthToken) != "" {
 		expectedTok := strings.TrimSpace(*relayAuthToken)
 		sshRelay.SetTokenValidator(func(tok string) bool {
-			if subtle.ConstantTimeCompare([]byte(tok), []byte(expectedTok)) == 1 {
+			if constTimeTokenMatch(tok, expectedTok) {
 				return true
 			}
 			_, ok := entStore.VerifyServiceAccountToken(tok)
@@ -213,6 +223,34 @@ func main() {
 			eventHub.Publish(ev, ws)
 		},
 	})
+
+	resolveWorkspace := func(wsName string) (ownerUPN, podIP string, found bool) {
+		name := strings.TrimSpace(wsName)
+		if name == "" {
+			return "", "", false
+		}
+		if ws, ok := wsMgr.Get(name); ok && ws != nil {
+			return ws.OwnerUPN, ws.PodIP, true
+		}
+		for _, hb := range ctrl.Workspaces() {
+			if strings.EqualFold(hb.Workspace, name) {
+				return hb.Actor, "", true
+			}
+		}
+		return "", "", false
+	}
+	shareMgr.SetWorkspaceResolver(resolveWorkspace)
+	buildLogs.SetAuthorizer(func(wsName, callerUPN, callerRole string) bool {
+		if callerRole == "admin" {
+			return true
+		}
+		if strings.TrimSpace(callerUPN) == "" {
+			return false
+		}
+		owner, _, ok := resolveWorkspace(wsName)
+		return ok && strings.EqualFold(strings.TrimSpace(owner), strings.TrimSpace(callerUPN))
+	})
+
 	if *stateDir != "" {
 		if err := prebuildPool.SetStateFile(filepath.Join(*stateDir, "prebuilds.json")); err != nil {
 			log.Fatalf("load prebuilds state: %v", err)
@@ -247,13 +285,16 @@ func main() {
 		if err := buildLogs.SetStateFile(filepath.Join(*stateDir, "buildlogs.json")); err != nil {
 			log.Fatalf("load buildlogs state: %v", err)
 		}
-		encPass := envFirstOrDefault([]string{"EXTAUTH_ENCRYPTION_KEY"}, "che-microk8s-default-aes256-key")
+		encPass, err := ensureExtAuthKey(*stateDir, *extAuthKey)
+		if err != nil {
+			log.Fatalf("initialize extauth encryption key: %v", err)
+		}
 		if err := gitAuth.SetEncryptedStateFile(filepath.Join(*stateDir, "extauth.enc"), encPass); err != nil {
 			log.Fatalf("load encrypted extauth state: %v", err)
 		}
 	}
 	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "1.0.0")
-	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, scimStore, auditLogger)
+	registerMCPTools(mcpSrv, ctrl, wsMgr, resolveWorkspace, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, scimStore, auditLogger)
 
 	var isLeader atomic.Bool
 	if ok, err := haStore.TryAcquireLease(context.Background(), "che-lifecycle-leader", *replicaID, 2*(*checkInterval)); err == nil && ok {
@@ -287,11 +328,47 @@ func main() {
 			}
 		}
 		role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
+
+		hbList := ctrl.Workspaces()
+		managedList := wsMgr.List()
+		tplList := templateReg.ListTemplates()
+		sharesList := shareMgr.ListForCaller(portshare.Identity{UPN: actor, Groups: callerGroups, Role: role})
+
+		if role != "admin" {
+			filteredHB := make([]lifecycle.WorkspaceState, 0, len(hbList))
+			for _, ws := range hbList {
+				if actor != "" && strings.EqualFold(strings.TrimSpace(ws.Actor), actor) {
+					filteredHB = append(filteredHB, ws)
+				}
+			}
+			hbList = filteredHB
+
+			filteredManaged := make([]workspaces.Workspace, 0, len(managedList))
+			for _, ws := range managedList {
+				if actor != "" && strings.EqualFold(strings.TrimSpace(ws.OwnerUPN), actor) {
+					filteredManaged = append(filteredManaged, ws)
+				}
+			}
+			managedList = filteredManaged
+
+			filteredTpls := make([]templates.TemplateVersion, 0, len(tplList))
+			for _, tpl := range tplList {
+				if len(tpl.AllowedEntraGroups) == 0 || hasGroupOverlap(tpl.AllowedEntraGroups, callerGroups) {
+					filteredTpls = append(filteredTpls, tpl)
+				}
+			}
+			tplList = filteredTpls
+
+			if actor == "" {
+				sharesList = []portshare.ShareGrant{}
+			}
+		}
+
 		payload := map[string]any{
-			"workspaces":         map[string]any{"workspaces": ctrl.Workspaces()},
-			"managed_workspaces": wsMgr.List(),
-			"templates":          templateReg.ListTemplates(),
-			"shares":             shareMgr.List(),
+			"workspaces":         map[string]any{"workspaces": hbList},
+			"managed_workspaces": managedList,
+			"templates":          tplList,
+			"shares":             sharesList,
 			"quota_usage":        quotaMgr.Usage(actor, callerGroups),
 			"ha": map[string]any{
 				"database_mode":   haStore.Mode(),
@@ -341,10 +418,20 @@ func main() {
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 
+	guardedHandler := newLifecycleAuthMiddleware(
+		strings.TrimSpace(*internalAPIToken),
+		strings.TrimSpace(*agentHeartbeatToken),
+		entStore,
+		rootMux,
+	)
+
 	httpServer := &http.Server{
 		Addr:              *addr,
-		Handler:           rootMux,
+		Handler:           guardedHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
 	}
 
@@ -401,8 +488,8 @@ func main() {
 		}
 	}()
 
-	log.Printf("che-lifecycle-controller listening on %s (idleTTL=%s maxLifetime=%s checkInterval=%s dryRun=%v tls=%v)",
-		*addr, *defaultIdleTTL, *defaultMaxLifetime, *checkInterval, *dryRun, *tlsCert != "")
+	log.Printf("che-lifecycle-controller listening on %s (idleTTL=%s maxLifetime=%s checkInterval=%s internalAuth=%v dryRun=%v tls=%v)",
+		*addr, *defaultIdleTTL, *defaultMaxLifetime, *checkInterval, strings.TrimSpace(*internalAPIToken) != "", *dryRun, *tlsCert != "")
 	var serveErr error
 	if *tlsCert != "" && *tlsKey != "" {
 		serveErr = httpServer.ListenAndServeTLS(*tlsCert, *tlsKey)
@@ -414,9 +501,197 @@ func main() {
 	}
 }
 
+// newLifecycleAuthMiddleware enforces X-Che-Internal-Token (constant-time) or verified
+// che_sa_* service-account bearer tokens across all control-plane endpoints except
+// /healthz, /readyz, /scim/v2/* (fail-closed SCIM bearer token), /v1/ssh-relay/<ws>
+// (relay upgrade token), and POST /v1/activity (accepts internal token OR dedicated
+// least-privilege agent heartbeat token).
+func newLifecycleAuthMiddleware(internalToken, heartbeatToken string, entStore *enterprise.Store, next http.Handler) http.Handler {
+	internalToken = strings.TrimSpace(internalToken)
+	heartbeatToken = strings.TrimSpace(heartbeatToken)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p == "/healthz" || p == "/readyz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(p, "/scim/v2/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(p, "/v1/ssh-relay/") && p != "/v1/ssh-relay/stats" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		gotInternal := strings.TrimSpace(r.Header.Get("X-Che-Internal-Token"))
+		gotAgent := strings.TrimSpace(r.Header.Get("X-Che-Agent-Token"))
+		gotBearer := extractBearer(r.Header.Get("Authorization"))
+
+		if r.Method == http.MethodPost && p == "/v1/activity" {
+			if heartbeatToken != "" && (constTimeTokenMatch(gotAgent, heartbeatToken) || constTimeTokenMatch(gotInternal, heartbeatToken) || constTimeTokenMatch(gotBearer, heartbeatToken)) {
+				r2 := stripForwardedIdentityHeaders(r)
+				next.ServeHTTP(w, r2)
+				return
+			}
+			if internalToken != "" && (constTimeTokenMatch(gotInternal, internalToken) || constTimeTokenMatch(gotBearer, internalToken)) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if saTok := firstSAToken(gotBearer, gotInternal); saTok != "" && entStore != nil {
+				if sa, ok := entStore.VerifyServiceAccountToken(saTok); ok {
+					if allowed, _ := entStore.AuthorizeServiceAccountRequest(sa, r.Method, p); allowed {
+						r2 := stripForwardedIdentityHeaders(r)
+						r2.Header.Set("X-Forwarded-Email", "sa:"+sa.Name)
+						next.ServeHTTP(w, r2)
+						return
+					}
+					writeAuthError(w, http.StatusForbidden, "forbidden: service account lacks permission")
+					return
+				}
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized: invalid or revoked service account token")
+				return
+			}
+			if internalToken == "" && heartbeatToken == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			writeAuthError(w, http.StatusUnauthorized, "unauthorized: valid internal or agent heartbeat token required")
+			return
+		}
+
+		// Service account bearer authentication (always strips client-supplied X-Forwarded-* and X-Che-Role!).
+		if saTok := firstSAToken(gotBearer, gotInternal); saTok != "" {
+			if entStore == nil {
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized: service accounts unavailable")
+				return
+			}
+			sa, ok := entStore.VerifyServiceAccountToken(saTok)
+			if !ok {
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized: invalid, expired, or revoked service account token")
+				return
+			}
+			allowed, isAdmin := entStore.AuthorizeServiceAccountRequest(sa, r.Method, p)
+			if !allowed {
+				writeAuthError(w, http.StatusForbidden, fmt.Sprintf("forbidden: service account role %q cannot access %s %s", sa.Role, r.Method, p))
+				return
+			}
+			r2 := stripForwardedIdentityHeaders(r)
+			r2.Header.Set("X-Forwarded-Email", "sa:"+sa.Name)
+			if isAdmin {
+				r2.Header.Set("X-Che-Role", "admin")
+			} else {
+				r2.Header.Set("X-Che-Role", "service-account")
+			}
+			next.ServeHTTP(w, r2)
+			return
+		}
+
+		if internalToken != "" {
+			if !constTimeTokenMatch(gotInternal, internalToken) && !constTimeTokenMatch(gotBearer, internalToken) {
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized: X-Che-Internal-Token required")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func constTimeTokenMatch(got, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	hGot := sha256.Sum256([]byte(got))
+	hExp := sha256.Sum256([]byte(expected))
+	hashEq := subtle.ConstantTimeCompare(hGot[:], hExp[:])
+	lenEq := subtle.ConstantTimeEq(int32(len(got)), int32(len(expected)))
+	return (hashEq & lenEq) == 1
+}
+
+func extractBearer(authHeader string) string {
+	trimmed := strings.TrimSpace(authHeader)
+	if len(trimmed) < 7 || !strings.EqualFold(trimmed[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(trimmed[7:])
+}
+
+func firstSAToken(candidates ...string) string {
+	for _, c := range candidates {
+		if strings.HasPrefix(c, "che_sa_") {
+			return c
+		}
+	}
+	return ""
+}
+
+func stripForwardedIdentityHeaders(r *http.Request) *http.Request {
+	r2 := r.Clone(r.Context())
+	r2.Header.Del("X-Forwarded-Email")
+	r2.Header.Del("X-Forwarded-User")
+	r2.Header.Del("X-Forwarded-Groups")
+	r2.Header.Del("X-Che-Role")
+	return r2
+}
+
+func writeAuthError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func ensureExtAuthKey(stateDir, explicitKey string) (string, error) {
+	if k := strings.TrimSpace(explicitKey); k != "" {
+		return k, nil
+	}
+	keyPath := filepath.Join(stateDir, ".extauth.key")
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		if k := strings.TrimSpace(string(raw)); len(k) >= 32 {
+			return k, nil
+		}
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	hexKey := hex.EncodeToString(buf)
+	tmp := keyPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(hexKey), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, keyPath); err != nil {
+		return "", err
+	}
+	return hexKey, nil
+}
+
+func hasGroupOverlap(allowed, caller []string) bool {
+	if len(allowed) == 0 || len(caller) == 0 {
+		return false
+	}
+	set := make(map[string]struct{}, len(caller))
+	for _, g := range caller {
+		if t := strings.TrimSpace(g); t != "" {
+			set[t] = struct{}{}
+		}
+	}
+	for _, a := range allowed {
+		if _, ok := set[strings.TrimSpace(a)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func registerMCPTools(
 	srv *mcpserver.Server,
 	ctrl *lifecycle.Controller,
+	wsMgr *workspaces.Manager,
+	resolveWS portshare.WorkspaceResolver,
 	tplReg *templates.Registry,
 	pool *prebuild.Pool,
 	shares *portshare.Manager,
@@ -430,8 +705,19 @@ func registerMCPTools(
 		Name:        "che_list_templates",
 		Description: "List active DevWorkspace templates, Entra ID group ACLs, Copilot policy, and curated presets.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-	}, func(_ context.Context, _ map[string]any) (any, error) {
-		return tplReg.ListTemplates(), nil
+	}, func(ctx context.Context, _ map[string]any) (any, error) {
+		caller := mcpserver.CallerFromContext(ctx)
+		all := tplReg.ListTemplates()
+		if caller.Role == "admin" {
+			return all, nil
+		}
+		out := make([]templates.TemplateVersion, 0, len(all))
+		for _, t := range all {
+			if len(t.AllowedEntraGroups) == 0 || hasGroupOverlap(t.AllowedEntraGroups, caller.Groups) {
+				out = append(out, t)
+			}
+		}
+		return out, nil
 	})
 
 	srv.RegisterTool(mcpserver.ToolDefinition{
@@ -442,23 +728,55 @@ func registerMCPTools(
 			"properties": map[string]any{"name": map[string]any{"type": "string", "description": "Template name"}},
 			"required":   []string{"name"},
 		},
-	}, func(_ context.Context, args map[string]any) (any, error) {
+	}, func(ctx context.Context, args map[string]any) (any, error) {
+		caller := mcpserver.CallerFromContext(ctx)
 		name, _ := args["name"].(string)
-		return tplReg.ListVersions(name), nil
+		vers := tplReg.ListVersions(name)
+		if caller.Role == "admin" {
+			return vers, nil
+		}
+		out := make([]templates.TemplateVersion, 0, len(vers))
+		for _, v := range vers {
+			if len(v.AllowedEntraGroups) == 0 || hasGroupOverlap(v.AllowedEntraGroups, caller.Groups) {
+				out = append(out, v)
+			}
+		}
+		return out, nil
 	})
 
 	srv.RegisterTool(mcpserver.ToolDefinition{
 		Name:        "che_workspace_status",
 		Description: "List tracked DevWorkspaces with owner, last activity, idle TTL, and hard compliance deadline.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-	}, func(_ context.Context, _ map[string]any) (any, error) {
-		return ctrl.Workspaces(), nil
+	}, func(ctx context.Context, _ map[string]any) (any, error) {
+		caller := mcpserver.CallerFromContext(ctx)
+		all := ctrl.Workspaces()
+		if caller.Role == "admin" {
+			return all, nil
+		}
+		if caller.Email == "" {
+			return []lifecycle.WorkspaceState{}, nil
+		}
+		out := make([]lifecycle.WorkspaceState, 0, len(all))
+		for _, ws := range all {
+			if strings.EqualFold(strings.TrimSpace(ws.Actor), caller.Email) {
+				out = append(out, ws)
+				continue
+			}
+			if wsMgr != nil {
+				if mws, ok := wsMgr.Get(ws.Workspace); ok && mws != nil && strings.EqualFold(strings.TrimSpace(mws.OwnerUPN), caller.Email) {
+					out = append(out, ws)
+				}
+			}
+		}
+		return out, nil
 	})
 
 	srv.RegisterTool(mcpserver.ToolDefinition{
 		Name:        "che_prebuild_status",
 		Description: "List available warm Dell PowerStore CSI VolumeSnapshot prebuilds ready for instant thin-clone.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		AdminOnly:   true,
 	}, func(_ context.Context, _ map[string]any) (any, error) {
 		return pool.Available(), nil
 	})
@@ -467,8 +785,12 @@ func registerMCPTools(
 		Name:        "che_list_shares",
 		Description: "List active workspace port/app share grants and their Entra ID visibility ACLs (owner, group, authenticated).",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-	}, func(_ context.Context, _ map[string]any) (any, error) {
-		return shares.List(), nil
+	}, func(ctx context.Context, _ map[string]any) (any, error) {
+		caller := mcpserver.CallerFromContext(ctx)
+		if caller.Role != "admin" && caller.Email == "" {
+			return []portshare.ShareGrant{}, nil
+		}
+		return shares.ListForCaller(portshare.Identity{UPN: caller.Email, Groups: caller.Groups, Role: caller.Role}), nil
 	})
 
 	srv.RegisterTool(mcpserver.ToolDefinition{
@@ -479,8 +801,18 @@ func registerMCPTools(
 			"properties": map[string]any{"workspace": map[string]any{"type": "string", "description": "Workspace name"}},
 			"required":   []string{"workspace"},
 		},
-	}, func(_ context.Context, args map[string]any) (any, error) {
+	}, func(ctx context.Context, args map[string]any) (any, error) {
+		caller := mcpserver.CallerFromContext(ctx)
 		ws, _ := args["workspace"].(string)
+		if caller.Role != "admin" {
+			if caller.Email == "" || resolveWS == nil {
+				return nil, errors.New("forbidden: workspace build logs restricted to owner or admin")
+			}
+			owner, _, found := resolveWS(ws)
+			if !found || !strings.EqualFold(strings.TrimSpace(owner), caller.Email) {
+				return nil, errors.New("forbidden: caller does not own workspace")
+			}
+		}
 		return buildLogs.List(ws, 0), nil
 	})
 
@@ -488,6 +820,7 @@ func registerMCPTools(
 		Name:        "che_quota_status",
 		Description: "List configured Azure Entra ID group workspace/CPU/RAM/PowerStore PVC quota budgets.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		AdminOnly:   true,
 	}, func(_ context.Context, _ map[string]any) (any, error) {
 		return quotaMgr.ListQuotas(), nil
 	})
@@ -496,6 +829,7 @@ func registerMCPTools(
 		Name:        "che_usage_insights",
 		Description: "Return deployment-wide FinOps analytics: active users, Windows VS Code vs browser sessions, Copilot Enterprise usage, and PowerStore prebuild hits.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		AdminOnly:   true,
 	}, func(_ context.Context, _ map[string]any) (any, error) {
 		return insightStore.Summarize(), nil
 	})
@@ -504,6 +838,7 @@ func registerMCPTools(
 		Name:        "che_scim_groups",
 		Description: "List Azure Entra ID security groups synchronized via SCIM 2.0.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		AdminOnly:   true,
 	}, func(_ context.Context, _ map[string]any) (any, error) {
 		return scimStore.ListGroups(), nil
 	})
@@ -518,6 +853,7 @@ func registerMCPTools(
 				"action": map[string]any{"type": "string", "description": "Optional action filter"},
 			},
 		},
+		AdminOnly: true,
 	}, func(_ context.Context, args map[string]any) (any, error) {
 		limit := 20
 		if v, ok := args["limit"].(float64); ok && v > 0 {

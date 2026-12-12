@@ -5,13 +5,16 @@ package workspaces
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -21,7 +24,36 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/quotas"
 )
 
-var nonDNSLabelRe = regexp.MustCompile(`[^a-z0-9-]+`)
+var (
+	nonDNSLabelRe  = regexp.MustCompile(`[^a-z0-9-]+`)
+	validDNS1123Re = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+)
+
+func validateDNS1123Label(val, field string) error {
+	if !validDNS1123Re.MatchString(val) {
+		return fmt.Errorf("invalid Kubernetes %s %q: must be a valid DNS-1123 label", field, val)
+	}
+	return nil
+}
+
+// ValidateWorkspaceNamespace enforces that workspace operations ONLY target isolated
+// `<user>-che` namespaces and NEVER touch reserved system or control-plane namespaces.
+func ValidateWorkspaceNamespace(ns string) error {
+	if err := validateDNS1123Label(ns, "namespace"); err != nil {
+		return err
+	}
+	if strings.HasPrefix(ns, "kube-") {
+		return fmt.Errorf("refusing workspace operation in reserved system namespace %q", ns)
+	}
+	switch ns {
+	case "default", "che-extensions", "che-templates", "eclipse-che":
+		return fmt.Errorf("refusing workspace operation in reserved namespace %q", ns)
+	}
+	if !strings.HasSuffix(ns, "-che") {
+		return fmt.Errorf("refusing workspace operation in non-workspace namespace %q (must end with -che)", ns)
+	}
+	return nil
+}
 
 // WorkspaceUID deterministically maps (ownerUPN, workspace) to an isolated non-root
 // Linux UID/GID in [100000, 599999]. Giving every workspace pod its own kernel UID
@@ -36,19 +68,21 @@ func WorkspaceUID(ownerUPN, workspace string) int64 {
 }
 
 // UserNamespaceForUPN deterministically maps a corporate UPN (e.g. "ubuntu@corp.internal")
-// to a dedicated per-user Kubernetes namespace ("ubuntu-corp-internal-che"), matching
-// CheCluster defaultNamespace.template: <username>-che.
+// to a collision-proof per-user Kubernetes namespace ("ubuntu-corp-internal-<8hex>-che"),
+// preventing punctuation-folding (`alice.smith` vs `alice-smith`) and >55-char prefix collisions.
 func UserNamespaceForUPN(upn string) string {
-	clean := strings.ToLower(strings.TrimSpace(upn))
-	clean = nonDNSLabelRe.ReplaceAllString(clean, "-")
+	raw := strings.ToLower(strings.TrimSpace(upn))
+	clean := nonDNSLabelRe.ReplaceAllString(raw, "-")
 	clean = strings.Trim(clean, "-")
 	if clean == "" {
 		clean = "developer"
 	}
-	if len(clean) > 55 {
-		clean = strings.Trim(clean[:55], "-")
+	sum := sha256.Sum256([]byte(raw))
+	suffix := hex.EncodeToString(sum[:4]) // 8 hex chars
+	if len(clean) > 46 {
+		clean = strings.Trim(clean[:46], "-")
 	}
-	return clean + "-che"
+	return fmt.Sprintf("%s-%s-che", clean, suffix)
 }
 
 // K8sVolumeSpec describes a dedicated per-workspace Kubernetes PVC + Pod + per-user ResourceQuota.
@@ -72,9 +106,9 @@ type K8sVolumeSpec struct {
 	EffectiveQuota        quotas.GroupQuota
 }
 
-// K8sStorageProvisioner provisions per-user Kubernetes Namespaces, ResourceQuotas,
-// optional PowerStore thin-clone VolumeSnapshots, dedicated per-workspace ReadWriteOnce
-// PersistentVolumeClaims, and isolated non-root Pods with unique UIDs.
+// K8sStorageProvisioner provisions per-user Kubernetes Namespaces, per-namespace RoleBindings,
+// ResourceQuotas, optional PowerStore thin-clone VolumeSnapshots, dedicated per-workspace
+// ReadWriteOnce PersistentVolumeClaims, and isolated non-root Pods with unique UIDs.
 type K8sStorageProvisioner interface {
 	EnsureWorkspaceVolumeAndPod(ctx context.Context, spec K8sVolumeSpec) error
 	GetWorkspacePodEndpoint(ctx context.Context, namespace, workspace string) (podIP string, ready bool, err error)
@@ -84,9 +118,10 @@ type K8sStorageProvisioner interface {
 
 // HTTPK8sStorageProvisioner talks directly to the Kubernetes REST API using zero external Go deps.
 type HTTPK8sStorageProvisioner struct {
-	baseURL     string
-	bearerToken string
-	client      *http.Client
+	baseURL             string
+	bearerToken         string
+	controllerNamespace string
+	client              *http.Client
 }
 
 // NewHTTPK8sStorageProvisioner creates a Kubernetes REST storage provisioner.
@@ -97,7 +132,7 @@ func NewHTTPK8sStorageProvisioner(baseURL, bearerToken string, insecureSkipTLSVe
 	}
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if insecureSkipTLSVerify {
-		tlsCfg.InsecureSkipVerify = true
+		tlsCfg.InsecureSkipVerify = true //nolint:gosec // Explicit loopback MicroK8s apiserver opt-in.
 	} else if strings.TrimSpace(caFile) != "" {
 		caPEM, err := os.ReadFile(strings.TrimSpace(caFile))
 		if err != nil {
@@ -109,9 +144,14 @@ func NewHTTPK8sStorageProvisioner(baseURL, bearerToken string, insecureSkipTLSVe
 		}
 		tlsCfg.RootCAs = pool
 	}
+	ctrlNS := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	if ctrlNS == "" {
+		ctrlNS = "che-extensions"
+	}
 	return &HTTPK8sStorageProvisioner{
-		baseURL:     trimmed,
-		bearerToken: strings.TrimSpace(bearerToken),
+		baseURL:             trimmed,
+		bearerToken:         strings.TrimSpace(bearerToken),
+		controllerNamespace: ctrlNS,
 		client: &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: tlsCfg},
@@ -184,14 +224,20 @@ func PodContainerResources(cpu, memGiB int, labCap bool) map[string]any {
 	}
 }
 
-// ensureCrossNamespaceSnapshotClone materializes a pre-bound VolumeSnapshotContent +
-// same-namespace VolumeSnapshot inside <user>-che when a Dell PowerStore CSI prebuild
-// snapshot handle is provided, allowing zero-copy thin-clone PVC provisioning across
-// 300 per-user namespaces without alpha CrossNamespaceVolumeDataSource feature gates.
 func (p *HTTPK8sStorageProvisioner) ensureCrossNamespaceSnapshotClone(ctx context.Context, spec K8sVolumeSpec) (string, error) {
 	localSnap := "snap-" + spec.Workspace
+	if err := validateDNS1123Label(localSnap, "VolumeSnapshot"); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(spec.SnapshotContentHandle) != "" {
 		vscName := fmt.Sprintf("vsc-%s-%s", spec.Namespace, spec.Workspace)
+		if len(vscName) > 63 {
+			sum := sha256.Sum256([]byte(vscName))
+			vscName = fmt.Sprintf("vsc-%s-%s", spec.Workspace, hex.EncodeToString(sum[:4]))
+		}
+		if err := validateDNS1123Label(vscName, "VolumeSnapshotContent"); err != nil {
+			return "", err
+		}
 		snapClass := strings.TrimSpace(spec.SnapshotClass)
 		if snapClass == "" {
 			snapClass = "powerstore-snapclass"
@@ -245,7 +291,7 @@ func (p *HTTPK8sStorageProvisioner) ensureCrossNamespaceSnapshotClone(ctx contex
 				},
 			},
 		}
-		vsPath := fmt.Sprintf("/apis/snapshot.storage.k8s.io/v1/namespaces/%s/volumesnapshots", spec.Namespace)
+		vsPath := fmt.Sprintf("/apis/snapshot.storage.k8s.io/v1/namespaces/%s/volumesnapshots", url.PathEscape(spec.Namespace))
 		code, raw, err = p.doJSON(ctx, http.MethodPost, vsPath, "", vsDoc)
 		if err != nil {
 			return "", fmt.Errorf("create VolumeSnapshot %s/%s: %w", spec.Namespace, localSnap, err)
@@ -256,33 +302,73 @@ func (p *HTTPK8sStorageProvisioner) ensureCrossNamespaceSnapshotClone(ctx contex
 		return localSnap, nil
 	}
 	if strings.TrimSpace(spec.SnapshotName) != "" {
-		return strings.TrimSpace(spec.SnapshotName), nil
+		sn := strings.TrimSpace(spec.SnapshotName)
+		if err := validateDNS1123Label(sn, "SnapshotName"); err != nil {
+			return "", err
+		}
+		return sn, nil
 	}
 	return "", nil
 }
 
+func (p *HTTPK8sStorageProvisioner) verifyExistingNamespaceOwner(ctx context.Context, namespace, expectedOwner string) error {
+	code, raw, err := p.doJSON(ctx, http.MethodGet, "/api/v1/namespaces/"+url.PathEscape(namespace), "", nil)
+	if err != nil {
+		return fmt.Errorf("verify existing namespace %s owner: %w", namespace, err)
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("verify existing namespace %s owner: HTTP %d: %s", namespace, code, string(raw))
+	}
+	var nsObj struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(raw, &nsObj); err != nil {
+		return fmt.Errorf("decode namespace %s metadata: %w", namespace, err)
+	}
+	actualOwner := strings.TrimSpace(nsObj.Metadata.Annotations["che.microk8s.io/owner-upn"])
+	if actualOwner == "" || !strings.EqualFold(actualOwner, strings.TrimSpace(expectedOwner)) {
+		return fmt.Errorf("namespace %q ownership mismatch: existing owner=%q, caller=%q", namespace, actualOwner, expectedOwner)
+	}
+	return nil
+}
+
 // EnsureWorkspaceVolumeAndPod guarantees:
-//  1. Per-user Namespace <user>-che (PodSecurity=restricted)
-//  2. Per-user Kubernetes ResourceQuota ("user-storage-quota") enforcing MaxStorageGiB & MaxWorkspaces PVCs
-//  3. Optional PowerStore CSI thin-clone VolumeSnapshotContent + VolumeSnapshot in <user>-che
-//  4. Dedicated per-workspace ReadWriteOnce PersistentVolumeClaim (ws-<name>-pvc)
-//  5. Isolated non-root Pod (ws-<name>) with deterministic per-workspace UID mounting /projects, ~/.vscode-server, and ~/.cache
+//  1. Per-user Namespace <user>-<hash>-che (PodSecurity=restricted, refusing reserved namespaces, verifying owner-upn on conflict)
+//  2. Per-namespace RoleBinding binding ClusterRole/che-workspace-manager strictly within <user>-<hash>-che
+//  3. Per-user Kubernetes ResourceQuota ("user-storage-quota")
+//  4. Optional PowerStore CSI thin-clone VolumeSnapshotContent + VolumeSnapshot
+//  5. Dedicated per-workspace ReadWriteOnce PersistentVolumeClaim (ws-<name>-pvc)
+//  6. Isolated non-root Pod (ws-<name>, automountServiceAccountToken=false, app=che-workspace, busybox:1.37.0 default)
 func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Context, spec K8sVolumeSpec) error {
+	spec.Workspace = strings.ToLower(strings.TrimSpace(spec.Workspace))
+	if err := validateDNS1123Label(spec.Workspace, "workspace"); err != nil {
+		return err
+	}
 	if spec.Namespace == "" {
 		spec.Namespace = UserNamespaceForUPN(spec.OwnerUPN)
+	}
+	if err := ValidateWorkspaceNamespace(spec.Namespace); err != nil {
+		return err
 	}
 	if spec.PVCName == "" {
 		spec.PVCName = "ws-" + spec.Workspace + "-pvc"
 	}
+	if err := validateDNS1123Label(spec.PVCName, "PVCName"); err != nil {
+		return err
+	}
 	if spec.ContainerImage == "" {
-		spec.ContainerImage = "busybox:1.36"
+		spec.ContainerImage = "busybox:1.37.0"
 	}
 	uid := spec.UID
 	if uid < 10000 {
 		uid = WorkspaceUID(spec.OwnerUPN, spec.Workspace)
 	}
 
-	// 1. Ensure per-user Namespace (<user>-che) with PodSecurity=restricted
+	escNS := url.PathEscape(spec.Namespace)
+
+	// 1. Ensure per-user Namespace (<user>-<hash>-che) with PodSecurity=restricted
 	nsDoc := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
@@ -290,6 +376,8 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 			"name": spec.Namespace,
 			"labels": map[string]string{
 				"app.kubernetes.io/managed-by":       "che-microk8s-extensions",
+				"app.kubernetes.io/part-of":          "che.eclipse.org",
+				"app.kubernetes.io/component":        "workspaces-namespace",
 				"che.microk8s.io/workspace-ns":       "true",
 				"pod-security.kubernetes.io/enforce": "restricted",
 				"pod-security.kubernetes.io/warn":    "restricted",
@@ -303,8 +391,45 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 	if err != nil {
 		return fmt.Errorf("ensure namespace %s: %w", spec.Namespace, err)
 	}
-	if code != http.StatusCreated && code != http.StatusOK && code != http.StatusConflict {
+	if code == http.StatusConflict {
+		if err := p.verifyExistingNamespaceOwner(ctx, spec.Namespace, spec.OwnerUPN); err != nil {
+			return err
+		}
+	} else if code != http.StatusCreated && code != http.StatusOK {
 		return fmt.Errorf("ensure namespace %s: HTTP %d: %s", spec.Namespace, code, string(raw))
+	}
+
+	// 1b. Bind workspace-scoped ClusterRole/che-workspace-manager strictly inside <user>-che
+	rbDoc := map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "RoleBinding",
+		"metadata": map[string]any{
+			"name":      "che-workspace-manager",
+			"namespace": spec.Namespace,
+			"labels": map[string]string{
+				"app.kubernetes.io/managed-by": "che-microk8s-extensions",
+			},
+		},
+		"roleRef": map[string]string{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "ClusterRole",
+			"name":     "che-workspace-manager",
+		},
+		"subjects": []map[string]string{
+			{
+				"kind":      "ServiceAccount",
+				"name":      "che-lifecycle-controller",
+				"namespace": p.controllerNamespace,
+			},
+		},
+	}
+	rbPath := fmt.Sprintf("/apis/rbac.authorization.k8s.io/v1/namespaces/%s/rolebindings", escNS)
+	code, raw, err = p.doJSON(ctx, http.MethodPost, rbPath, "", rbDoc)
+	if err != nil {
+		return fmt.Errorf("bind RoleBinding che-workspace-manager in %s: %w", spec.Namespace, err)
+	}
+	if code != http.StatusCreated && code != http.StatusOK && code != http.StatusConflict {
+		return fmt.Errorf("bind RoleBinding che-workspace-manager in %s: HTTP %d: %s", spec.Namespace, code, string(raw))
 	}
 
 	// 2. Upsert per-user Kubernetes ResourceQuota ("user-storage-quota") inside <user>-che
@@ -344,7 +469,7 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 			},
 		},
 	}
-	rqPath := fmt.Sprintf("/api/v1/namespaces/%s/resourcequotas", spec.Namespace)
+	rqPath := fmt.Sprintf("/api/v1/namespaces/%s/resourcequotas", escNS)
 	code, raw, err = p.doJSON(ctx, http.MethodPost, rqPath, "", rqDoc)
 	if err != nil {
 		return fmt.Errorf("create ResourceQuota in %s: %w", spec.Namespace, err)
@@ -405,7 +530,7 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 		},
 		"spec": pvcSpec,
 	}
-	pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims", spec.Namespace)
+	pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims", escNS)
 	code, raw, err = p.doJSON(ctx, http.MethodPost, pvcPath, "", pvcDoc)
 	if err != nil {
 		return fmt.Errorf("create PVC %s/%s: %w", spec.Namespace, spec.PVCName, err)
@@ -414,7 +539,7 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 		return fmt.Errorf("create PVC %s/%s: HTTP %d: %s", spec.Namespace, spec.PVCName, code, string(raw))
 	}
 
-	// 5. Ensure isolated non-root workspace Pod with unique UID & persistent /projects + ~/.vscode-server + ~/.cache subpaths
+	// 5. Ensure isolated non-root workspace Pod with unique UID & automountServiceAccountToken=false
 	cmd := spec.Command
 	if len(cmd) == 0 {
 		cmd = []string{"sh", "-c", "echo WORKSPACE_DEDICATED_PVC_READY > /projects/.pvc-ready && sleep 86400"}
@@ -436,9 +561,13 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 			{"name": "workspace-storage", "mountPath": "/home/dev/.cache", "subPath": "cache"},
 		},
 		"securityContext": map[string]any{
+			"runAsNonRoot":             true,
 			"allowPrivilegeEscalation": false,
 			"capabilities": map[string]any{
 				"drop": []string{"ALL"},
+			},
+			"seccompProfile": map[string]string{
+				"type": "RuntimeDefault",
 			},
 		},
 	}
@@ -450,6 +579,9 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 	}
 
 	podName := "ws-" + spec.Workspace
+	if err := validateDNS1123Label(podName, "pod"); err != nil {
+		return err
+	}
 	podDoc := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
@@ -489,7 +621,7 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 			"containers": []map[string]any{container},
 		},
 	}
-	podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", spec.Namespace)
+	podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", escNS)
 	code, raw, err = p.doJSON(ctx, http.MethodPost, podPath, "", podDoc)
 	if err != nil {
 		return fmt.Errorf("create Pod %s/%s: %w", spec.Namespace, podName, err)
@@ -502,10 +634,16 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 
 // GetWorkspacePodEndpoint inspects Pod/ws-<workspace> and returns its PodIP and Ready condition.
 func (p *HTTPK8sStorageProvisioner) GetWorkspacePodEndpoint(ctx context.Context, namespace, workspace string) (string, bool, error) {
-	if namespace == "" {
-		return "", false, fmt.Errorf("namespace required")
+	namespace = strings.TrimSpace(namespace)
+	workspace = strings.ToLower(strings.TrimSpace(workspace))
+	if err := ValidateWorkspaceNamespace(namespace); err != nil {
+		return "", false, err
 	}
-	podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/ws-%s", namespace, workspace)
+	podName := "ws-" + workspace
+	if err := validateDNS1123Label(podName, "pod"); err != nil {
+		return "", false, err
+	}
+	podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", url.PathEscape(namespace), url.PathEscape(podName))
 	code, raw, err := p.doJSON(ctx, http.MethodGet, podPath, "", nil)
 	if err != nil {
 		return "", false, err
@@ -514,7 +652,7 @@ func (p *HTTPK8sStorageProvisioner) GetWorkspacePodEndpoint(ctx context.Context,
 		return "", false, nil
 	}
 	if code != http.StatusOK {
-		return "", false, fmt.Errorf("get Pod %s/ws-%s: HTTP %d: %s", namespace, workspace, code, string(raw))
+		return "", false, fmt.Errorf("get Pod %s/%s: HTTP %d: %s", namespace, podName, code, string(raw))
 	}
 	var doc struct {
 		Status struct {
@@ -542,24 +680,45 @@ func (p *HTTPK8sStorageProvisioner) GetWorkspacePodEndpoint(ctx context.Context,
 // StopWorkspacePodKeepPVC terminates the workspace Pod (freeing CPU/RAM) while leaving
 // its dedicated PersistentVolumeClaim intact on disk so files survive Stop/Start cycles.
 func (p *HTTPK8sStorageProvisioner) StopWorkspacePodKeepPVC(ctx context.Context, namespace, workspace string) error {
-	podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/ws-%s?gracePeriodSeconds=0", namespace, workspace)
+	namespace = strings.TrimSpace(namespace)
+	workspace = strings.ToLower(strings.TrimSpace(workspace))
+	if err := ValidateWorkspaceNamespace(namespace); err != nil {
+		return err
+	}
+	podName := "ws-" + workspace
+	if err := validateDNS1123Label(podName, "pod"); err != nil {
+		return err
+	}
+	podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s?gracePeriodSeconds=0", url.PathEscape(namespace), url.PathEscape(podName))
 	code, raw, err := p.doJSON(ctx, http.MethodDelete, podPath, "", nil)
 	if err != nil {
 		return err
 	}
 	if code != http.StatusOK && code != http.StatusAccepted && code != http.StatusNotFound {
-		return fmt.Errorf("delete Pod %s/ws-%s: HTTP %d: %s", namespace, workspace, code, string(raw))
+		return fmt.Errorf("delete Pod %s/%s: HTTP %d: %s", namespace, podName, code, string(raw))
 	}
 	return nil
 }
 
 // DeleteWorkspacePodAndPVC deletes the workspace Pod, any thin-clone VolumeSnapshot/Content, and its dedicated PVC.
 func (p *HTTPK8sStorageProvisioner) DeleteWorkspacePodAndPVC(ctx context.Context, namespace, workspace, pvcName string) error {
+	namespace = strings.TrimSpace(namespace)
+	workspace = strings.ToLower(strings.TrimSpace(workspace))
+	if err := ValidateWorkspaceNamespace(namespace); err != nil {
+		return err
+	}
+	if err := validateDNS1123Label(workspace, "workspace"); err != nil {
+		return err
+	}
 	_ = p.StopWorkspacePodKeepPVC(ctx, namespace, workspace)
 	if pvcName == "" {
 		pvcName = "ws-" + workspace + "-pvc"
 	}
-	pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", namespace, pvcName)
+	if err := validateDNS1123Label(pvcName, "PVCName"); err != nil {
+		return err
+	}
+	escNS := url.PathEscape(namespace)
+	pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", escNS, url.PathEscape(pvcName))
 	code, raw, err := p.doJSON(ctx, http.MethodDelete, pvcPath, "", nil)
 	if err != nil {
 		return err
@@ -567,8 +726,13 @@ func (p *HTTPK8sStorageProvisioner) DeleteWorkspacePodAndPVC(ctx context.Context
 	if code != http.StatusOK && code != http.StatusAccepted && code != http.StatusNotFound {
 		return fmt.Errorf("delete PVC %s/%s: HTTP %d: %s", namespace, pvcName, code, string(raw))
 	}
-	// Best-effort cleanup of per-workspace thin-clone VolumeSnapshot / VolumeSnapshotContent if created
-	_, _, _ = p.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/apis/snapshot.storage.k8s.io/v1/namespaces/%s/volumesnapshots/snap-%s", namespace, workspace), "", nil)
-	_, _, _ = p.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/apis/snapshot.storage.k8s.io/v1/volumesnapshotcontents/vsc-%s-%s", namespace, workspace), "", nil)
+	localSnap := "snap-" + workspace
+	vscName := fmt.Sprintf("vsc-%s-%s", namespace, workspace)
+	if len(vscName) > 63 {
+		sum := sha256.Sum256([]byte(vscName))
+		vscName = fmt.Sprintf("vsc-%s-%s", workspace, hex.EncodeToString(sum[:4]))
+	}
+	_, _, _ = p.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/apis/snapshot.storage.k8s.io/v1/namespaces/%s/volumesnapshots/%s", escNS, url.PathEscape(localSnap)), "", nil)
+	_, _, _ = p.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/apis/snapshot.storage.k8s.io/v1/volumesnapshotcontents/%s", url.PathEscape(vscName)), "", nil)
 	return nil
 }

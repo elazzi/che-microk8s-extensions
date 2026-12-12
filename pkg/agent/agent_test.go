@@ -373,3 +373,132 @@ func TestAgentRejectsExpiredOwnerCert(t *testing.T) {
 		t.Fatalf("expected expired owner cert to be rejected, but dial succeeded")
 	}
 }
+
+func TestAgentSecurity_CriticalOptionsEnvAllowlistAndLoopbackOnlyForward(t *testing.T) {
+	_, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caSigner, err := ssh.NewSignerFromKey(caPriv)
+	if err != nil {
+		t.Fatalf("NewSignerFromKey: %v", err)
+	}
+
+	sshSrv, err := agent.NewSSHServer(agent.SSHServerConfig{
+		ListenAddr:   "127.0.0.1:0",
+		CAPublicKey:  caSigner.PublicKey(),
+		OwnerUPN:     "alice@corp.example",
+		DefaultShell: "/bin/sh",
+		WorkDir:      t.TempDir(),
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewSSHServer: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, err := sshSrv.Start(ctx)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		cancel()
+		_ = sshSrv.Close()
+		sshSrv.Wait()
+	}()
+
+	signCustomCert := func(critOpts map[string]string) ssh.Signer {
+		userSigner := generateUserSigner(t)
+		now := time.Now().UTC()
+		cert := &ssh.Certificate{
+			Key:             userSigner.PublicKey(),
+			Serial:          99,
+			CertType:        ssh.UserCert,
+			KeyId:           "alice@corp.example",
+			ValidPrincipals: []string{"alice@corp.example"},
+			ValidAfter:      uint64(now.Add(-time.Minute).Unix()),
+			ValidBefore:     uint64(now.Add(time.Hour).Unix()),
+			Permissions: ssh.Permissions{
+				CriticalOptions: critOpts,
+				Extensions: map[string]string{
+					"permit-pty":             "",
+					"permit-port-forwarding": "",
+				},
+			},
+		}
+		if err := cert.SignCert(rand.Reader, caSigner); err != nil {
+			t.Fatalf("SignCert: %v", err)
+		}
+		cs, err := ssh.NewCertSigner(cert, userSigner)
+		if err != nil {
+			t.Fatalf("NewCertSigner: %v", err)
+		}
+		return cs
+	}
+
+	// 1. CriticalOptions["source-address"] mismatch MUST be rejected via checker.Authenticate!
+	wrongSrcCert := signCustomCert(map[string]string{"source-address": "10.99.99.99/32"})
+	if _, err := ssh.Dial("tcp", addr.String(), &ssh.ClientConfig{
+		User:            "dev",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(wrongSrcCert)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         2 * time.Second,
+	}); err == nil {
+		t.Fatal("expected source-address mismatch certificate to be rejected")
+	}
+
+	// 2. CriticalOptions["force-command"] MUST override requested exec command!
+	forcedCert := signCustomCert(map[string]string{
+		"source-address": "127.0.0.1/32",
+		"force-command":  "printf FORCED_ONLY",
+	})
+	forcedClient, err := ssh.Dial("tcp", addr.String(), &ssh.ClientConfig{
+		User:            "dev",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(forcedCert)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial with matching source-address + force-command failed: %v", err)
+	}
+	sess, _ := forcedClient.NewSession()
+	out, err := sess.CombinedOutput("printf CLIENT_BYPASS")
+	_ = sess.Close()
+	_ = forcedClient.Close()
+	if err != nil || string(out) != "FORCED_ONLY" {
+		t.Fatalf("expected force-command output FORCED_ONLY, got %q (err=%v)", string(out), err)
+	}
+
+	// 3. SSH env allowlist & non-loopback direct-tcpip block
+	stdCert := signCustomCert(nil)
+	stdClient, err := ssh.Dial("tcp", addr.String(), &ssh.ClientConfig{
+		User:            "dev",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(stdCert)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial stdCert: %v", err)
+	}
+	defer stdClient.Close()
+
+	envSess, _ := stdClient.NewSession()
+	if err := envSess.Setenv("OPENAI_API_KEY", "sk-illegal"); err == nil {
+		t.Fatal("expected Setenv(OPENAI_API_KEY) to be rejected by SSH env allowlist")
+	}
+	if err := envSess.Setenv("NO_PROXY", "*"); err == nil {
+		t.Fatal("expected Setenv(NO_PROXY) to be rejected by SSH env allowlist")
+	}
+	if err := envSess.Setenv("LC_CTYPE", "C.UTF-8"); err != nil {
+		t.Fatalf("expected Setenv(LC_CTYPE) allowed, got %v", err)
+	}
+	_ = envSess.Close()
+
+	if _, err := stdClient.Dial("tcp", "169.254.169.254:80"); err == nil {
+		t.Fatal("expected direct-tcpip to Cloud IMDS 169.254.169.254:80 to be blocked")
+	}
+	if _, err := stdClient.Dial("tcp", "10.0.0.5:22"); err == nil {
+		t.Fatal("expected direct-tcpip to non-loopback 10.0.0.5:22 to be blocked by default")
+	}
+}

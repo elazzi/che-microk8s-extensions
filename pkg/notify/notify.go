@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/elazzi/che-microk8s-extensions/pkg/netguard"
 )
 
 // Notification represents a platform event sent to operators or developers.
@@ -44,10 +46,10 @@ type Dispatcher struct {
 	clock      func() time.Time
 }
 
-// NewDispatcher constructs a notification Dispatcher.
+// NewDispatcher constructs a notification Dispatcher equipped with an SSRF-safe HTTP client by default.
 func NewDispatcher(webhookURL string, client *http.Client) *Dispatcher {
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
+		client = netguard.NewSafeHTTPClient(5*time.Second, false)
 	}
 	return &Dispatcher{
 		webhookURL: strings.TrimSpace(webhookURL),
@@ -134,6 +136,7 @@ func (d *Dispatcher) HTTPHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		var n Notification
 		_ = json.NewDecoder(r.Body).Decode(&n)
 		if n.Event == "" {

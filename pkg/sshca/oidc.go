@@ -38,6 +38,8 @@ var (
 	ErrInvalidAudience = errors.New("invalid token audience")
 	// ErrMissingPrincipal indicates the token contains no usable user principal claim.
 	ErrMissingPrincipal = errors.New("token missing user principal")
+	// ErrWeakKey indicates an RSA signing key has fewer than 2048 bits.
+	ErrWeakKey = errors.New("RSA signing key below 2048-bit minimum")
 )
 
 const (
@@ -92,6 +94,7 @@ type Claims struct {
 	Email             string        `json:"email,omitempty"`
 	OID               string        `json:"oid,omitempty"`
 	TenantID          string        `json:"tid,omitempty"`
+	Nonce             string        `json:"nonce,omitempty"`
 	Groups            []string      `json:"groups,omitempty"`
 }
 
@@ -145,8 +148,14 @@ type OIDCVerifier struct {
 	lastFetch   time.Time
 }
 
-// NewOIDCVerifier constructs a configured OIDCVerifier.
+// NewOIDCVerifier constructs a configured OIDCVerifier, failing closed if Issuer or Audience is empty.
 func NewOIDCVerifier(cfg OIDCVerifierConfig) (*OIDCVerifier, error) {
+	if strings.TrimSpace(cfg.Issuer) == "" {
+		return nil, errors.New("OIDC Issuer is required")
+	}
+	if strings.TrimSpace(cfg.Audience) == "" {
+		return nil, errors.New("OIDC Audience is required")
+	}
 	if cfg.JWKSURL == "" && len(cfg.StaticKeys) == 0 {
 		return nil, errors.New("either JWKSURL or StaticKeys must be configured")
 	}
@@ -177,6 +186,9 @@ func NewOIDCVerifier(cfg OIDCVerifierConfig) (*OIDCVerifier, error) {
 	staticCopy := make(map[string]*rsa.PublicKey, len(cfg.StaticKeys))
 	for k, v := range cfg.StaticKeys {
 		if v != nil {
+			if v.N == nil || v.N.BitLen() < 2048 {
+				return nil, fmt.Errorf("%w: static key %q has %d bits", ErrWeakKey, k, v.N.BitLen())
+			}
 			staticCopy[k] = v
 		}
 	}
@@ -269,11 +281,11 @@ func (v *OIDCVerifier) validateClaims(claims *Claims) error {
 		}
 	}
 
-	if v.issuer != "" && claims.Issuer != v.issuer {
+	if claims.Issuer != v.issuer {
 		return fmt.Errorf("%w: got %q, want %q", ErrInvalidIssuer, claims.Issuer, v.issuer)
 	}
 
-	if v.audience != "" && !claims.Audience.Contains(v.audience) {
+	if !claims.Audience.Contains(v.audience) {
 		return fmt.Errorf("%w: token aud %v does not contain %q", ErrInvalidAudience, []string(claims.Audience), v.audience)
 	}
 
@@ -419,6 +431,9 @@ func parseRSAPublicKeyFromJWK(nStr, eStr string) (*rsa.PublicKey, error) {
 	eBig := new(big.Int).SetBytes(eBytes)
 	if n.Sign() <= 0 || !eBig.IsInt64() {
 		return nil, errors.New("invalid RSA modulus or exponent")
+	}
+	if n.BitLen() < 2048 {
+		return nil, fmt.Errorf("%w: got %d bits", ErrWeakKey, n.BitLen())
 	}
 	e := int(eBig.Int64())
 	if e < 3 || e%2 == 0 {

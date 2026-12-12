@@ -34,3 +34,47 @@ data:
     {{- end }}
     allowedPorts:
       - 443
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.podSync.coreDNSConfigMap }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+data:
+  hosts: |
+    # Managed dynamically by che-pod-sync
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: che-policy-webhook-stamp
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+type: Opaque
+data:
+  stamp-secret: {{ default (randAlphaNum 64) .Values.policyWebhook.stampSecret | b64enc | quote }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: che-ssh-relay-secret
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+type: Opaque
+data:
+  relay-token: {{ default (randAlphaNum 64) .Values.sshRelay.relayToken | b64enc | quote }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: che-control-plane-secrets
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+type: Opaque
+data:
+  internal-api-token: {{ default (randAlphaNum 64) .Values.lifecycle.internalApiToken | b64enc | quote }}

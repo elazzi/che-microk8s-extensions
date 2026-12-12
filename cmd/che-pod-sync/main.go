@@ -16,6 +16,24 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/podsync"
 )
 
+type internalTokenTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t *internalTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt := t.base
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	if t.token == "" {
+		return rt.RoundTrip(req)
+	}
+	r2 := req.Clone(req.Context())
+	r2.Header.Set("X-Che-Internal-Token", t.token)
+	return rt.RoundTrip(r2)
+}
+
 func main() {
 	logger := log.New(os.Stdout, "che-pod-sync ", log.LstdFlags|log.LUTC)
 
@@ -46,9 +64,21 @@ func main() {
 		}
 	}
 
+	internalTok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN"))
+	if tokFile := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN_FILE")); tokFile != "" {
+		if raw, rErr := os.ReadFile(tokFile); rErr == nil {
+			internalTok = strings.TrimSpace(string(raw))
+		}
+	}
+	syncHTTPClient := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &internalTokenTransport{base: http.DefaultTransport, token: internalTok},
+	}
+
 	syncer, err := podsync.NewSyncer(podsync.Config{
 		Cluster:         cluster,
 		CopilotProxyURL: os.Getenv("COPILOT_PROXY_URL"),
+		HTTPClient:      syncHTTPClient,
 		SSHDomain:       os.Getenv("SSH_DOMAIN"),
 		SSHPort:         sshPort,
 		SSHUser:         envOrDefault("SSH_USER", "dev"),
@@ -72,6 +102,10 @@ func main() {
 		Addr:              listenAddr,
 		Handler:           syncer.HTTPHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	go func() {

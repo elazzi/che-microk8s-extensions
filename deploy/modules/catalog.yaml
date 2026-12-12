@@ -17,7 +17,7 @@ data:
         category: connectivity
         description: Embedded RFC 4251-4254 OpenSSH server (Entra Ed25519 User CA), DAG startup scripts, and /telemetry
         initContainer:
-          image: ghcr.io/elazzi/che-agent:v1.0.0
+          image: ghcr.io/elazzi/che-agent:v2.0.1
           command: ["cp", "/usr/local/bin/che-agent", "/che-agent/che-agent"]
         ports:
           - name: ssh

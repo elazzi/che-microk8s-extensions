@@ -8,6 +8,18 @@ metadata:
     app.kubernetes.io/name: che-pod-sync
     app.kubernetes.io/part-of: che-microk8s-extensions
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: che-ws-dns-hosts
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-pod-sync
+    app.kubernetes.io/part-of: che-microk8s-extensions
+data:
+  hosts: |
+    # Managed dynamically by che-pod-sync
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -22,9 +34,6 @@ rules:
   - apiGroups: ["workspace.devfile.io"]
     resources: ["devworkspaces"]
     verbs: ["get", "list", "patch"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "create", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -37,6 +46,39 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: che-pod-sync
+subjects:
+  - kind: ServiceAccount
+    name: che-pod-sync
+    namespace: che-extensions
+---
+# Single-namespace, resourceName-scoped ConfigMap write strictly for che-ws-dns-hosts
+# in che-extensions (prevents overwriting kube-system/coredns or policy ConfigMaps).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: che-pod-sync-dns
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-pod-sync
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["che-ws-dns-hosts"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: che-pod-sync-dns
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-pod-sync
+    app.kubernetes.io/part-of: che-microk8s-extensions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: che-pod-sync-dns
 subjects:
   - kind: ServiceAccount
     name: che-pod-sync
@@ -70,7 +112,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: che-pod-sync
-          image: ghcr.io/elazzi/che-pod-sync:latest
+          image: ghcr.io/elazzi/che-pod-sync:v2.0.1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -80,6 +122,12 @@ spec:
               value: ":8095"
             - name: COPILOT_PROXY_URL
               value: "http://che-copilot-egress-proxy.che-extensions.svc:3128"
+            - name: CHE_INTERNAL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: che-control-plane-secrets
+                  key: internal-api-token
+                  optional: true
             - name: SSH_DOMAIN
               value: "ws.che.corp"
             - name: SSH_PORT
