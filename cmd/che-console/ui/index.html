@@ -75,7 +75,7 @@
       <button id="tab-insights" class="admin-only" onclick="showTab('insights')">Admin: Insights</button>
       <button id="tab-audit" class="admin-only" onclick="showTab('audit')">Admin: Audit</button>
       <button id="tab-quotas" class="admin-only" onclick="showTab('quotas')">Admin: Quotas &amp; SCIM</button>
-      <button id="tab-enterprise" class="admin-only" onclick="showTab('enterprise')">Admin: Enterprise</button>
+      <button id="tab-enterprise" class="admin-only" onclick="showTab('enterprise')">Admin: Deployment Settings</button>
     </nav>
   </div>
   <div class="user-chip">
@@ -226,10 +226,33 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       </div>
     </div>
   </section>
-  <!-- 6. ENTERPRISE ADMIN (CUSTOM ROLES, SERVICE ACCOUNTS, CONNECTION LOG, APPEARANCE) -->
+  <!-- 6. ENTERPRISE ADMIN (DEPLOYMENT SETTINGS, CUSTOM ROLES, SERVICE ACCOUNTS, CONNECTION LOG, APPEARANCE) -->
   <section id="view-enterprise" class="view">
     <div class="page-head">
-      <div><h1>Enterprise Administration</h1><div class="sub">White-label appearance, custom RBAC roles, revocable CI/CD service accounts, and per-session SSH connection logs</div></div>
+      <div><h1>Admin: Deployment Settings</h1><div class="sub">Cluster-wide Azure Entra ID OIDC, Routable IPv4 SSH, Dell PowerStore CSI, GitHub Copilot Enterprise AI Governance, Custom Roles, Service Accounts &amp; Appearance</div></div>
+    </div>
+    <div class="panel">
+      <h2>MicroK8s Cluster, Identity, Storage &amp; AI Governance Settings (Admin Only)</h2>
+      <div class="form-row">
+        <div><label>Entra ID OIDC Issuer URL</label><input id="ds-issuer"/></div>
+        <div><label>Entra Client ID</label><input id="ds-client"/></div>
+        <div><label>Admin Entra Group</label><input id="ds-admin-grp"/></div>
+        <div><label>Routable IPv4 CIDR</label><input id="ds-cidr"/></div>
+      </div>
+      <div class="form-row">
+        <div><label>PowerStore StorageClass</label><input id="ds-sc"/></div>
+        <div><label>PowerStore SnapshotClass</label><input id="ds-snap"/></div>
+        <div><label>GitHub Copilot Enterprise Host</label><input id="ds-ghe"/></div>
+        <div><label>SSH Cert TTL / Idle TTL / Max</label><div style="display:flex;gap:6px"><input id="ds-sshttl" style="width:33%"/><input id="ds-idle" style="width:33%"/><input id="ds-max" style="width:34%"/></div></div>
+      </div>
+      <div style="display:flex;gap:18px;align-items:center;margin-bottom:12px;font-size:12px">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;text-transform:none"><input type="checkbox" id="ds-scim" style="width:auto"/> SCIM 2.0 Provisioning Enabled</label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;text-transform:none"><input type="checkbox" id="ds-relay" style="width:auto"/> Wildcard SSH Relay Default</label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;text-transform:none"><input type="checkbox" id="ds-dormsnap" style="width:auto"/> Pre-Delete PowerStore Snapshot</label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;text-transform:none"><input type="checkbox" id="ds-blockai" style="width:auto"/> Block Third-Party AI &amp; Personal GitHub</label>
+      </div>
+      <button id="btn-save-settings" class="btn btn-primary" onclick="saveDeploymentSettings()">Save Deployment Settings</button>
+      <span id="ds-msg" style="margin-left:12px;font-size:12px;color:#4ade80"></span>
     </div>
     <div class="grid2">
       <div class="panel">
@@ -350,7 +373,7 @@ async function refreshAll() {
     el.style.display = isAdmin ? '' : 'none';
   });
 
-  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, mcpRes] = await Promise.all([
+  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, depSettings, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
@@ -365,11 +388,29 @@ async function refreshAll() {
     isAdmin ? getJSON('/api/lifecycle/v1/roles', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/service-accounts', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/connections', []) : Promise.resolve([]),
+    isAdmin ? getJSON('/api/lifecycle/v1/deployment-settings', {}) : Promise.resolve({}),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     }).then(r => r.json()).catch(() => ({ result: { tools: [] } }))
   ]);
+
+  if (isAdmin && depSettings && depSettings.entra_issuer_url !== undefined) {
+    document.getElementById('ds-issuer').value = depSettings.entra_issuer_url || '';
+    document.getElementById('ds-client').value = depSettings.entra_client_id || '';
+    document.getElementById('ds-admin-grp').value = depSettings.admin_entra_group || '';
+    document.getElementById('ds-cidr').value = depSettings.routable_ipv4_cidr || '';
+    document.getElementById('ds-sc').value = depSettings.powerstore_storage_class || '';
+    document.getElementById('ds-snap').value = depSettings.powerstore_snap_class || '';
+    document.getElementById('ds-ghe').value = depSettings.copilot_enterprise_host || '';
+    document.getElementById('ds-sshttl').value = depSettings.ssh_cert_ttl || '8h';
+    document.getElementById('ds-idle').value = depSettings.default_idle_ttl || '30m';
+    document.getElementById('ds-max').value = depSettings.hard_max_deadline || '12h';
+    document.getElementById('ds-scim').checked = !!depSettings.scim_enabled;
+    document.getElementById('ds-relay').checked = !!depSettings.ssh_relay_default;
+    document.getElementById('ds-dormsnap').checked = !!depSettings.dormancy_pre_delete_snapshot;
+    document.getElementById('ds-blockai').checked = !!depSettings.block_third_party_ai;
+  }
 
   if (appearance && appearance.org_name) {
     document.getElementById('org-title').textContent = appearance.org_name;
@@ -497,6 +538,27 @@ async function batchWS(action) {
   const names = Array.from(document.querySelectorAll('.ws-chk:checked')).map(c => c.value);
   if (!names.length) return;
   await fetch('/api/lifecycle/v1/ws/batch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action, names }) });
+  await refreshAll();
+}
+async function saveDeploymentSettings() {
+  const body = {
+    entra_issuer_url: document.getElementById('ds-issuer').value,
+    entra_client_id: document.getElementById('ds-client').value,
+    admin_entra_group: document.getElementById('ds-admin-grp').value,
+    routable_ipv4_cidr: document.getElementById('ds-cidr').value,
+    powerstore_storage_class: document.getElementById('ds-sc').value,
+    powerstore_snap_class: document.getElementById('ds-snap').value,
+    copilot_enterprise_host: document.getElementById('ds-ghe').value,
+    ssh_cert_ttl: document.getElementById('ds-sshttl').value,
+    default_idle_ttl: document.getElementById('ds-idle').value,
+    hard_max_deadline: document.getElementById('ds-max').value,
+    scim_enabled: document.getElementById('ds-scim').checked,
+    ssh_relay_default: document.getElementById('ds-relay').checked,
+    dormancy_pre_delete_snapshot: document.getElementById('ds-dormsnap').checked,
+    block_third_party_ai: document.getElementById('ds-blockai').checked
+  };
+  const r = await fetch('/api/lifecycle/v1/deployment-settings', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  document.getElementById('ds-msg').textContent = r.ok ? 'Deployment settings saved & persisted to enterprise.json!' : `HTTP ${r.status}`;
   await refreshAll();
 }
 async function saveAppearance() {

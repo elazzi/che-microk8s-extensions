@@ -68,7 +68,25 @@ type Appearance struct {
 	SupportURL  string `json:"support_url,omitempty"`
 }
 
-// Store holds custom roles, service accounts, connection logs, and appearance with JSON persistence.
+// DeploymentSettings stores cluster-wide MicroK8s, Entra ID, PowerStore CSI, SSH, and Copilot settings.
+type DeploymentSettings struct {
+	EntraIssuerURL        string `json:"entra_issuer_url"`
+	EntraClientID         string `json:"entra_client_id"`
+	AdminEntraGroup       string `json:"admin_entra_group"`
+	SCIMEnabled           bool   `json:"scim_enabled"`
+	RoutableIPv4CIDR      string `json:"routable_ipv4_cidr"`
+	SSHCertTTL            string `json:"ssh_cert_ttl"`
+	SSHRelayDefault       bool   `json:"ssh_relay_default"`
+	PowerStoreStorageClass string `json:"powerstore_storage_class"`
+	PowerStoreSnapClass   string `json:"powerstore_snap_class"`
+	DormancyPreDeleteSnap bool   `json:"dormancy_pre_delete_snapshot"`
+	CopilotEnterpriseHost string `json:"copilot_enterprise_host"`
+	BlockThirdPartyAI     bool   `json:"block_third_party_ai"`
+	DefaultIdleTTL        string `json:"default_idle_ttl"`
+	HardMaxDeadline       string `json:"hard_max_deadline"`
+}
+
+// Store holds custom roles, service accounts, connection logs, appearance, and deployment settings.
 type Store struct {
 	mu          sync.RWMutex
 	roles       map[string]CustomRole
@@ -77,11 +95,12 @@ type Store struct {
 	saHashes    map[string]string // tokenHash -> saID
 	conns       []ConnectionRecord
 	appearance  Appearance
+	settings    DeploymentSettings
 	stateFile   string
 	seq         uint64
 }
 
-// NewStore initializes the enterprise store with default built-in custom roles and branding.
+// NewStore initializes the enterprise store with default built-in custom roles, branding, and settings.
 func NewStore() *Store {
 	return &Store{
 		roles: map[string]CustomRole{
@@ -95,6 +114,22 @@ func NewStore() *Store {
 			OrgName:     "Eclipse Che Enterprise",
 			BannerText:  "",
 			BannerColor: "blue",
+		},
+		settings: DeploymentSettings{
+			EntraIssuerURL:         "https://login.microsoftonline.com/<tenant-id>/v2.0",
+			EntraClientID:          "che-microk8s-enterprise",
+			AdminEntraGroup:        "che-admins",
+			SCIMEnabled:            true,
+			RoutableIPv4CIDR:       "10.50.10.0/24",
+			SSHCertTTL:             "8h",
+			SSHRelayDefault:        true,
+			PowerStoreStorageClass: "powerstore-ext4",
+			PowerStoreSnapClass:    "powerstore-snapclass",
+			DormancyPreDeleteSnap:  true,
+			CopilotEnterpriseHost:  "corp.ghe.com",
+			BlockThirdPartyAI:      true,
+			DefaultIdleTTL:         "30m",
+			HardMaxDeadline:        "12h",
 		},
 	}
 }
@@ -120,6 +155,7 @@ func (s *Store) SetStateFile(path string) error {
 		SA          map[string]*ServiceAccount `json:"service_accounts"`
 		Conns       []ConnectionRecord         `json:"connections"`
 		Appearance  Appearance                 `json:"appearance"`
+		Settings    DeploymentSettings         `json:"deployment_settings"`
 	}
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return err
@@ -139,6 +175,9 @@ func (s *Store) SetStateFile(path string) error {
 	if snap.Appearance.OrgName != "" {
 		s.appearance = snap.Appearance
 	}
+	if snap.Settings.EntraIssuerURL != "" {
+		s.settings = snap.Settings
+	}
 	return nil
 }
 
@@ -150,11 +189,12 @@ func (s *Store) persistLocked() {
 		_ = os.MkdirAll(dir, 0o750)
 	}
 	raw, err := json.MarshalIndent(map[string]any{
-		"roles":            s.roles,
-		"assignments":      s.assignments,
-		"service_accounts": s.sa,
-		"connections":      s.conns,
-		"appearance":       s.appearance,
+		"roles":               s.roles,
+		"assignments":         s.assignments,
+		"service_accounts":    s.sa,
+		"connections":         s.conns,
+		"appearance":          s.appearance,
+		"deployment_settings": s.settings,
 	}, "", "  ")
 	if err != nil {
 		return
@@ -386,6 +426,30 @@ func (s *Store) HTTPHandler() http.Handler {
 			s.persistLocked()
 			s.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(ap)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/v1/deployment-settings", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			s.mu.RLock()
+			st := s.settings
+			s.mu.RUnlock()
+			_ = json.NewEncoder(w).Encode(st)
+		case http.MethodPut, http.MethodPost:
+			var st DeploymentSettings
+			if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			s.mu.Lock()
+			s.settings = st
+			s.persistLocked()
+			s.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(st)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
