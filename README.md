@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Eclipse Che Enterprise Extensions for Ubuntu MicroK8s (`v2.0.0`)
+# Eclipse Che Enterprise Extensions for Ubuntu MicroK8s (`v2.0.1`)
 
 Clean-room, **Eclipse Public License 2.0 (EPL-2.0)** enterprise control plane, developer portal, PostgreSQL HA store, stateless SSH CA/relay, storage provisioner, and security policy suite extending **Eclipse Che** to full **Enterprise CDE** operational parity on **Ubuntu MicroK8s** at **300-developer × 50-million-LOC monorepo scale**—with zero AGPL dependencies:
 

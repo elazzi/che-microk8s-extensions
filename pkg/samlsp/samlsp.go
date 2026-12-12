@@ -2,9 +2,9 @@
 
 // Package samlsp implements a zero-dependency, clean-room SAML 2.0 Service Provider
 // (SP Metadata XML, HTTP-Redirect AuthnRequest with 5-minute replay/InResponseTo tracking,
-// HTTP-POST ACS parsing with RSA-SHA256/SHA1 XMLDSig verification against IdP X.509
-// certificates, and attribute extraction for username + multi-valued groups).
-// Inspired by enterprise SAML 2.0 workflows in elazzi/cube0ps.
+// HTTP-POST ACS parsing with strict DOM-verified RSA-SHA256/384/512 XMLDSig verification
+// eliminating XML Signature Wrapping [XSW], Assertion ID replay cache, Conditions/Audience/
+// Destination/Recipient enforcement, and attribute extraction for username + groups).
 package samlsp
 
 import (
@@ -13,8 +13,9 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -22,12 +23,18 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	maxSAMLXMLBytes = 2 << 20 // 2 MiB
+	maxXMLDepth     = 64
+	bearerMethodURI = "urn:oasis:names:tc:SAML:2.0:cm:bearer"
 )
 
 // Config holds hot-reloadable SAML 2.0 Service Provider settings (compatible with
@@ -55,18 +62,21 @@ type AssertionResult struct {
 	SessionIndex string
 }
 
-// Service manages SAML 2.0 AuthnRequest replay state and verifies SAML 2.0 assertions.
+// Service manages SAML 2.0 AuthnRequest replay state, Assertion ID replay cache, and verifies SAML 2.0 assertions.
 type Service struct {
-	requestIDs sync.Map // requestID (string) -> expiresAt (time.Time)
-	Now        func() time.Time
-	ClockSkew  time.Duration
+	mu                 sync.Mutex
+	requestIDs         sync.Map // requestID (string) -> expiresAt (time.Time)
+	consumedAssertions map[string]time.Time
+	Now                func() time.Time
+	ClockSkew          time.Duration
 }
 
 // NewService returns a configured SAML 2.0 Service.
 func NewService() *Service {
 	return &Service{
-		Now:       time.Now,
-		ClockSkew: 2 * time.Minute,
+		consumedAssertions: make(map[string]time.Time),
+		Now:                time.Now,
+		ClockSkew:          2 * time.Minute,
 	}
 }
 
@@ -185,7 +195,6 @@ func ParseIDPCertificate(certStr string) (*x509.Certificate, error) {
 	}
 	block, _ := pem.Decode([]byte(trimmed))
 	if block == nil {
-		// Accept raw base64 certificate body without PEM headers (common in Entra ID XML)
 		clean := strings.Map(func(r rune) rune {
 			if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
 				return -1
@@ -202,48 +211,166 @@ func ParseIDPCertificate(certStr string) (*x509.Certificate, error) {
 }
 
 // Authenticate validates a Base64-encoded SAMLResponse from an HTTP-POST ACS callback,
-// verifying the RSA XMLDSig signature against cfg.IDPCertificate, InResponseTo replay
-// protection, NotBefore/NotOnOrAfter conditions, and AudienceRestriction, then returns
-// the extracted username and multi-valued groups.
+// eliminating XML Signature Wrapping (XSW) by parsing a single strict DOM tree, rejecting
+// >1 Assertion, >1 Signature, duplicate IDs, empty Reference.URI, or SHA-1 algorithms,
+// unmarshaling the Assertion strictly from the verified signed subtree bytes, enforcing
+// Destination, SubjectConfirmationData (bearer Method, Recipient == ACSURL, NotOnOrAfter),
+// Conditions + AudienceRestriction == EntityID, InResponseTo, and Assertion ID replay cache.
 func (s *Service) Authenticate(samlResponseB64 string, cfg Config) (*AssertionResult, error) {
-	rawXML, err := base64.StdEncoding.DecodeString(strings.TrimSpace(samlResponseB64))
+	trimmedB64 := strings.TrimSpace(samlResponseB64)
+	if len(trimmedB64) > maxSAMLXMLBytes*2 {
+		return nil, errors.New("SAMLResponse exceeds maximum permitted size")
+	}
+	rawXML, err := base64.StdEncoding.DecodeString(trimmedB64)
 	if err != nil {
 		return nil, fmt.Errorf("invalid base64 SAMLResponse: %w", err)
+	}
+	if len(rawXML) > maxSAMLXMLBytes {
+		return nil, errors.New("decoded SAMLResponse exceeds maximum permitted size")
+	}
+	entityID := strings.TrimSpace(cfg.EntityID)
+	if entityID == "" {
+		return nil, errors.New("saml entity_id is required")
+	}
+	acsURL := strings.TrimSpace(cfg.ACSURL)
+	if acsURL == "" {
+		return nil, errors.New("saml acs_url is required")
 	}
 	idpCert, err := ParseIDPCertificate(cfg.IDPCertificate)
 	if err != nil {
 		return nil, err
 	}
 
-	// Verify XMLDSig RSA signature on the Response or Assertion before trusting claims.
-	if err := verifyXMLDSig(rawXML, idpCert); err != nil {
+	// Parse into a single strict DOM tree and verify XMLDSig over root <Response> or sole <Assertion>.
+	verifiedRespBytes, verifiedAssertionBytes, err := verifyAndExtractSignedSAML(rawXML, idpCert)
+	if err != nil {
 		return nil, fmt.Errorf("SAML XML signature verification failed: %w", err)
 	}
 
 	var resp xmlResponse
-	if err := xml.Unmarshal(rawXML, &resp); err != nil {
-		return nil, fmt.Errorf("parse SAMLResponse XML: %w", err)
+	if err := xml.Unmarshal(verifiedRespBytes, &resp); err != nil {
+		return nil, fmt.Errorf("parse verified SAMLResponse XML: %w", err)
 	}
-	if resp.Status.StatusCode.Value != "" && !strings.HasSuffix(resp.Status.StatusCode.Value, ":Success") {
+	if resp.Status.StatusCode.Value == "" || !strings.HasSuffix(resp.Status.StatusCode.Value, ":Success") {
 		return nil, fmt.Errorf("SAML IdP returned non-success status: %s", resp.Status.StatusCode.Value)
 	}
-	if len(resp.Assertions) == 0 {
-		return nil, errors.New("SAMLResponse contains no Assertion")
+	if dest := strings.TrimSpace(resp.Destination); dest != acsURL {
+		return nil, fmt.Errorf("SAML Response Destination %q does not match ACS URL %q", dest, acsURL)
 	}
-	assertion := resp.Assertions[0]
 
-	// InResponseTo replay check (purge expired entries simultaneously)
+	// Unmarshal the Assertion strictly from the verified canonicalized signed subtree bytes.
+	var assertion xmlAssertion
+	if err := xml.Unmarshal(verifiedAssertionBytes, &assertion); err != nil {
+		return nil, fmt.Errorf("parse verified SAML Assertion XML: %w", err)
+	}
+	assertionID := strings.TrimSpace(assertion.ID)
+	if assertionID == "" {
+		return nil, errors.New("SAML Assertion missing required ID attribute")
+	}
+
 	now := s.now()
-	inRespTo := strings.TrimSpace(resp.InResponseTo)
-	if inRespTo == "" && assertion.Subject != nil {
-		for _, sc := range assertion.Subject.Confirmations {
-			if sc.Data != nil && strings.TrimSpace(sc.Data.InResponseTo) != "" {
-				inRespTo = strings.TrimSpace(sc.Data.InResponseTo)
+	skew := s.ClockSkew
+	if skew <= 0 {
+		skew = 2 * time.Minute
+	}
+
+	// Require non-nil <Conditions>, valid NotOnOrAfter/NotBefore, and <AudienceRestriction> matching EntityID.
+	if assertion.Conditions == nil {
+		return nil, errors.New("SAML Assertion missing required <Conditions>")
+	}
+	if strings.TrimSpace(assertion.Conditions.NotOnOrAfter) == "" {
+		return nil, errors.New("SAML Assertion <Conditions> missing required NotOnOrAfter")
+	}
+	condNotOnOrAfter, err := time.Parse(time.RFC3339, strings.TrimSpace(assertion.Conditions.NotOnOrAfter))
+	if err != nil {
+		return nil, fmt.Errorf("invalid Conditions NotOnOrAfter: %w", err)
+	}
+	if !now.Add(-skew).Before(condNotOnOrAfter) {
+		return nil, errors.New("SAML assertion has expired")
+	}
+	if nb := strings.TrimSpace(assertion.Conditions.NotBefore); nb != "" {
+		condNotBefore, err := time.Parse(time.RFC3339, nb)
+		if err != nil {
+			return nil, fmt.Errorf("invalid Conditions NotBefore: %w", err)
+		}
+		if now.Add(skew).Before(condNotBefore) {
+			return nil, errors.New("SAML assertion is not yet valid")
+		}
+	}
+	if len(assertion.Conditions.AudienceRestrictions) == 0 {
+		return nil, errors.New("SAML Assertion missing required <AudienceRestriction>")
+	}
+	for _, ar := range assertion.Conditions.AudienceRestrictions {
+		matched := false
+		for _, aud := range ar.Audiences {
+			if strings.TrimSpace(aud) == entityID {
+				matched = true
 				break
 			}
 		}
+		if !matched {
+			return nil, fmt.Errorf("SAML assertion audience does not match entity_id %q", entityID)
+		}
+	}
+
+	// Validate bearer SubjectConfirmation & SubjectConfirmationData (Recipient == ACSURL, NotOnOrAfter, InResponseTo).
+	respInRespTo := strings.TrimSpace(resp.InResponseTo)
+	if assertion.Subject == nil || len(assertion.Subject.Confirmations) == 0 {
+		return nil, errors.New("SAML Assertion missing required <SubjectConfirmation>")
+	}
+	bearerVerified := false
+	var scInRespTo string
+	for _, sc := range assertion.Subject.Confirmations {
+		method := strings.TrimSpace(sc.Method)
+		if method != bearerMethodURI {
+			continue
+		}
+		if sc.Data == nil {
+			continue
+		}
+		if strings.TrimSpace(sc.Data.Recipient) != acsURL {
+			return nil, fmt.Errorf("SAML SubjectConfirmationData Recipient %q does not match ACS URL %q", sc.Data.Recipient, acsURL)
+		}
+		scExpiryStr := strings.TrimSpace(sc.Data.NotOnOrAfter)
+		if scExpiryStr == "" {
+			return nil, errors.New("SAML SubjectConfirmationData missing required NotOnOrAfter")
+		}
+		scExpiry, err := time.Parse(time.RFC3339, scExpiryStr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid SubjectConfirmationData NotOnOrAfter: %w", err)
+		}
+		if !now.Add(-skew).Before(scExpiry) {
+			return nil, errors.New("SAML SubjectConfirmationData has expired")
+		}
+		if scNB := strings.TrimSpace(sc.Data.NotBefore); scNB != "" {
+			tNB, err := time.Parse(time.RFC3339, scNB)
+			if err != nil {
+				return nil, fmt.Errorf("invalid SubjectConfirmationData NotBefore: %w", err)
+			}
+			if now.Add(skew).Before(tNB) {
+				return nil, errors.New("SAML SubjectConfirmationData is not yet valid")
+			}
+		}
+		scInRespTo = strings.TrimSpace(sc.Data.InResponseTo)
+		if respInRespTo != "" && scInRespTo != "" && scInRespTo != respInRespTo {
+			return nil, errors.New("SAML Response InResponseTo does not match SubjectConfirmationData InResponseTo")
+		}
+		bearerVerified = true
+		break
+	}
+	if !bearerVerified {
+		return nil, errors.New("SAML Assertion lacks valid bearer SubjectConfirmationData")
+	}
+
+	// InResponseTo replay check
+	inRespTo := respInRespTo
+	if inRespTo == "" {
+		inRespTo = scInRespTo
 	}
 	if inRespTo != "" {
+		if scInRespTo != inRespTo {
+			return nil, errors.New("SAML bearer SubjectConfirmationData missing matching InResponseTo")
+		}
 		val, ok := s.requestIDs.LoadAndDelete(inRespTo)
 		if !ok {
 			return nil, fmt.Errorf("unknown or already-consumed SAML InResponseTo %q", inRespTo)
@@ -261,44 +388,13 @@ func (s *Service) Authenticate(samlResponseB64 string, cfg Config) (*AssertionRe
 		return true
 	})
 
-	// Validate Conditions (NotBefore, NotOnOrAfter, AudienceRestriction)
-	skew := s.ClockSkew
-	if skew <= 0 {
-		skew = 2 * time.Minute
+	// Consumed Assertion ID replay cache (prevents replay in both SP-initiated and IdP-initiated modes).
+	replayUntil := condNotOnOrAfter.Add(skew)
+	if minUntil := now.Add(10 * time.Minute); replayUntil.Before(minUntil) {
+		replayUntil = minUntil
 	}
-	if assertion.Conditions != nil {
-		if assertion.Conditions.NotBefore != "" {
-			t, err := time.Parse(time.RFC3339, assertion.Conditions.NotBefore)
-			if err != nil {
-				return nil, fmt.Errorf("invalid NotBefore: %w", err)
-			}
-			if now.Add(skew).Before(t) {
-				return nil, errors.New("SAML assertion is not yet valid")
-			}
-		}
-		if assertion.Conditions.NotOnOrAfter != "" {
-			t, err := time.Parse(time.RFC3339, assertion.Conditions.NotOnOrAfter)
-			if err != nil {
-				return nil, fmt.Errorf("invalid NotOnOrAfter: %w", err)
-			}
-			if now.Add(-skew).After(t) {
-				return nil, errors.New("SAML assertion has expired")
-			}
-		}
-		if cfg.EntityID != "" && len(assertion.Conditions.AudienceRestrictions) > 0 {
-			matched := false
-			for _, ar := range assertion.Conditions.AudienceRestrictions {
-				for _, aud := range ar.Audiences {
-					if strings.TrimSpace(aud) == strings.TrimSpace(cfg.EntityID) {
-						matched = true
-						break
-					}
-				}
-			}
-			if !matched {
-				return nil, fmt.Errorf("SAML assertion audience does not match entity_id %q", cfg.EntityID)
-			}
-		}
+	if err := s.consumeAssertionID(assertionID, now, replayUntil); err != nil {
+		return nil, err
 	}
 
 	// Extract Username (configured UserAttribute or Subject NameID fallback)
@@ -362,13 +458,31 @@ func (s *Service) Authenticate(samlResponseB64 string, cfg Config) (*AssertionRe
 	}, nil
 }
 
+func (s *Service) consumeAssertionID(assertionID string, now, expiresAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.consumedAssertions == nil {
+		s.consumedAssertions = make(map[string]time.Time)
+	}
+	for id, exp := range s.consumedAssertions {
+		if now.After(exp) {
+			delete(s.consumedAssertions, id)
+		}
+	}
+	if exp, exists := s.consumedAssertions[assertionID]; exists && !now.After(exp) {
+		return fmt.Errorf("replayed SAML Assertion ID %q rejected", assertionID)
+	}
+	s.consumedAssertions[assertionID] = expiresAt
+	return nil
+}
+
 // --- XML Structures ---
 
 type xmlResponse struct {
-	InResponseTo string         `xml:"InResponseTo,attr"`
-	Destination  string         `xml:"Destination,attr"`
-	Status       xmlStatus      `xml:"Status"`
-	Assertions   []xmlAssertion `xml:"Assertion"`
+	ID           string    `xml:"ID,attr"`
+	InResponseTo string    `xml:"InResponseTo,attr"`
+	Destination  string    `xml:"Destination,attr"`
+	Status       xmlStatus `xml:"Status"`
 }
 
 type xmlStatus struct {
@@ -396,7 +510,10 @@ type xmlNameID struct {
 }
 
 type xmlConfirmation struct {
-	Data *struct {
+	Method string `xml:"Method,attr"`
+	Data   *struct {
+		NotBefore    string `xml:"NotBefore,attr"`
+		NotOnOrAfter string `xml:"NotOnOrAfter,attr"`
 		InResponseTo string `xml:"InResponseTo,attr"`
 		Recipient    string `xml:"Recipient,attr"`
 	} `xml:"SubjectConfirmationData"`
@@ -426,15 +543,18 @@ type xmlAttribute struct {
 }
 
 type xmlSignature struct {
-	SignedInfo     xmlSignedInfo `xml:"SignedInfo"`
-	SignatureValue string        `xml:"SignatureValue"`
+	SignedInfo     []xmlSignedInfo `xml:"SignedInfo"`
+	SignatureValue string          `xml:"SignatureValue"`
 }
 
 type xmlSignedInfo struct {
+	CanonicalizationMethod struct {
+		Algorithm string `xml:"Algorithm,attr"`
+	} `xml:"CanonicalizationMethod"`
 	SignatureMethod struct {
 		Algorithm string `xml:"Algorithm,attr"`
 	} `xml:"SignatureMethod"`
-	Reference struct {
+	References []struct {
 		URI          string `xml:"URI,attr"`
 		DigestMethod struct {
 			Algorithm string `xml:"Algorithm,attr"`
@@ -443,87 +563,353 @@ type xmlSignedInfo struct {
 	} `xml:"Reference"`
 }
 
-var (
-	sigBlockRe        = regexp.MustCompile(`(?s)<([a-zA-Z0-9_-]+:)?Signature\b[^>]*>.*?</([a-zA-Z0-9_-]+:)?Signature>`)
-	signedInfoBlockRe = regexp.MustCompile(`(?s)<([a-zA-Z0-9_-]+:)?SignedInfo\b[^>]*>.*?</([a-zA-Z0-9_-]+:)?SignedInfo>`)
-)
+// --- Strict Zero-Dependency XML DOM & Exclusive-C14N Verifier ---
 
-// verifyXMLDSig validates an enveloped XMLDSig RSA-SHA256 / RSA-SHA1 signature on a SAML
-// Response or Assertion using Exclusive-C14N-normalized SignedInfo and DigestValue checks.
-func verifyXMLDSig(rawXML []byte, cert *x509.Certificate) error {
+type domChild struct {
+	elem *domNode
+	text string
+}
+
+type domNode struct {
+	name       xml.Name
+	attrs      []xml.Attr
+	children   []domChild
+	parent     *domNode
+	hasComment bool
+}
+
+func (n *domNode) attrValue(local string) (string, bool) {
+	for _, a := range n.attrs {
+		if a.Name.Space == "" && a.Name.Local == local {
+			return a.Value, true
+		}
+	}
+	return "", false
+}
+
+func parseStrictDOM(raw []byte) (*domNode, map[string]*domNode, error) {
+	normalized := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	normalized = bytes.ReplaceAll(normalized, []byte("\r"), []byte("\n"))
+	dec := xml.NewDecoder(bytes.NewReader(normalized))
+
+	var (
+		roots   []*domNode
+		stack   []*domNode
+		byID    = make(map[string]*domNode)
+	)
+
+	for {
+		tok, err := dec.RawToken()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("malformed XML token: %w", err)
+		}
+		switch t := tok.(type) {
+		case xml.Directive:
+			return nil, nil, errors.New("XML directives (DOCTYPE/ENTITY) are forbidden in SAML responses")
+		case xml.ProcInst:
+			if len(stack) > 0 {
+				return nil, nil, errors.New("unexpected XML processing instruction inside element")
+			}
+		case xml.Comment:
+			if len(stack) > 0 {
+				stack[len(stack)-1].hasComment = true
+			}
+		case xml.StartElement:
+			if len(stack)+1 > maxXMLDepth {
+				return nil, nil, errors.New("XML nesting depth exceeds maximum limit")
+			}
+			node := &domNode{
+				name:  t.Name,
+				attrs: append([]xml.Attr(nil), t.Attr...),
+			}
+			// Enforce globally unique ID attributes (case-insensitive ID/Id/id detection prevents XSW ID shadowing).
+			seenIDOnElem := false
+			for _, a := range node.attrs {
+				if a.Name.Space == "" && (a.Name.Local == "ID" || a.Name.Local == "Id" || a.Name.Local == "id") {
+					if seenIDOnElem {
+						return nil, nil, errors.New("element contains multiple ID attributes")
+					}
+					seenIDOnElem = true
+					idVal := strings.TrimSpace(a.Value)
+					if idVal == "" {
+						return nil, nil, errors.New("empty XML ID attribute is not permitted")
+					}
+					if _, dup := byID[idVal]; dup {
+						return nil, nil, fmt.Errorf("duplicate XML ID attribute %q rejected (XSW protection)", idVal)
+					}
+					if a.Name.Local == "ID" {
+						byID[idVal] = node
+					} else {
+						// Reserve Id/id values too so no other element can shadow them.
+						byID[idVal] = nil
+					}
+				}
+			}
+			if len(stack) == 0 {
+				roots = append(roots, node)
+			} else {
+				parent := stack[len(stack)-1]
+				node.parent = parent
+				parent.children = append(parent.children, domChild{elem: node})
+			}
+			stack = append(stack, node)
+		case xml.EndElement:
+			if len(stack) == 0 {
+				return nil, nil, errors.New("unexpected closing XML tag")
+			}
+			top := stack[len(stack)-1]
+			if top.name.Space != t.Name.Space || top.name.Local != t.Name.Local {
+				return nil, nil, fmt.Errorf("mismatched closing XML tag </%s>, expected </%s>", attrKey(t.Name), attrKey(top.name))
+			}
+			stack = stack[:len(stack)-1]
+		case xml.CharData:
+			if len(stack) == 0 {
+				if len(bytes.TrimSpace(t)) != 0 {
+					return nil, nil, errors.New("unexpected character data outside root XML element")
+				}
+				continue
+			}
+			top := stack[len(stack)-1]
+			top.children = append(top.children, domChild{text: string(t)})
+		}
+	}
+
+	if len(stack) != 0 {
+		return nil, nil, errors.New("unclosed XML elements at EOF")
+	}
+	if len(roots) != 1 {
+		return nil, nil, fmt.Errorf("expected exactly 1 root XML element, got %d", len(roots))
+	}
+	return roots[0], byID, nil
+}
+
+func collectNodesByLocalName(n *domNode, local string, out *[]*domNode) {
+	if n.name.Local == local {
+		*out = append(*out, n)
+	}
+	for _, ch := range n.children {
+		if ch.elem != nil {
+			collectNodesByLocalName(ch.elem, local, out)
+		}
+	}
+}
+
+func canonicalizeDOMNode(n *domNode, skip *domNode, buf *bytes.Buffer) error {
+	if n == nil || n == skip {
+		return nil
+	}
+	// Reject XML comments inside NameID to prevent comment-truncation confusion attacks (CVE-2018-0489).
+	if n.name.Local == "NameID" && n.hasComment {
+		return errors.New("XML comments inside <NameID> are forbidden")
+	}
+	buf.WriteByte('<')
+	if n.name.Space != "" {
+		buf.WriteString(n.name.Space)
+		buf.WriteByte(':')
+	}
+	buf.WriteString(n.name.Local)
+
+	attrs := append([]xml.Attr(nil), n.attrs...)
+	sort.Slice(attrs, func(i, j int) bool {
+		return attrKey(attrs[i].Name) < attrKey(attrs[j].Name)
+	})
+	for _, a := range attrs {
+		buf.WriteByte(' ')
+		buf.WriteString(attrKey(a.Name))
+		buf.WriteString(`="`)
+		buf.WriteString(escapeAttr(a.Value))
+		buf.WriteByte('"')
+	}
+	buf.WriteByte('>')
+
+	for _, ch := range n.children {
+		if ch.elem != nil {
+			if ch.elem == skip {
+				continue
+			}
+			if err := canonicalizeDOMNode(ch.elem, skip, buf); err != nil {
+				return err
+			}
+		} else if ch.text != "" {
+			buf.WriteString(escapeText(ch.text))
+		}
+	}
+
+	buf.WriteString("</")
+	if n.name.Space != "" {
+		buf.WriteString(n.name.Space)
+		buf.WriteByte(':')
+	}
+	buf.WriteString(n.name.Local)
+	buf.WriteByte('>')
+	return nil
+}
+
+// verifyAndExtractSignedSAML parses rawXML once into a strict DOM tree, enforces single-Assertion
+// and single-Signature structural invariants, verifies RSA-SHA256/384/512 XMLDSig over either
+// root <Response> or the sole direct-child <Assertion>, and returns canonicalized verified bytes
+// for <Response> and <Assertion>.
+func verifyAndExtractSignedSAML(rawXML []byte, cert *x509.Certificate) ([]byte, []byte, error) {
 	pub, ok := cert.PublicKey.(*rsa.PublicKey)
 	if !ok {
-		return errors.New("IdP certificate public key must be RSA")
+		return nil, nil, errors.New("IdP certificate public key must be RSA")
 	}
-	sigLoc := sigBlockRe.FindIndex(rawXML)
-	if sigLoc == nil {
-		return errors.New("missing XMLDSig <Signature> element")
+	if pub.N.BitLen() < 2048 {
+		return nil, nil, fmt.Errorf("IdP RSA key length %d bits is below 2048-bit minimum", pub.N.BitLen())
 	}
-	sigBytes := rawXML[sigLoc[0]:sigLoc[1]]
 
+	root, byID, err := parseStrictDOM(rawXML)
+	if err != nil {
+		return nil, nil, err
+	}
+	if root.name.Local != "Response" {
+		return nil, nil, fmt.Errorf("root element must be Response, got %q", root.name.Local)
+	}
+
+	var assertions []*domNode
+	collectNodesByLocalName(root, "Assertion", &assertions)
+	if len(assertions) == 0 {
+		return nil, nil, errors.New("SAMLResponse contains no Assertion")
+	}
+	if len(assertions) > 1 {
+		return nil, nil, fmt.Errorf("SAMLResponse contains %d Assertions; multiple Assertions rejected (XSW protection)", len(assertions))
+	}
+	assertionNode := assertions[0]
+	if assertionNode.parent != root {
+		return nil, nil, errors.New("SAML Assertion must be a direct child of root Response (XSW protection)")
+	}
+
+	var signatures []*domNode
+	collectNodesByLocalName(root, "Signature", &signatures)
+	if len(signatures) == 0 {
+		return nil, nil, errors.New("missing XMLDSig <Signature> element")
+	}
+	if len(signatures) > 1 {
+		return nil, nil, fmt.Errorf("SAMLResponse contains %d <Signature> elements; multiple Signatures rejected (XSW protection)", len(signatures))
+	}
+	sigNode := signatures[0]
+	sigParent := sigNode.parent
+	if sigParent != root && sigParent != assertionNode {
+		return nil, nil, errors.New("XMLDSig <Signature> must be a direct child of root <Response> or sole <Assertion> (XSW protection)")
+	}
+
+	var signedInfoNodes []*domNode
+	for _, ch := range sigNode.children {
+		if ch.elem != nil && ch.elem.name.Local == "SignedInfo" {
+			signedInfoNodes = append(signedInfoNodes, ch.elem)
+		}
+	}
+	if len(signedInfoNodes) != 1 {
+		return nil, nil, errors.New("XMLDSig <Signature> must contain exactly one direct <SignedInfo> child")
+	}
+	signedInfoNode := signedInfoNodes[0]
+
+	var sigBuf bytes.Buffer
+	if err := canonicalizeDOMNode(sigNode, nil, &sigBuf); err != nil {
+		return nil, nil, err
+	}
 	var sig xmlSignature
-	if err := xml.Unmarshal(sigBytes, &sig); err != nil {
-		return fmt.Errorf("parse <Signature>: %w", err)
+	if err := xml.Unmarshal(sigBuf.Bytes(), &sig); err != nil {
+		return nil, nil, fmt.Errorf("parse <Signature>: %w", err)
 	}
-	siBytes := signedInfoBlockRe.Find(sigBytes)
-	if len(siBytes) == 0 {
-		return errors.New("missing <SignedInfo> inside <Signature>")
+	if len(sig.SignedInfo) != 1 || len(sig.SignedInfo[0].References) != 1 {
+		return nil, nil, errors.New("XMLDSig <SignedInfo> must contain exactly one <Reference>")
 	}
-
-	// 1. Verify DigestValue over the referenced element (with enveloped <Signature> stripped)
-	refURI := strings.TrimPrefix(strings.TrimSpace(sig.SignedInfo.Reference.URI), "#")
-	unsignedXML := append([]byte{}, rawXML[:sigLoc[0]]...)
-	unsignedXML = append(unsignedXML, rawXML[sigLoc[1]:]...)
-
-	targetBytes, err := extractElementByID(unsignedXML, refURI)
-	if err != nil {
-		return err
-	}
-	expectedDigest, err := base64.StdEncoding.DecodeString(stripWS(sig.SignedInfo.Reference.DigestValue))
-	if err != nil {
-		return fmt.Errorf("decode DigestValue: %w", err)
-	}
-	digestAlg := sig.SignedInfo.Reference.DigestMethod.Algorithm
-	actualDigest, err := computeDigest(canonicalizeXML(targetBytes), digestAlg)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(actualDigest, expectedDigest) {
-		return errors.New("XMLDSig DigestValue mismatch (assertion or response was modified)")
+	si := sig.SignedInfo[0]
+	if c14nAlg := strings.TrimSpace(si.CanonicalizationMethod.Algorithm); strings.Contains(c14nAlg, "WithComments") {
+		return nil, nil, fmt.Errorf("XMLDSig CanonicalizationMethod with comments (%s) is not permitted", c14nAlg)
 	}
 
-	// 2. Verify RSA signature over canonicalized <SignedInfo>
+	rawURI := strings.TrimSpace(si.References[0].URI)
+	if rawURI == "" || !strings.HasPrefix(rawURI, "#") || len(rawURI) < 2 {
+		return nil, nil, fmt.Errorf("XMLDSig Reference URI %q must be a non-empty same-document #ID reference", rawURI)
+	}
+	refID := rawURI[1:]
+	parentID, hasParentID := sigParent.attrValue("ID")
+	if !hasParentID || strings.TrimSpace(parentID) == "" || parentID != refID || byID[refID] != sigParent {
+		return nil, nil, fmt.Errorf("XMLDSig Reference URI #%s does not match immediate parent ID %q (XSW protection)", refID, parentID)
+	}
+
+	// 1. Canonicalize signed parent element (with enveloped <Signature> skipped) and verify DigestValue.
+	var targetC14N bytes.Buffer
+	if err := canonicalizeDOMNode(sigParent, sigNode, &targetC14N); err != nil {
+		return nil, nil, err
+	}
+	expectedDigest, err := base64.StdEncoding.DecodeString(stripWS(si.References[0].DigestValue))
+	if err != nil {
+		return nil, nil, fmt.Errorf("decode DigestValue: %w", err)
+	}
+	actualDigest, err := computeDigest(targetC14N.Bytes(), strings.TrimSpace(si.References[0].DigestMethod.Algorithm))
+	if err != nil {
+		return nil, nil, err
+	}
+	if subtle.ConstantTimeCompare(actualDigest, expectedDigest) != 1 {
+		return nil, nil, errors.New("XMLDSig DigestValue mismatch (assertion or response was modified)")
+	}
+
+	// 2. Canonicalize <SignedInfo> and verify RSA signature.
+	var siC14N bytes.Buffer
+	if err := canonicalizeDOMNode(signedInfoNode, nil, &siC14N); err != nil {
+		return nil, nil, err
+	}
 	sigVal, err := base64.StdEncoding.DecodeString(stripWS(sig.SignatureValue))
 	if err != nil {
-		return fmt.Errorf("decode SignatureValue: %w", err)
+		return nil, nil, fmt.Errorf("decode SignatureValue: %w", err)
 	}
-	hashAlg, err := rsaHashForAlg(sig.SignedInfo.SignatureMethod.Algorithm)
+	hashAlg, err := rsaHashForAlg(strings.TrimSpace(si.SignatureMethod.Algorithm))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	h := hashAlg.New()
-	_, _ = h.Write(canonicalizeXML(siBytes))
+	_, _ = h.Write(siC14N.Bytes())
 	if err := rsa.VerifyPKCS1v15(pub, hashAlg, h.Sum(nil), sigVal); err != nil {
-		return fmt.Errorf("RSA PKCS#1 v1.5 verification failed: %w", err)
+		return nil, nil, fmt.Errorf("RSA PKCS#1 v1.5 verification failed: %w", err)
 	}
-	return nil
+
+	// 3. Produce verified canonicalized bytes strictly from the verified DOM subtrees.
+	var respC14N, assertC14N bytes.Buffer
+	if err := canonicalizeDOMNode(root, sigNode, &respC14N); err != nil {
+		return nil, nil, err
+	}
+	if err := canonicalizeDOMNode(assertionNode, sigNode, &assertC14N); err != nil {
+		return nil, nil, err
+	}
+	return respC14N.Bytes(), assertC14N.Bytes(), nil
 }
 
 // SignXMLForTest signs an element with the given ID using enveloped RSA-SHA256 XMLDSig
 // (used by tests and local mock SAML IdPs).
 func SignXMLForTest(rawXML []byte, refID string, key *rsa.PrivateKey) ([]byte, error) {
-	targetBytes, err := extractElementByID(rawXML, refID)
+	if strings.TrimSpace(refID) == "" {
+		return nil, errors.New("refID is required")
+	}
+	_, byID, err := parseStrictDOM(rawXML)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(canonicalizeXML(targetBytes))
+	targetNode := byID[refID]
+	if targetNode == nil {
+		return nil, fmt.Errorf("XMLDSig reference #%s not found", refID)
+	}
+	var targetC14N bytes.Buffer
+	if err := canonicalizeDOMNode(targetNode, nil, &targetC14N); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(targetC14N.Bytes())
 	digestB64 := base64.StdEncoding.EncodeToString(sum[:])
 
 	signedInfo := fmt.Sprintf(
 		`<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod><ds:Reference URI="#%s"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod><ds:DigestValue>%s</ds:DigestValue></ds:Reference></ds:SignedInfo>`,
 		refID, digestB64,
 	)
-	siHash := sha256.Sum256(canonicalizeXML([]byte(signedInfo)))
+	siC14N, err := canonicalizeXMLStrict([]byte(signedInfo))
+	if err != nil {
+		return nil, err
+	}
+	siHash := sha256.Sum256(siC14N)
 	sigRaw, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, siHash[:])
 	if err != nil {
 		return nil, err
@@ -532,7 +918,6 @@ func SignXMLForTest(rawXML []byte, refID string, key *rsa.PrivateKey) ([]byte, e
 		`<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">%s<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature>`,
 		signedInfo, base64.StdEncoding.EncodeToString(sigRaw),
 	)
-	// Insert right after the opening tag of the referenced element
 	idx := bytes.Index(rawXML, []byte(`ID="`+refID+`"`))
 	if idx < 0 {
 		return nil, fmt.Errorf("element ID=%q not found", refID)
@@ -549,79 +934,16 @@ func SignXMLForTest(rawXML []byte, refID string, key *rsa.PrivateKey) ([]byte, e
 	return out, nil
 }
 
-func extractElementByID(doc []byte, id string) ([]byte, error) {
-	if id == "" {
-		return bytes.TrimSpace(doc), nil
+func canonicalizeXMLStrict(in []byte) ([]byte, error) {
+	root, _, err := parseStrictDOM(in)
+	if err != nil {
+		return nil, err
 	}
-	needle := []byte(`ID="` + id + `"`)
-	pos := bytes.Index(doc, needle)
-	if pos < 0 {
-		return nil, fmt.Errorf("XMLDSig reference #%s not found", id)
-	}
-	start := bytes.LastIndexByte(doc[:pos], '<')
-	if start < 0 {
-		return nil, errors.New("malformed XML element start")
-	}
-	// Read element tag name
-	rest := doc[start+1:]
-	endTagName := bytes.IndexAny(rest, " \t\r\n/>")
-	if endTagName <= 0 {
-		return nil, errors.New("malformed XML tag name")
-	}
-	tagName := string(rest[:endTagName])
-	closeSeq := []byte("</" + tagName + ">")
-	endIdx := bytes.Index(doc[start:], closeSeq)
-	if endIdx < 0 {
-		return nil, fmt.Errorf("closing tag </%s> not found", tagName)
-	}
-	return doc[start : start+endIdx+len(closeSeq)], nil
-}
-
-// canonicalizeXML performs deterministic Exclusive-C14N normalization (sorted attributes,
-// explicit closing tags, normalized line endings) for zero-dependency XMLDSig verification.
-func canonicalizeXML(in []byte) []byte {
-	dec := xml.NewDecoder(bytes.NewReader(bytes.ReplaceAll(in, []byte("\r\n"), []byte("\n"))))
 	var buf bytes.Buffer
-	for {
-		tok, err := dec.RawToken()
-		if err != nil {
-			break
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			buf.WriteByte('<')
-			if t.Name.Space != "" {
-				buf.WriteString(t.Name.Space)
-				buf.WriteByte(':')
-			}
-			buf.WriteString(t.Name.Local)
-			attrs := append([]xml.Attr(nil), t.Attr...)
-			sort.Slice(attrs, func(i, j int) bool {
-				ni := attrKey(attrs[i].Name)
-				nj := attrKey(attrs[j].Name)
-				return ni < nj
-			})
-			for _, a := range attrs {
-				buf.WriteByte(' ')
-				buf.WriteString(attrKey(a.Name))
-				buf.WriteString(`="`)
-				buf.WriteString(escapeAttr(a.Value))
-				buf.WriteByte('"')
-			}
-			buf.WriteByte('>')
-		case xml.EndElement:
-			buf.WriteString("</")
-			if t.Name.Space != "" {
-				buf.WriteString(t.Name.Space)
-				buf.WriteByte(':')
-			}
-			buf.WriteString(t.Name.Local)
-			buf.WriteByte('>')
-		case xml.CharData:
-			buf.WriteString(escapeText(string(t)))
-		}
+	if err := canonicalizeDOMNode(root, nil, &buf); err != nil {
+		return nil, err
 	}
-	return buf.Bytes()
+	return buf.Bytes(), nil
 }
 
 func attrKey(n xml.Name) string {
@@ -633,12 +955,17 @@ func attrKey(n xml.Name) string {
 
 func computeDigest(data []byte, alg string) ([]byte, error) {
 	switch {
-	case strings.HasSuffix(alg, "#sha256"), alg == "":
+	case strings.HasSuffix(alg, "#sha256"):
 		h := sha256.Sum256(data)
 		return h[:], nil
-	case strings.HasSuffix(alg, "#sha1"):
-		h := sha1.Sum(data)
+	case strings.HasSuffix(alg, "#sha384"):
+		h := sha512.Sum384(data)
 		return h[:], nil
+	case strings.HasSuffix(alg, "#sha512"):
+		h := sha512.Sum512(data)
+		return h[:], nil
+	case strings.HasSuffix(alg, "#sha1"), alg == "":
+		return nil, fmt.Errorf("weak or missing XMLDSig DigestMethod rejected: %q", alg)
 	default:
 		return nil, fmt.Errorf("unsupported XMLDSig DigestMethod: %s", alg)
 	}
@@ -648,8 +975,12 @@ func rsaHashForAlg(alg string) (crypto.Hash, error) {
 	switch {
 	case strings.HasSuffix(alg, "#rsa-sha256"):
 		return crypto.SHA256, nil
-	case strings.HasSuffix(alg, "#rsa-sha1"):
-		return crypto.SHA1, nil
+	case strings.HasSuffix(alg, "#rsa-sha384"):
+		return crypto.SHA384, nil
+	case strings.HasSuffix(alg, "#rsa-sha512"):
+		return crypto.SHA512, nil
+	case strings.HasSuffix(alg, "#rsa-sha1"), alg == "":
+		return 0, fmt.Errorf("weak or missing XMLDSig SignatureMethod rejected: %q", alg)
 	default:
 		return 0, fmt.Errorf("unsupported XMLDSig SignatureMethod: %s", alg)
 	}

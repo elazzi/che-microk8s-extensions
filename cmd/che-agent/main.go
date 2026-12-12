@@ -77,6 +77,10 @@ func main() {
 		Addr:              *httpAddr,
 		Handler:           agent.NewHTTPHandlerWithOptions(tracker, scriptRunner, probePorts),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

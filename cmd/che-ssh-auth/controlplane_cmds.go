@@ -28,6 +28,27 @@ func lifecycleBaseURL(flagVal string) (string, error) {
 	return base, nil
 }
 
+func doControlPlaneRequest(client *http.Client, method, targetURL string, body []byte) (*http.Response, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, targetURL, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if intTok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN")); intTok != "" {
+		req.Header.Set("X-Che-Internal-Token", intTok)
+	}
+	if apiTok := strings.TrimSpace(os.Getenv("CHE_API_TOKEN")); apiTok != "" {
+		req.Header.Set("Authorization", "Bearer "+apiTok)
+	}
+	return client.Do(req)
+}
+
 // runList implements `che-ssh-auth list`.
 func runList(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
@@ -40,7 +61,7 @@ func runList(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(base + "/v1/workspaces")
+	resp, err := doControlPlaneRequest(&http.Client{Timeout: 5 * time.Second}, http.MethodGet, base+"/v1/workspaces", nil)
 	if err != nil {
 		return err
 	}
@@ -92,7 +113,7 @@ func runTemplates(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		resp, err := client.Get(base + "/v1/templates")
+		resp, err := doControlPlaneRequest(client, http.MethodGet, base+"/v1/templates", nil)
 		if err != nil {
 			return err
 		}
@@ -142,7 +163,7 @@ func runTemplates(args []string, stdout, stderr io.Writer) error {
 			"allowed_entra_groups": grpList,
 			"copilot_policy":       strings.TrimSpace(*copilot),
 		})
-		resp, err := client.Post(base+"/v1/templates/publish", "application/json", bytes.NewReader(body))
+		resp, err := doControlPlaneRequest(client, http.MethodPost, base+"/v1/templates/publish", body)
 		if err != nil {
 			return err
 		}
@@ -171,7 +192,7 @@ func runTemplates(args []string, stdout, stderr io.Writer) error {
 			"template_name": strings.TrimSpace(*name),
 			"version":       strings.TrimSpace(*version),
 		})
-		resp, err := client.Post(base+"/v1/templates/promote", "application/json", bytes.NewReader(body))
+		resp, err := doControlPlaneRequest(client, http.MethodPost, base+"/v1/templates/promote", body)
 		if err != nil {
 			return err
 		}
@@ -206,7 +227,7 @@ func runShares(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		resp, err := client.Get(base + "/v1/shares")
+		resp, err := doControlPlaneRequest(client, http.MethodGet, base+"/v1/shares", nil)
 		if err != nil {
 			return err
 		}
@@ -262,7 +283,7 @@ func runShares(args []string, stdout, stderr io.Writer) error {
 			"visibility":           strings.TrimSpace(*visibility),
 			"allowed_entra_groups": grpList,
 		})
-		resp, err := client.Post(base+"/v1/shares", "application/json", bytes.NewReader(body))
+		resp, err := doControlPlaneRequest(client, http.MethodPost, base+"/v1/shares", body)
 		if err != nil {
 			return err
 		}
@@ -286,8 +307,7 @@ func runShares(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		req, _ := http.NewRequest(http.MethodDelete, base+"/v1/shares?id="+url.QueryEscape(strings.TrimSpace(*id)), nil)
-		resp, err := client.Do(req)
+		resp, err := doControlPlaneRequest(client, http.MethodDelete, base+"/v1/shares?id="+url.QueryEscape(strings.TrimSpace(*id)), nil)
 		if err != nil {
 			return err
 		}
@@ -320,7 +340,7 @@ func runLogs(args []string, stdout, stderr io.Writer) error {
 	if ws == "" {
 		return errors.New("--workspace is required")
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(base + "/v1/builds/logs?workspace=" + url.QueryEscape(ws))
+	resp, err := doControlPlaneRequest(&http.Client{Timeout: 5 * time.Second}, http.MethodGet, base+"/v1/builds/logs?workspace="+url.QueryEscape(ws), nil)
 	if err != nil {
 		return err
 	}
@@ -358,7 +378,7 @@ func runQuotas(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		resp, err := client.Get(base + "/v1/quotas")
+		resp, err := doControlPlaneRequest(client, http.MethodGet, base+"/v1/quotas", nil)
 		if err != nil {
 			return err
 		}
@@ -403,7 +423,7 @@ func runQuotas(args []string, stdout, stderr io.Writer) error {
 			"max_memory_gib":  *maxMem,
 			"max_storage_gib": *maxStorage,
 		})
-		resp, err := client.Post(base+"/v1/quotas", "application/json", bytes.NewReader(body))
+		resp, err := doControlPlaneRequest(client, http.MethodPost, base+"/v1/quotas", body)
 		if err != nil {
 			return err
 		}
@@ -441,7 +461,7 @@ func runNotify(args []string, stdout, stderr io.Writer) error {
 		"title":   *title,
 		"message": *message,
 	})
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(base+"/v1/notifications/test", "application/json", bytes.NewReader(body))
+	resp, err := doControlPlaneRequest(&http.Client{Timeout: 5 * time.Second}, http.MethodPost, base+"/v1/notifications/test", body)
 	if err != nil {
 		return err
 	}
@@ -465,7 +485,7 @@ func runInsights(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(base + "/v1/insights/summary")
+	resp, err := doControlPlaneRequest(&http.Client{Timeout: 5 * time.Second}, http.MethodGet, base+"/v1/insights/summary", nil)
 	if err != nil {
 		return err
 	}
@@ -503,10 +523,11 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 	if len(rest) == 0 {
 		return errors.New("workspace name is required (usage: che-ssh-auth ssh [--ssh-config path] <workspace> [cmd...])")
 	}
-	hostAlias := rest[0]
-	if !strings.HasPrefix(hostAlias, "che.") {
-		hostAlias = "che." + hostAlias
+	wsOnly := strings.TrimPrefix(rest[0], "che.")
+	if err := validateSSHWorkspace(wsOnly); err != nil {
+		return err
 	}
+	hostAlias := "che." + wsOnly
 	sshArgs := make([]string, 0, len(rest)+3)
 	if strings.TrimSpace(*sshCfg) != "" {
 		sshArgs = append(sshArgs, "-F", strings.TrimSpace(*sshCfg))

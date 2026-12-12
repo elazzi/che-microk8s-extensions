@@ -368,6 +368,9 @@ func TestCASignAndHTTPServer(t *testing.T) {
 	if _, ok := cert.Extensions["permit-port-forwarding"]; !ok {
 		t.Fatalf("missing permit-port-forwarding extension")
 	}
+	if _, ok := cert.Extensions["permit-agent-forwarding"]; ok {
+		t.Fatalf("expected permit-agent-forwarding disabled by default")
+	}
 
 	// 4. POST /v1/sign without Authorization header -> 401
 	unauthReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/sign", bytes.NewReader(reqBody))
@@ -378,5 +381,87 @@ func TestCASignAndHTTPServer(t *testing.T) {
 	unauthResp.Body.Close()
 	if unauthResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauth status=%d, want 401", unauthResp.StatusCode)
+	}
+}
+
+func TestSSHCA_H05_RequiresIssuerAudienceRejectsWeakRSAAndRevokedSCIMUsers(t *testing.T) {
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	// 1. Empty Issuer or Audience must fail closed!
+	if _, err := sshca.NewOIDCVerifier(sshca.OIDCVerifierConfig{
+		Audience:   "app",
+		StaticKeys: map[string]*rsa.PublicKey{"k": &rsaKey.PublicKey},
+	}); err == nil {
+		t.Fatal("expected NewOIDCVerifier with empty Issuer to fail closed")
+	}
+	if _, err := sshca.NewOIDCVerifier(sshca.OIDCVerifierConfig{
+		Issuer:     "https://login.example/v2.0",
+		StaticKeys: map[string]*rsa.PublicKey{"k": &rsaKey.PublicKey},
+	}); err == nil {
+		t.Fatal("expected NewOIDCVerifier with empty Audience to fail closed")
+	}
+
+	// 2. Weak 1024-bit RSA key must be rejected!
+	weakKey, _ := rsa.GenerateKey(rand.Reader, 1024)
+	if _, err := sshca.NewOIDCVerifier(sshca.OIDCVerifierConfig{
+		Issuer:     "https://login.example/v2.0",
+		Audience:   "app",
+		StaticKeys: map[string]*rsa.PublicKey{"weak": &weakKey.PublicKey},
+	}); !errors.Is(err, sshca.ErrWeakKey) {
+		t.Fatalf("expected ErrWeakKey for 1024-bit RSA key, got %v", err)
+	}
+
+	// 3. SCIM-revoked user must be denied SSH certificate signing (403) with X-Che-Internal-Token verified!
+	var gotInternalTok string
+	lcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotInternalTok = r.Header.Get("X-Che-Internal-Token")
+		if r.URL.Path == "/v1/scim/revoked" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"revoked":["revoked-user@corp.example"]}`))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer lcSrv.Close()
+
+	ca, _ := sshca.NewCA(sshca.CAConfig{AutoGenerate: true})
+	verifier, _ := sshca.NewOIDCVerifier(sshca.OIDCVerifierConfig{
+		Issuer:     "https://login.example/v2.0",
+		Audience:   "app",
+		StaticKeys: map[string]*rsa.PublicKey{"k1": &rsaKey.PublicKey},
+	})
+	srv, _ := sshca.NewServer(sshca.ServerConfig{
+		CA:               ca,
+		Verifier:         verifier,
+		LifecycleURL:     lcSrv.URL,
+		AuditURL:         lcSrv.URL,
+		InternalAPIToken: "sshca-internal-secret",
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	userPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	userSSHPub, _ := ssh.NewPublicKey(userPub)
+	jwtTok := signTestRS256JWT(t, rsaKey, "RS256", "k1", map[string]any{
+		"iss":                "https://login.example/v2.0",
+		"aud":                "app",
+		"exp":                time.Now().Add(time.Hour).Unix(),
+		"preferred_username": "revoked-user@corp.example",
+	})
+	reqBody, _ := json.Marshal(sshca.SignHTTPRequest{
+		PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(userSSHPub))),
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/sign", bytes.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer "+jwtTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/sign: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected SCIM-revoked user denied SSH cert (403), got %d", resp.StatusCode)
+	}
+	if gotInternalTok != "sshca-internal-secret" {
+		t.Fatalf("expected X-Che-Internal-Token sent to lifecycle controller, got %q", gotInternalTok)
 	}
 }

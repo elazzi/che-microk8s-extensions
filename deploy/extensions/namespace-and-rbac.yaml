@@ -2,10 +2,11 @@
 #
 # Namespaces, ServiceAccounts, and minimal least-privilege RBAC for the
 # Eclipse Che Ubuntu MicroK8s extensions suite:
-#   - che-policy-webhook        (Validating + Mutating Admission Webhook)
-#   - che-ssh-ca                (Entra ID OIDC -> OpenSSH User CA)
-#   - che-copilot-egress-proxy  (GitHub Copilot Enterprise-only L7 forward proxy)
-#   - che-lifecycle-controller  (Server-side unified activity autostop & audit)
+#   - che-policy-webhook        (Validating + Mutating Admission Webhook; zero apiserver RBAC)
+#   - che-ssh-ca                (Entra ID OIDC -> OpenSSH User/Host CA; zero apiserver RBAC)
+#   - che-copilot-egress-proxy  (GitHub Copilot Enterprise-only L7 forward proxy; zero apiserver RBAC)
+#   - che-ssh-relay             (Stateless HTTP 101 Upgrade SSH Relay; zero apiserver RBAC)
+#   - che-lifecycle-controller  (Workspace autostop + dynamic per-namespace RoleBinding to che-workspace-manager)
 ---
 apiVersion: v1
 kind: Namespace
@@ -14,6 +15,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: che-microk8s-extensions
     pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
 ---
 apiVersion: v1
 kind: Namespace
@@ -22,6 +24,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: che-microk8s-extensions
     templates.che.eclipse.org/catalog: "true"
+    pod-security.kubernetes.io/enforce: restricted
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -31,6 +34,7 @@ metadata:
   labels:
     app.kubernetes.io/name: che-policy-webhook
     app.kubernetes.io/part-of: che-microk8s-extensions
+automountServiceAccountToken: false
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -40,6 +44,7 @@ metadata:
   labels:
     app.kubernetes.io/name: che-ssh-ca
     app.kubernetes.io/part-of: che-microk8s-extensions
+automountServiceAccountToken: false
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -49,6 +54,17 @@ metadata:
   labels:
     app.kubernetes.io/name: che-copilot-egress-proxy
     app.kubernetes.io/part-of: che-microk8s-extensions
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-ssh-relay
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-relay
+    app.kubernetes.io/part-of: che-microk8s-extensions
+automountServiceAccountToken: false
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -59,38 +75,27 @@ metadata:
     app.kubernetes.io/name: che-lifecycle-controller
     app.kubernetes.io/part-of: che-microk8s-extensions
 ---
-# Minimal RBAC for che-policy-webhook: read-only access to catalog templates
+# Workspace-scoped ClusterRole bound ONLY via per-namespace RoleBinding inside
+# isolated `<user>-che` namespaces (never cluster-wide).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: che-policy-webhook
+  name: che-workspace-manager
   labels:
-    app.kubernetes.io/name: che-policy-webhook
+    app.kubernetes.io/name: che-lifecycle-controller
     app.kubernetes.io/part-of: che-microk8s-extensions
 rules:
-  - apiGroups: ["workspace.devfile.io"]
-    resources: ["devworkspacetemplates"]
-    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims", "resourcequotas"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch", "create", "delete"]
 ---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: che-policy-webhook
-  labels:
-    app.kubernetes.io/name: che-policy-webhook
-    app.kubernetes.io/part-of: che-microk8s-extensions
-subjects:
-  - kind: ServiceAccount
-    name: che-policy-webhook
-    namespace: che-extensions
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: che-policy-webhook
----
-# Minimal RBAC for che-lifecycle-controller: read/patch DevWorkspaces for
-# server-side idle autostop and weekday cron autostart, plus per-user
-# <user>-che Namespace, ResourceQuota, dedicated RWO PVC, and isolated Pod provisioning.
+# Least-privilege cluster-level RBAC for che-lifecycle-controller:
+# - Zero cluster-wide write permissions on pods, persistentvolumeclaims, or resourcequotas!
+# - Creates `<user>-che` namespaces and binds ClusterRole/che-workspace-manager strictly
+#   within `<user>-che` namespaces via per-namespace RoleBinding.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -103,8 +108,24 @@ rules:
     resources: ["devworkspaces"]
     verbs: ["get", "list", "watch", "patch"]
   - apiGroups: [""]
-    resources: ["namespaces", "resourcequotas", "persistentvolumeclaims", "pods"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims", "resourcequotas"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "create", "update", "patch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["che-workspace-manager"]
+    verbs: ["bind"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -122,67 +143,43 @@ roleRef:
   kind: ClusterRole
   name: che-lifecycle-controller
 ---
-# Minimal RBAC for che-copilot-egress-proxy: read-only pod IP -> workspace
-# correlation for enterprise AI egress audit logging.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+# Hard Kubernetes CEL admission guard preventing che-lifecycle-controller from ever
+# binding roles or writing workload resources outside `<user>-che` namespaces.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
 metadata:
-  name: che-copilot-egress-proxy
+  name: che-deny-lifecycle-reserved-namespaces
   labels:
-    app.kubernetes.io/name: che-copilot-egress-proxy
     app.kubernetes.io/part-of: che-microk8s-extensions
-rules:
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["", "rbac.authorization.k8s.io", "snapshot.storage.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "PATCH", "DELETE"]
+        resources: ["pods", "persistentvolumeclaims", "resourcequotas", "rolebindings", "volumesnapshots"]
+        scope: Namespaced
+  validations:
+    - expression: >-
+        request.userInfo.username != 'system:serviceaccount:che-extensions:che-lifecycle-controller' ||
+        (
+          request.namespace.endsWith('-che') &&
+          !request.namespace.startsWith('kube-') &&
+          !(request.namespace in ['default', 'che-extensions', 'che-templates', 'eclipse-che'])
+        )
+      message: "che-lifecycle-controller may only manage resources inside isolated <user>-che workspace namespaces."
 ---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: che-copilot-egress-proxy
+  name: che-deny-lifecycle-reserved-namespaces
   labels:
-    app.kubernetes.io/name: che-copilot-egress-proxy
     app.kubernetes.io/part-of: che-microk8s-extensions
-subjects:
-  - kind: ServiceAccount
-    name: che-copilot-egress-proxy
-    namespace: che-extensions
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: che-copilot-egress-proxy
----
-# Minimal RBAC for che-ssh-ca: read-only access to publish/sync CA pubkey ConfigMap
-# in che-extensions (optional) without any cluster-wide write privileges.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: che-ssh-ca
-  namespace: che-extensions
-  labels:
-    app.kubernetes.io/name: che-ssh-ca
-    app.kubernetes.io/part-of: che-microk8s-extensions
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "list", "watch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: che-ssh-ca
-  namespace: che-extensions
-  labels:
-    app.kubernetes.io/name: che-ssh-ca
-    app.kubernetes.io/part-of: che-microk8s-extensions
-subjects:
-  - kind: ServiceAccount
-    name: che-ssh-ca
-    namespace: che-extensions
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: che-ssh-ca
+spec:
+  policyName: che-deny-lifecycle-reserved-namespaces
+  validationActions:
+    - Deny
 ---
 # Allow authenticated Entra ID developers to read approved catalog templates
 # in che-templates so che-dashboard can display group-filtered catalog cards.

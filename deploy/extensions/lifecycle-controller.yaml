@@ -2,12 +2,6 @@
 #
 # che-lifecycle-controller: Server-side unified activity autostop, cron
 # autostart, and central JSONL compliance audit sink (:8090).
-#
-# Ingests POST /v1/activity heartbeats from che-agent across BOTH native
-# Windows VS Code Remote-SSH sessions and browser che-code (/activity/tick),
-# patches idle DevWorkspaces (spec.started = false with
-# controller.devfile.io/stopped-by: inactivity), enforces compliance
-# MaxDeadline limits, and ingests POST /v1/audit JSONL events for SIEM export.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -42,7 +36,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: che-lifecycle-controller
-          image: ghcr.io/elazzi/che-lifecycle-controller:latest
+          image: ghcr.io/elazzi/che-lifecycle-controller:v2.0.1
           imagePullPolicy: IfNotPresent
           env:
             - name: LIFECYCLE_ADDR
@@ -59,6 +53,20 @@ spec:
               value: "/var/lib/che-lifecycle"
             - name: CHE_WORKSPACE_STORAGE_CLASS
               value: "powerstore-ext4"
+            - name: CHE_AGENT_EXECUTION_MODE
+              value: "in-pod"
+            - name: CHE_INTERNAL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: che-control-plane-secrets
+                  key: internal-api-token
+                  optional: false
+            - name: CHE_SSH_RELAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: che-ssh-relay-secret
+                  key: relay-token
+                  optional: false
             - name: NOTIFY_WEBHOOK_URL
               value: ""
           ports:
@@ -96,8 +104,6 @@ spec:
             - name: state-data
               mountPath: /var/lib/che-lifecycle
       volumes:
-        # In production, replace emptyDir with a PowerStore PVC or ship stdout
-        # JSONL directly to Fluent Bit / Vector / SIEM.
         - name: audit-logs
           emptyDir:
             sizeLimit: 1Gi

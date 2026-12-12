@@ -11,7 +11,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -23,11 +25,13 @@ const maxSignRequestBytes = 64 << 10 // 64 KiB
 
 // ServerConfig configures the che-ssh-ca HTTP API server.
 type ServerConfig struct {
-	CA         *CA
-	Verifier   *OIDCVerifier
-	AuditURL   string
-	HTTPClient *http.Client
-	Logger     *log.Logger
+	CA               *CA
+	Verifier         *OIDCVerifier
+	AuditURL         string
+	LifecycleURL     string
+	InternalAPIToken string
+	HTTPClient       *http.Client
+	Logger           *log.Logger
 }
 
 // SignHTTPRequest is the JSON body accepted by POST /v1/sign.
@@ -38,13 +42,19 @@ type SignHTTPRequest struct {
 
 // Server exposes the che-ssh-ca HTTP endpoints (/healthz, /ca.pub, /v1/sign).
 type Server struct {
-	ca         *CA
-	verifier   *OIDCVerifier
-	auditURL   string
-	httpClient *http.Client
-	logger     *log.Logger
-	metrics    *metrics.Registry
-	mux        *http.ServeMux
+	ca            *CA
+	verifier      *OIDCVerifier
+	auditURL      string
+	lifecycleURL  string
+	internalToken string
+	httpClient    *http.Client
+	logger        *log.Logger
+	metrics       *metrics.Registry
+	mux           *http.ServeMux
+
+	revMu        sync.RWMutex
+	revokedUsers map[string]bool
+	revokedSync  time.Time
 }
 
 // NewServer constructs an HTTP handler for che-ssh-ca.
@@ -64,16 +74,34 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		logger = log.Default()
 	}
 
+	auditBase := strings.TrimRight(strings.TrimSpace(cfg.AuditURL), "/")
+	auditBase = strings.TrimSuffix(auditBase, "/v1/audit")
+	lcBase := strings.TrimRight(strings.TrimSpace(cfg.LifecycleURL), "/")
+	if lcBase == "" {
+		lcBase = strings.TrimRight(strings.TrimSpace(os.Getenv("CHE_LIFECYCLE_URL")), "/")
+	}
+	if lcBase == "" && auditBase != "" {
+		lcBase = auditBase
+	}
+
+	internalTok := strings.TrimSpace(cfg.InternalAPIToken)
+	if internalTok == "" {
+		internalTok = strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN"))
+	}
+
 	reg := metrics.NewRegistry()
 	reg.RegisterHelp("che_ssh_ca_sign_requests_total", "counter", "Total OpenSSH user certificate sign requests handled by che-ssh-ca.")
 	s := &Server{
-		ca:         cfg.CA,
-		verifier:   cfg.Verifier,
-		auditURL:   strings.TrimRight(strings.TrimSpace(cfg.AuditURL), "/"),
-		httpClient: client,
-		logger:     logger,
-		metrics:    reg,
-		mux:        http.NewServeMux(),
+		ca:            cfg.CA,
+		verifier:      cfg.Verifier,
+		auditURL:      auditBase,
+		lifecycleURL:  lcBase,
+		internalToken: internalTok,
+		httpClient:    client,
+		logger:        logger,
+		metrics:       reg,
+		mux:           http.NewServeMux(),
+		revokedUsers:  make(map[string]bool),
 	}
 
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
@@ -112,6 +140,68 @@ func (s *Server) handleCAPub(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// isUserRevoked checks live SCIM 2.0 user deactivation/deletion state from <lifecycleURL>/v1/scim/revoked.
+func (s *Server) isUserRevoked(ctx context.Context, principal string) bool {
+	key := strings.ToLower(strings.TrimSpace(principal))
+	if key == "" {
+		return true
+	}
+	if s.lifecycleURL == "" {
+		return false
+	}
+
+	s.revMu.RLock()
+	if !s.revokedSync.IsZero() && time.Since(s.revokedSync) <= time.Second {
+		rev := s.revokedUsers[key]
+		s.revMu.RUnlock()
+		return rev
+	}
+	s.revMu.RUnlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, s.lifecycleURL+"/v1/scim/revoked", nil)
+	if err != nil {
+		return false
+	}
+	if s.internalToken != "" {
+		req.Header.Set("X-Che-Internal-Token", s.internalToken)
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		s.revMu.RLock()
+		rev := s.revokedUsers[key]
+		s.revMu.RUnlock()
+		return rev
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		s.revMu.RLock()
+		rev := s.revokedUsers[key]
+		s.revMu.RUnlock()
+		return rev
+	}
+	var doc struct {
+		Revoked []string `json:"revoked"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&doc); err != nil {
+		return false
+	}
+
+	next := make(map[string]bool, len(doc.Revoked))
+	for _, u := range doc.Revoked {
+		if k := strings.ToLower(strings.TrimSpace(u)); k != "" {
+			next[k] = true
+		}
+	}
+	s.revMu.Lock()
+	s.revokedUsers = next
+	s.revokedSync = time.Now()
+	rev := s.revokedUsers[key]
+	s.revMu.Unlock()
+	return rev
+}
+
 func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -138,7 +228,24 @@ func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxSignRequestBytes))
+	principal := claims.Principal()
+	if s.isUserRevoked(r.Context(), principal) {
+		s.logger.Printf("ssh-ca: denied cert for SCIM-revoked principal %q from %s", principal, r.RemoteAddr)
+		s.metrics.IncCounter("che_ssh_ca_sign_requests_total", map[string]string{"outcome": "denied"})
+		s.emitAudit(r.Context(), auditPayload{
+			Action:   "ssh.cert.denied",
+			Actor:    principal,
+			Groups:   claims.Groups,
+			SourceIP: r.RemoteAddr,
+			Outcome:  "denied",
+			Reason:   "SCIM user deactivated or revoked",
+		})
+		writeJSONError(w, http.StatusForbidden, "user account is deactivated or revoked")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxSignRequestBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
 		return
@@ -177,7 +284,7 @@ func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
 	s.metrics.IncCounter("che_ssh_ca_sign_requests_total", map[string]string{"outcome": "allowed"})
 	s.emitAudit(r.Context(), auditPayload{
 		Action:   "ssh.cert.issued",
-		Actor:    claims.Principal(),
+		Actor:    principal,
 		Groups:   claims.Groups,
 		SourceIP: r.RemoteAddr,
 		Outcome:  "allowed",
@@ -219,6 +326,9 @@ func (s *Server) emitAudit(ctx context.Context, ev auditPayload) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if s.internalToken != "" {
+		req.Header.Set("X-Che-Internal-Token", s.internalToken)
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		s.logger.Printf("ssh-ca: audit emit warning: %v", err)

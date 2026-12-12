@@ -67,6 +67,9 @@ type Config struct {
 	// RemoteURL optionally forwards recorded events asynchronously to a central
 	// audit collector endpoint (e.g. http://che-lifecycle-controller:8090/v1/audit).
 	RemoteURL string
+	// InternalAPIToken is sent as X-Che-Internal-Token when forwarding to RemoteURL
+	// (defaults to CHE_INTERNAL_API_TOKEN when empty).
+	InternalAPIToken string
 	// HTTPClient is an optional HTTP client used when RemoteURL is set.
 	HTTPClient *http.Client
 	// Clock overrides time.Now for deterministic testing.
@@ -76,17 +79,18 @@ type Config struct {
 // Logger is a thread-safe structured JSONL audit logger backed by an optional
 // append-only file, an optional stream mirror, and an in-memory ring buffer.
 type Logger struct {
-	mu           sync.Mutex
-	file         *os.File
-	mirror       io.Writer
-	ring         []Event
-	ringCap      int
-	ringHead     int
-	ringCount    int
-	remoteURL    string
-	httpClient   *http.Client
-	clock        func() time.Time
-	closed       bool
+	mu            sync.Mutex
+	file          *os.File
+	mirror        io.Writer
+	ring          []Event
+	ringCap       int
+	ringHead      int
+	ringCount     int
+	remoteURL     string
+	internalToken string
+	httpClient    *http.Client
+	clock         func() time.Time
+	closed        bool
 }
 
 // NewLogger constructs a new audit Logger.
@@ -104,11 +108,11 @@ func NewLogger(cfg Config) (*Logger, error) {
 	if cfg.FilePath != "" {
 		dir := filepath.Dir(cfg.FilePath)
 		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o750); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("create audit log directory %q: %w", dir, err)
 			}
 		}
-		opened, err := os.OpenFile(cfg.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+		opened, err := os.OpenFile(cfg.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("open audit log file %q: %w", cfg.FilePath, err)
 		}
@@ -119,15 +123,20 @@ func NewLogger(cfg Config) (*Logger, error) {
 	if client == nil && cfg.RemoteURL != "" {
 		client = &http.Client{Timeout: 3 * time.Second}
 	}
+	internalTok := strings.TrimSpace(cfg.InternalAPIToken)
+	if internalTok == "" {
+		internalTok = strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN"))
+	}
 
 	return &Logger{
-		file:       f,
-		mirror:     cfg.MirrorWriter,
-		ring:       make([]Event, capacity),
-		ringCap:    capacity,
-		remoteURL:  strings.TrimSpace(cfg.RemoteURL),
-		httpClient: client,
-		clock:      clock,
+		file:          f,
+		mirror:        cfg.MirrorWriter,
+		ring:          make([]Event, capacity),
+		ringCap:       capacity,
+		remoteURL:     strings.TrimSpace(cfg.RemoteURL),
+		internalToken: internalTok,
+		httpClient:    client,
+		clock:         clock,
 	}, nil
 }
 
@@ -212,6 +221,9 @@ func (l *Logger) forwardRemote(remoteURL string, client *http.Client, payload []
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if l.internalToken != "" {
+		req.Header.Set("X-Che-Internal-Token", l.internalToken)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return

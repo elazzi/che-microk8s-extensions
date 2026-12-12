@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Current-State Contract — Eclipse Che Enterprise Extensions (`v2.0.0`)
+# Current-State Contract — Eclipse Che Enterprise Extensions (`v2.0.1`)
 
-**Baseline:** `v2.0.0` (`main`), reviewed `2026-12-12`.  
+**Baseline:** `v2.0.1` (`main`), reviewed `2026-12-12`.  
 **License:** 100% clean-room `EPL-2.0` (zero AGPL code copied from external AGPL repositories).  
-**Automated Gate:** `GOPROXY=off make check` — `28/28` Go packages PASS under `-race` (including `pkg/store` PostgreSQL/SSE HA and `pkg/scalebench` 300-concurrent-developer × 50M-LOC scale benchmark), `27` YAML/JSON files PASS `scripts/validate-manifests.py`.
+**Automated Gate:** `GOPROXY=off make check` — `29/29` Go packages PASS under `-race` (`0` OSV CVEs on `go 1.26.12` + `x/crypto v0.59.0`, including `pkg/netguard`, `pkg/store` PostgreSQL/SSE HA, and `pkg/scalebench` 300-concurrent-developer × 50M-LOC scale benchmark), `28` YAML/JSON files (`79` documents) PASS `scripts/validate-manifests.py`.
 
 This one-page contract separates capabilities **verified live in code and on Ubuntu 24.04 + MicroK8s `v1.31.14` (AWS `eu-west-1` Private VPC + Client VPN lab)** from **open physical hardware and corporate owner gates** that require customer infrastructure to complete final site acceptance.
 

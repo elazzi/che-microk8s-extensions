@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: EPL-2.0
 #
-# In-cluster Redis session store for Eclipse Che's oauth2-proxy gateway.
+# Hardened in-cluster Redis session store for Eclipse Che's oauth2-proxy gateway.
 #
-# Azure Entra ID ID tokens with group claims regularly exceed browser 4 KB
-# cookie limits, causing cookie-splitting or HTTP 400 Request Header Too Large
-# errors behind Traefik/Nginx. Storing oauth2-proxy sessions in Redis keeps
-# browser cookies tiny while preserving full Entra ID id_token & groups claims.
+# Pre-create Secret `che-redis-secret` in `eclipse-che`:
+#   kubectl -n eclipse-che create secret generic che-redis-secret \
+#     --from-literal=redis-password="$(openssl rand -hex 32)"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -28,6 +27,7 @@ spec:
         app.kubernetes.io/component: session-store
         app.kubernetes.io/part-of: che.eclipse.org
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 999
@@ -37,8 +37,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: redis
-          image: redis:7.4-alpine
+          image: redis:7.4.9-alpine
           imagePullPolicy: IfNotPresent
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: che-redis-secret
+                  key: redis-password
+                  optional: false
           args:
             - "--save"
             - ""
@@ -48,6 +55,8 @@ spec:
             - "256mb"
             - "--maxmemory-policy"
             - "allkeys-lru"
+            - "--requirepass"
+            - "$(REDIS_PASSWORD)"
           ports:
             - name: redis
               containerPort: 6379
@@ -66,17 +75,13 @@ spec:
               drop:
                 - ALL
           livenessProbe:
-            exec:
-              command:
-                - redis-cli
-                - ping
+            tcpSocket:
+              port: redis
             initialDelaySeconds: 10
             periodSeconds: 15
           readinessProbe:
-            exec:
-              command:
-                - redis-cli
-                - ping
+            tcpSocket:
+              port: redis
             initialDelaySeconds: 5
             periodSeconds: 10
           volumeMounts:
@@ -106,3 +111,27 @@ spec:
       port: 6379
       targetPort: redis
       protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: che-redis-ingress
+  namespace: eclipse-che
+  labels:
+    app.kubernetes.io/name: che-redis
+    app.kubernetes.io/part-of: che.eclipse.org
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: che-redis
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              component: che-gateway
+      ports:
+        - protocol: TCP
+          port: 6379

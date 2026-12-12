@@ -4,6 +4,7 @@ kind: Kustomization
 
 resources:
   - namespace-and-rbac.yaml
+  - postgres.yaml
   - policy-webhook.yaml
   - ssh-ca.yaml
   - copilot-egress-proxy.yaml

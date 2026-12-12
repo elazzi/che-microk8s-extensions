@@ -78,3 +78,19 @@ spec:
     - name: http
       port: {{ .Values.podSync.port }}
       targetPort: {{ .Values.podSync.port }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-ssh-relay
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: che-ssh-relay
+    {{- include "che-microk8s-extensions.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: che-ssh-relay
+  ports:
+    - name: http
+      port: {{ .Values.sshRelay.port }}
+      targetPort: {{ .Values.sshRelay.port }}

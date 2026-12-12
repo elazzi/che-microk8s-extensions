@@ -47,3 +47,21 @@ func TestBootstrapMonorepoWorkspace_SeedsWatcherExcludesAndGitManyFiles(t *testi
 		t.Fatalf("expected existing settings.json preserved, got %s", string(after))
 	}
 }
+
+func TestBootstrapMonorepoWorkspace_RefusesDanglingSymlinkEscape(t *testing.T) {
+	outsideDir := t.TempDir()
+	victimPath := filepath.Join(outsideDir, "escaped.txt")
+
+	wsDir := t.TempDir()
+	if err := os.Symlink(victimPath, filepath.Join(wsDir, ".gitconfig.monorepo")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	err := BootstrapMonorepoWorkspace(wsDir, MonorepoProfile{})
+	if err == nil {
+		t.Fatal("expected BootstrapMonorepoWorkspace to reject symlink at .gitconfig.monorepo")
+	}
+	if _, statErr := os.Stat(victimPath); !os.IsNotExist(statErr) {
+		t.Fatalf("dangling symlink target %s must NOT be created! statErr=%v", victimPath, statErr)
+	}
+}

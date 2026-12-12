@@ -25,9 +25,9 @@ Source files, `go.mod`, `Makefile`, and `charts/che-microk8s-extensions/Chart.ya
 | Item | Value (`2026-12-12`) |
 | :--- | :--- |
 | **Remote** | `https://github.com/elazzi/che-microk8s-extensions.git` (`main`) |
-| **Release Baseline** | `v2.0.0` (Chart `2.0.0`, `consoleVersion = "v2.0.0"`, 300-User × 50M-LOC Scale Architecture) |
+| **Release Baseline** | `v2.0.1` (Chart `2.0.1`, `consoleVersion = "v2.0.1"`, 300-User × 50M-LOC Scale + Full Security & CVE Hardening) |
 | **Go Binaries (`cmd/`)** | 10 (`che-agent`, `che-console`, `che-copilot-egress-proxy`, `che-lifecycle-controller`, `che-local-oidc`, `che-pod-sync`, `che-policy-webhook`, `che-ssh-auth` + `.exe`, `che-ssh-ca`, `che-ssh-relay`) |
-| **Go Packages (`pkg/`)** | 27 (`28/28` packages tested under `go test -race` including `cmd/che-console`, `pkg/store`, `pkg/scalebench`) |
+| **Go Packages (`pkg/`)** | 28 (`29/29` packages tested under `go test -race` including `cmd/che-console`, `pkg/netguard`, `pkg/store`, `pkg/scalebench`; `0` OSV CVEs) |
 | **Companion Repos (`elazzi/*`)** | `che-dashboard`, `che-operator`, `devworkspace-operator`, `che` |
 
 ---

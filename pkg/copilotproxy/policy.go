@@ -4,6 +4,8 @@ package copilotproxy
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path"
 	"strings"
@@ -59,6 +61,9 @@ type Config struct {
 	DeniedHosts []string `yaml:"deniedHosts" json:"deniedHosts"`
 	// AllowedPorts restricts CONNECT target ports (defaults to [443]).
 	AllowedPorts []int `yaml:"allowedPorts" json:"allowedPorts"`
+	// AllowLoopbackDial is a test-only flag permitting resolved 127.0.0.1/::1 dials
+	// for local httptest.Server unit/scalebench tests (always false in production).
+	AllowLoopbackDial bool `yaml:"allowLoopbackDial,omitempty" json:"allowLoopbackDial,omitempty"`
 }
 
 // Policy enforces default-deny L7 host/port checks for GitHub Copilot Enterprise egress.
@@ -68,6 +73,14 @@ type Policy struct {
 	denyPatterns  []string
 	allowedPorts  map[int]struct{}
 	blockPublicGH bool
+}
+
+// AllowLoopbackDial reports whether test-only loopback dialing is enabled on this policy.
+func (p *Policy) AllowLoopbackDial() bool {
+	if p == nil {
+		return false
+	}
+	return p.cfg.AllowLoopbackDial
 }
 
 // ParseConfigYAML parses a YAML Config document.
@@ -88,6 +101,16 @@ func LoadConfigFile(filePath string) (Config, error) {
 	return ParseConfigYAML(raw)
 }
 
+func isRawIPLiteral(host string) bool {
+	if host == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	return net.ParseIP(host) != nil
+}
+
 // NewPolicy compiles a Config into an enforceable default-deny Policy.
 func NewPolicy(cfg Config) *Policy {
 	p := &Policy{
@@ -105,7 +128,6 @@ func NewPolicy(cfg Config) *Policy {
 		}
 	}
 
-	// Build explicit deny list (always includes third-party LLM providers).
 	seenDeny := make(map[string]struct{})
 	for _, h := range append(append([]string(nil), DefaultDeniedAIHosts...), cfg.DeniedHosts...) {
 		norm := normalizeHost(h)
@@ -118,7 +140,6 @@ func NewPolicy(cfg Config) *Policy {
 		}
 	}
 
-	// Determine whether public github.com should be blocked.
 	if cfg.EnterpriseDomainOnly {
 		p.blockPublicGH = true
 	} else if len(cfg.EnterpriseDomains) > 0 && !cfg.AllowPublicGitHubCom {
@@ -127,11 +148,10 @@ func NewPolicy(cfg Config) *Policy {
 		p.blockPublicGH = true
 	}
 
-	// Build explicit allowlist.
 	seenAllow := make(map[string]struct{})
 	addAllow := func(host string) {
 		norm := normalizeHost(host)
-		if norm == "" {
+		if norm == "" || isRawIPLiteral(norm) {
 			return
 		}
 		if _, ok := seenAllow[norm]; !ok {
@@ -150,7 +170,7 @@ func NewPolicy(cfg Config) *Policy {
 
 	for _, domain := range cfg.EnterpriseDomains {
 		d := normalizeHost(domain)
-		if d == "" {
+		if d == "" || isRawIPLiteral(d) {
 			continue
 		}
 		addAllow(d)
@@ -177,6 +197,11 @@ func (p *Policy) Evaluate(rawHost string, port int) (bool, string) {
 	host := normalizeHost(rawHost)
 	if host == "" {
 		return false, "empty target host"
+	}
+
+	// Unconditionally reject raw IPv4 / IPv6 literals (prevents direct IP SSRF & bypass of SNI/domain governance).
+	if isRawIPLiteral(host) {
+		return false, fmt.Sprintf("raw IP literal %q is forbidden; only approved GitHub Copilot Enterprise DNS hostnames are permitted", host)
 	}
 
 	if _, ok := p.allowedPorts[port]; !ok {
@@ -223,12 +248,13 @@ func normalizeHost(h string) string {
 	h = strings.TrimSpace(strings.ToLower(h))
 	h = strings.TrimPrefix(h, "[")
 	h = strings.TrimSuffix(h, "]")
+	if zoneIdx := strings.IndexByte(h, '%'); zoneIdx >= 0 {
+		h = h[:zoneIdx]
+	}
 	h = strings.TrimSuffix(h, ".")
 	return h
 }
 
-// matchHostPattern supports exact host matches and glob '*' wildcards
-// (e.g. "bedrock-runtime.*.amazonaws.com", "*.openai.azure.com").
 func matchHostPattern(pattern, host string) bool {
 	if pattern == host {
 		return true
@@ -236,10 +262,6 @@ func matchHostPattern(pattern, host string) bool {
 	if !strings.Contains(pattern, "*") {
 		return false
 	}
-	// Replace dots with slashes so path.Match treats '*' as matching within a single
-	// DNS label unless multiple labels are matched; actually for hostnames, checking
-	// label-by-label ensures "*.openai.com" matches "api.openai.com" and does not
-	// accidentally match across unrelated suffixes.
 	pLabels := strings.Split(pattern, ".")
 	hLabels := strings.Split(host, ".")
 	if len(pLabels) != len(hLabels) {

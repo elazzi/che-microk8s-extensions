@@ -233,7 +233,7 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 		ws.MaxDeadline = c.resolveMaxDeadline(now, hb)
 		ws.ActivityBumps++
 	} else {
-		if actor != "" {
+		if actor != "" && ws.Actor == "" {
 			ws.Actor = actor
 		}
 		if hb.IdleTTLSeconds > 0 {
@@ -241,8 +241,19 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 			ws.IdleTTLSeconds = int64(idleTTL.Seconds())
 			ws.DebounceWindow = debounceWindow
 		}
+		// Never allow heartbeats to push MaxDeadline beyond StartedAt + defaultMaxLifetime
+		// or overwrite an established compliance deadline with a later or forged past timestamp.
 		if hb.MaxDeadline != nil && !hb.MaxDeadline.IsZero() {
-			ws.MaxDeadline = hb.MaxDeadline.UTC()
+			candidate := hb.MaxDeadline.UTC()
+			if c.defaultMaxLifetime > 0 {
+				hardCap := ws.StartedAt.Add(c.defaultMaxLifetime)
+				if candidate.After(hardCap) {
+					candidate = hardCap
+				}
+			}
+			if ws.MaxDeadline.IsZero() || (candidate.After(now) && candidate.Before(ws.MaxDeadline)) {
+				ws.MaxDeadline = candidate
+			}
 		}
 
 		// 5% TTL debounce: only advance LastActivityAt once the elapsed gap meets or exceeds
@@ -265,16 +276,23 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 }
 
 func (c *Controller) resolveMaxDeadline(now time.Time, hb ActivityHeartbeat) time.Time {
-	if hb.MaxDeadline != nil && !hb.MaxDeadline.IsZero() {
-		return hb.MaxDeadline.UTC()
-	}
-	if hb.MaxLifetimeSeconds > 0 {
-		return now.Add(time.Duration(hb.MaxLifetimeSeconds) * time.Second)
-	}
+	var hardCap time.Time
 	if c.defaultMaxLifetime > 0 {
-		return now.Add(c.defaultMaxLifetime)
+		hardCap = now.Add(c.defaultMaxLifetime)
 	}
-	return time.Time{}
+	var candidate time.Time
+	switch {
+	case hb.MaxDeadline != nil && !hb.MaxDeadline.IsZero():
+		candidate = hb.MaxDeadline.UTC()
+	case hb.MaxLifetimeSeconds > 0:
+		candidate = now.Add(time.Duration(hb.MaxLifetimeSeconds) * time.Second)
+	default:
+		candidate = hardCap
+	}
+	if !hardCap.IsZero() && (candidate.IsZero() || candidate.After(hardCap)) {
+		candidate = hardCap
+	}
+	return candidate
 }
 
 // RegisterSchedule registers or updates a cron autostart schedule for a workspace.
@@ -581,9 +599,10 @@ func (c *Controller) handleActivity(w http.ResponseWriter, r *http.Request) {
 		writeLifecycleJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 	defer r.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeLifecycleJSONError(w, http.StatusBadRequest, "failed to read request body")
 		return
@@ -612,6 +631,20 @@ func (c *Controller) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	list := c.Workspaces()
+	caller := strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
+	if caller == "" {
+		caller = strings.TrimSpace(r.Header.Get("X-Forwarded-User"))
+	}
+	role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
+	if caller != "" && role != "admin" {
+		filtered := make([]WorkspaceState, 0, len(list))
+		for _, ws := range list {
+			if strings.EqualFold(strings.TrimSpace(ws.Actor), caller) {
+				filtered = append(filtered, ws)
+			}
+		}
+		list = filtered
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -631,8 +664,9 @@ func (c *Controller) handleSchedules(w http.ResponseWriter, r *http.Request) {
 			"schedules": list,
 		})
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 		defer r.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			writeLifecycleJSONError(w, http.StatusBadRequest, "failed to read body")
 			return

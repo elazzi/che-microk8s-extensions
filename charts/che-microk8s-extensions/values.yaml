@@ -4,7 +4,7 @@ templatesNamespace: che-templates
 
 image:
   registry: ghcr.io/elazzi
-  tag: "v2.0.0"
+  tag: "v2.0.1"
   pullPolicy: IfNotPresent
 
 entraID:
@@ -20,6 +20,11 @@ ssh:
   certTTL: "8h"
   multusNetwork: ""
 
+sshRelay:
+  port: 8092
+  replicas: 3
+  relayToken: ""
+
 copilotProxy:
   port: 3128
   enterpriseDomains:
@@ -30,6 +35,8 @@ copilotProxy:
 policyWebhook:
   requireCatalogTemplate: true
   port: 8443
+  caBundle: ""
+  stampSecret: ""
   templates:
     java-backend-copilot:
       allowedEntraGroups:
@@ -47,6 +54,7 @@ lifecycle:
   defaultMaxLifetime: "12h"
   checkInterval: "30s"
   workspaceStorageClass: "powerstore-ext4"
+  internalApiToken: ""
 
 podSync:
   port: 8095

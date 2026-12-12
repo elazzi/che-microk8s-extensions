@@ -18,11 +18,111 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 )
+
+var (
+	validSSHUserRe      = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9._-]{0,31}$`)
+	validSSHWorkspaceRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
+	validSSHHostRe      = regexp.MustCompile(`^[a-zA-Z0-9._:\[\]-]+$`)
+	validSafeURLCharsRe = regexp.MustCompile(`^[A-Za-z0-9._:/-]+$`)
+)
+
+func validateSSHUsername(u string) error {
+	if !validSSHUserRe.MatchString(u) {
+		return fmt.Errorf("invalid --user %q: must match ^[a-zA-Z_][a-zA-Z0-9._-]{0,31}$", u)
+	}
+	return nil
+}
+
+func validateSSHWorkspace(ws string) error {
+	if !validSSHWorkspaceRe.MatchString(ws) {
+		return fmt.Errorf("invalid --workspace %q: must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$", ws)
+	}
+	return nil
+}
+
+func validateSSHHost(h string) error {
+	if h == "" || !validSSHHostRe.MatchString(h) {
+		return fmt.Errorf("invalid --host %q: must contain only hostname/IP characters", h)
+	}
+	return nil
+}
+
+func validateStrictHostKeyChecking(val string, allowInsecureNo bool) (string, error) {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return "accept-new", nil
+	}
+	switch v {
+	case "yes", "accept-new":
+		return v, nil
+	case "no":
+		if allowInsecureNo {
+			return "no", nil
+		}
+		return "", errors.New("StrictHostKeyChecking=no is forbidden unless --insecure-ignore-host-key is explicitly set (use 'yes' or 'accept-new')")
+	default:
+		return "", fmt.Errorf("invalid --strict-host-key-checking %q (allowed: yes, accept-new)", val)
+	}
+}
+
+func validateSSHConfigURL(rawURL string) (string, error) {
+	u := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	if u == "" {
+		return "", errors.New("URL must not be empty")
+	}
+	if !validSafeURLCharsRe.MatchString(u) {
+		return "", fmt.Errorf("invalid URL %q: contains unsafe characters for OpenSSH ProxyCommand", rawURL)
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return "", fmt.Errorf("invalid URL %q: %w", rawURL, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", fmt.Errorf("invalid URL scheme %q (expected http or https)", parsed.Scheme)
+	}
+	if parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("invalid base URL %q: must not contain userinfo, query, or fragment", rawURL)
+	}
+	return u, nil
+}
+
+func validateSSHFilePath(p string) error {
+	if strings.TrimSpace(p) == "" {
+		return errors.New("SSH file path must not be empty")
+	}
+	if strings.ContainsAny(p, "\r\n\x00\"`$;|&<>") {
+		return fmt.Errorf("unsafe characters in SSH path %q", p)
+	}
+	return nil
+}
+
+func readTokenFromFileOrStdin(path string) (string, error) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return "", nil
+	}
+	var raw []byte
+	var err error
+	if p == "-" {
+		raw, err = io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
+	} else {
+		expanded, expErr := expandHomePath(p)
+		if expErr != nil {
+			return "", expErr
+		}
+		raw, err = os.ReadFile(expanded)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read token file %q: %w", p, err)
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
@@ -121,8 +221,9 @@ func runLogin(args []string, stdout, stderr io.Writer) error {
 
 	var (
 		caURL          = fs.String("ca-url", strings.TrimSpace(os.Getenv("CHE_SSH_CA_URL")), "che-ssh-ca base URL (e.g. https://che.corp/ssh-ca)")
-		token          = fs.String("token", "", "Azure Entra ID OIDC JWT (id_token)")
-		tokenEnv       = fs.String("token-env", "ENTRA_ID_TOKEN", "Environment variable containing the Entra ID JWT when --token is empty")
+		token          = fs.String("token", "", "Azure Entra ID OIDC JWT (prefer --token-file or ENTRA_ID_TOKEN to avoid argv exposure)")
+		tokenFile      = fs.String("token-file", strings.TrimSpace(os.Getenv("ENTRA_ID_TOKEN_FILE")), "Path to 0600 file containing the Entra ID JWT (or '-' for stdin)")
+		tokenEnv       = fs.String("token-env", "ENTRA_ID_TOKEN", "Environment variable containing the Entra ID JWT when --token-file/--token are empty")
 		entraTenant    = fs.String("entra-tenant", strings.TrimSpace(os.Getenv("ENTRA_TENANT_ID")), "Azure Entra ID tenant ID for OAuth2 device-code login")
 		entraClientID  = fs.String("entra-client-id", strings.TrimSpace(os.Getenv("ENTRA_CLIENT_ID")), "Azure Entra ID application (client) ID for device-code login")
 		entraScope     = fs.String("entra-scope", "openid profile email", "OAuth2 scopes requested during device-code login")
@@ -140,20 +241,28 @@ func runLogin(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--ca-url (or CHE_SSH_CA_URL) is required")
 	}
 
-	httpClient := &http.Client{Timeout: 30 * time.Second}
-	if *insecureSkipTL {
-		httpClient.Transport = &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Explicit user opt-in for lab clusters.
-		}
+	httpClient := &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: *insecureSkipTL, //nolint:gosec // Explicit user opt-in for lab clusters.
+			},
+		},
 	}
 
-	jwtToken := strings.TrimSpace(*token)
+	jwtToken, err := readTokenFromFileOrStdin(*tokenFile)
+	if err != nil {
+		return err
+	}
+	if jwtToken == "" {
+		jwtToken = strings.TrimSpace(*token)
+	}
 	if jwtToken == "" && strings.TrimSpace(*tokenEnv) != "" {
 		jwtToken = strings.TrimSpace(os.Getenv(strings.TrimSpace(*tokenEnv)))
 	}
 	if jwtToken == "" {
 		if strings.TrimSpace(*entraTenant) != "" && strings.TrimSpace(*entraClientID) != "" {
-			var err error
 			jwtToken, err = acquireEntraDeviceCodeToken(
 				context.Background(),
 				httpClient,
@@ -166,7 +275,7 @@ func runLogin(args []string, stdout, stderr io.Writer) error {
 				return fmt.Errorf("Entra ID device-code login failed: %w", err)
 			}
 		} else {
-			return errors.New("provide --token, set --token-env (ENTRA_ID_TOKEN), or pass --entra-tenant and --entra-client-id for device-code login")
+			return errors.New("provide --token-file, set --token-env (ENTRA_ID_TOKEN), or pass --entra-tenant and --entra-client-id for device-code login")
 		}
 	}
 
@@ -188,6 +297,18 @@ func runLogin(args []string, stdout, stderr io.Writer) error {
 	certPath := resolvedKeyPath + "-cert.pub"
 	if err := writePrivateFile(certPath, []byte(strings.TrimSpace(signRes.Certificate)+"\n"), 0o600); err != nil {
 		return fmt.Errorf("write certificate %q: %w", certPath, err)
+	}
+
+	// Best-effort fetch of /ca.pub so port-forward and config-ssh can verify @cert-authority host certificates.
+	if caResp, caErr := httpClient.Get(baseCAURL + "/ca.pub"); caErr == nil {
+		caPubRaw, _ := io.ReadAll(io.LimitReader(caResp.Body, 16<<10))
+		_ = caResp.Body.Close()
+		if caResp.StatusCode == http.StatusOK {
+			caLine := strings.TrimSpace(string(caPubRaw))
+			if _, _, _, _, pErr := ssh.ParseAuthorizedKey([]byte(caLine)); pErr == nil {
+				_ = os.WriteFile(resolvedKeyPath+"-ca.pub", []byte(caLine+"\n"), 0o644)
+			}
+		}
 	}
 
 	fmt.Fprintf(stdout, "SSH certificate issued\n")
@@ -213,16 +334,19 @@ func runConfigSSH(args []string, stdout io.Writer) error {
 	fs.SetOutput(io.Discard)
 
 	var (
-		workspace    = fs.String("workspace", "", "DevWorkspace name (used for Host alias che.<workspace>, omitted when --wildcard is set)")
-		wildcard     = fs.Bool("wildcard", false, "Write a single Enterprise Host che.* ProxyCommand block for zero-config access to all workspaces")
-		lifecycleURL = fs.String("lifecycle-url", strings.TrimSpace(os.Getenv("CHE_LIFECYCLE_URL")), "che-lifecycle-controller base URL (required with --wildcard)")
-		relayMode    = fs.Bool("relay", true, "With --wildcard, tunnel SSH through authenticated HTTP Upgrade relay (/v1/ssh-relay/<ws>)")
-		host         = fs.String("host", "", "Workspace routable IPv4 address or DNS name")
-		port         = fs.Int("port", 2222, "Workspace che-agent SSH port")
-		user         = fs.String("user", "dev", "SSH username inside the workspace")
-		keyPath      = fs.String("key", defaultKey, "Path to Ed25519 SSH identity file")
-		sshCfgPath   = fs.String("ssh-config", defaultCfg, "Path to OpenSSH config file")
-		strictHostKC = fs.String("strict-host-key-checking", "accept-new", "Value for StrictHostKeyChecking")
+		workspace        = fs.String("workspace", "", "DevWorkspace name (used for Host alias che.<workspace>, omitted when --wildcard is set)")
+		wildcard         = fs.Bool("wildcard", false, "Write a single Enterprise Host che.* ProxyCommand block for zero-config access to all workspaces")
+		lifecycleURL     = fs.String("lifecycle-url", strings.TrimSpace(os.Getenv("CHE_LIFECYCLE_URL")), "che-lifecycle-controller base URL (required with --wildcard)")
+		relayMode        = fs.Bool("relay", true, "With --wildcard, tunnel SSH through authenticated HTTP Upgrade relay (/v1/ssh-relay/<ws>)")
+		host             = fs.String("host", "", "Workspace routable IPv4 address or DNS name")
+		port             = fs.Int("port", 2222, "Workspace che-agent SSH port")
+		user             = fs.String("user", "dev", "SSH username inside the workspace")
+		keyPath          = fs.String("key", defaultKey, "Path to Ed25519 SSH identity file")
+		sshCfgPath       = fs.String("ssh-config", defaultCfg, "Path to OpenSSH config file")
+		knownHostsPath   = fs.String("known-hosts", "", "Optional known_hosts file path to write @cert-authority entry when --ca-pubkey-file is set")
+		caPubKeyFile     = fs.String("ca-pubkey-file", strings.TrimSpace(os.Getenv("CHE_SSH_CA_PUBKEY_FILE")), "Optional SSH CA public key file for @cert-authority host verification")
+		strictHostKC     = fs.String("strict-host-key-checking", "", "Value for StrictHostKeyChecking (yes|accept-new)")
+		insecureIgnoreHK = fs.Bool("insecure-ignore-host-key", false, "Allow StrictHostKeyChecking=no ONLY for isolated loopback tests")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -233,21 +357,95 @@ func runConfigSSH(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := validateSSHFilePath(resolvedKey); err != nil {
+		return err
+	}
 	resolvedCfg, err := expandHomePath(strings.TrimSpace(*sshCfgPath))
+	if err != nil {
+		return err
+	}
+	if err := validateSSHFilePath(resolvedCfg); err != nil {
+		return err
+	}
+
+	cleanUser := strings.TrimSpace(*user)
+	if cleanUser == "" {
+		cleanUser = "dev"
+	}
+	if err := validateSSHUsername(cleanUser); err != nil {
+		return err
+	}
+
+	var resolvedKnownHosts string
+	if strings.TrimSpace(*knownHostsPath) != "" {
+		resolvedKnownHosts, err = expandHomePath(strings.TrimSpace(*knownHostsPath))
+		if err != nil {
+			return err
+		}
+		if err := validateSSHFilePath(resolvedKnownHosts); err != nil {
+			return err
+		}
+	}
+
+	caFile := strings.TrimSpace(*caPubKeyFile)
+	if caFile != "" {
+		expandedCA, expErr := expandHomePath(caFile)
+		if expErr != nil {
+			return expErr
+		}
+		caRaw, readErr := os.ReadFile(expandedCA)
+		if readErr != nil {
+			return fmt.Errorf("read --ca-pubkey-file %q: %w", expandedCA, readErr)
+		}
+		caLine := strings.TrimSpace(string(caRaw))
+		if strings.ContainsAny(caLine, "\r\n") {
+			return errors.New("CA public key file must contain a single authorized-key line")
+		}
+		pub, _, _, _, pErr := ssh.ParseAuthorizedKey([]byte(caLine))
+		if pErr != nil {
+			return fmt.Errorf("parse CA public key: %w", pErr)
+		}
+		canonicalCA := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+		khTarget := resolvedKnownHosts
+		if khTarget == "" {
+			khTarget = filepath.Join(filepath.Dir(resolvedCfg), "known_hosts")
+		}
+		if err := upsertManagedBlock(khTarget, "ca-che.*", strings.Join([]string{
+			managedBeginMarker("ca-che.*"),
+			fmt.Sprintf("@cert-authority che.*,*.ws.che.corp %s", canonicalCA),
+			managedEndMarker("ca-che.*"),
+		}, "\n")); err != nil {
+			return fmt.Errorf("update known_hosts %q: %w", khTarget, err)
+		}
+		if strings.TrimSpace(*strictHostKC) == "" {
+			*strictHostKC = "yes"
+		}
+		if resolvedKnownHosts == "" {
+			resolvedKnownHosts = khTarget
+		}
+	}
+
+	validatedStrictKC, err := validateStrictHostKeyChecking(*strictHostKC, *insecureIgnoreHK)
 	if err != nil {
 		return err
 	}
 
 	if *wildcard {
-		baseURL := strings.TrimRight(strings.TrimSpace(*lifecycleURL), "/")
-		if baseURL == "" {
+		if strings.TrimSpace(*lifecycleURL) == "" {
 			return errors.New("--lifecycle-url (or CHE_LIFECYCLE_URL) is required with --wildcard")
+		}
+		baseURL, err := validateSSHConfigURL(*lifecycleURL)
+		if err != nil {
+			return fmt.Errorf("invalid --lifecycle-url: %w", err)
 		}
 		exePath, err := os.Executable()
 		if err != nil {
 			exePath = "che-ssh-auth"
 		}
-		block := renderWildcardSSHBlock(exePath, baseURL, *relayMode, strings.TrimSpace(*user), resolvedKey, resolvedKey+"-cert.pub", strings.TrimSpace(*strictHostKC))
+		if err := validateSSHFilePath(exePath); err != nil {
+			return fmt.Errorf("unsafe executable path: %w", err)
+		}
+		block := renderWildcardSSHBlock(exePath, baseURL, *relayMode, cleanUser, resolvedKey, resolvedKey+"-cert.pub", validatedStrictKC, resolvedKnownHosts)
 		if err := upsertManagedBlock(resolvedCfg, "che.*", block); err != nil {
 			return err
 		}
@@ -266,16 +464,16 @@ func runConfigSSH(args []string, stdout io.Writer) error {
 	if *port <= 0 || *port > 65535 {
 		return fmt.Errorf("invalid --port %d", *port)
 	}
-	if strings.ContainsAny(ws, " \t\r\n") {
-		return fmt.Errorf("invalid --workspace %q: must not contain whitespace", ws)
+	if err := validateSSHWorkspace(ws); err != nil {
+		return err
 	}
-	if strings.ContainsAny(h, " \t\r\n") {
-		return fmt.Errorf("invalid --host %q: must not contain whitespace", h)
+	if err := validateSSHHost(h); err != nil {
+		return err
 	}
 
 	hostAlias := "che." + ws
 	certPath := resolvedKey + "-cert.pub"
-	block := renderManagedSSHBlock(hostAlias, h, *port, strings.TrimSpace(*user), resolvedKey, certPath, strings.TrimSpace(*strictHostKC))
+	block := renderManagedSSHBlock(hostAlias, h, *port, cleanUser, resolvedKey, certPath, validatedStrictKC, resolvedKnownHosts)
 
 	if err := upsertManagedBlock(resolvedCfg, hostAlias, block); err != nil {
 		return err
@@ -304,6 +502,9 @@ func runURI(args []string, stdout io.Writer) error {
 	if ws == "" {
 		return errors.New("--workspace is required")
 	}
+	if err := validateSSHWorkspace(ws); err != nil {
+		return err
+	}
 	_ = host
 	_ = port
 
@@ -324,7 +525,7 @@ func buildVSCodeRemoteURI(workspace, folder string) string {
 	return fmt.Sprintf("vscode://vscode-remote/ssh-remote+che.%s%s", ws, f)
 }
 
-func renderManagedSSHBlock(hostAlias, hostName string, port int, user, identityFile, certFile, strictHostKeyChecking string) string {
+func renderManagedSSHBlock(hostAlias, hostName string, port int, user, identityFile, certFile, strictHostKeyChecking, knownHostsFile string) string {
 	if user == "" {
 		user = "dev"
 	}
@@ -344,9 +545,14 @@ func renderManagedSSHBlock(hostAlias, hostName string, port int, user, identityF
 		fmt.Sprintf("  CertificateFile %s", quoteSSHPath(certFile)),
 		"  IdentitiesOnly yes",
 		fmt.Sprintf("  StrictHostKeyChecking %s", strictHostKeyChecking),
+	}
+	if knownHostsFile != "" {
+		lines = append(lines, fmt.Sprintf("  UserKnownHostsFile %s", quoteSSHPath(knownHostsFile)))
+	}
+	lines = append(lines,
 		"  ServerAliveInterval 30",
 		endMarker,
-	}
+	)
 	return strings.Join(lines, "\n")
 }
 
@@ -359,7 +565,6 @@ func managedEndMarker(hostAlias string) string {
 }
 
 func quoteSSHPath(p string) string {
-	// OpenSSH on Windows accepts forward slashes or double-quoted Windows paths.
 	if strings.ContainsAny(p, " \t") {
 		return `"` + p + `"`
 	}
@@ -664,6 +869,14 @@ func defaultSSHConfigPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".ssh", "config"), nil
+}
+
+func defaultKnownHostsPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".ssh", "known_hosts"), nil
 }
 
 func expandHomePath(p string) (string, error) {

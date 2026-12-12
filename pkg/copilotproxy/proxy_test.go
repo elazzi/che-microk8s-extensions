@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -229,5 +230,113 @@ func TestPodDirectoryHTTPRegistrationAndPublicGitHubToggle(t *testing.T) {
 	}
 	if _, exists := podDir.Lookup("10.42.0.10"); !exists {
 		t.Fatalf("expected new pod IP present after PUT replace-all")
+	}
+}
+
+func TestCopilotProxySecurity_RejectsRawIPLiteralsDNSRebindingAdminAuthAndHopByHop(t *testing.T) {
+	t.Parallel()
+
+	pol := NewPolicy(Config{
+		EnterpriseDomains:    []string{"contoso.ghe.com", "169.254.169.254"},
+		ExtraAllowedHosts:    []string{"127.0.0.1", "rebind.contoso.ghe.com"},
+		EnterpriseDomainOnly: true,
+	})
+
+	// 1. Raw IPv4 & IPv6 literals MUST be rejected in Policy.Evaluate even if placed in ExtraAllowedHosts!
+	for _, rawIP := range []string{"169.254.169.254", "127.0.0.1", "10.0.0.1", "::1", "[fd00:ec2::254]"} {
+		if allowed, _ := pol.Evaluate(rawIP, 443); allowed {
+			t.Fatalf("expected raw IP literal %q to be rejected by Policy.Evaluate", rawIP)
+		}
+	}
+
+	// 2. DNS-rebinding-safe dialer MUST block allowed hostname resolving to IMDS, link-local, RFC1918, multicast, or loopback!
+	blockedIPs := []string{
+		"169.254.169.254",
+		"fe80::1",
+		"fd00:ec2::254",
+		"10.220.0.5",
+		"192.168.1.1",
+		"127.0.0.1",
+		"224.0.0.1",
+	}
+	for _, badIP := range blockedIPs {
+		rebindProxy := NewProxy(
+			pol,
+			WithResolver(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr(badIP)}, nil
+			}),
+		)
+		srv := httptest.NewServer(rebindProxy)
+		resp, conn, _ := sendRawConnect(t, strings.TrimPrefix(srv.URL, "http://"), "rebind.contoso.ghe.com:443")
+		_ = resp.Body.Close()
+		_ = conn.Close()
+		srv.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected DNS rebinding to %s to return 403 Forbidden, got %d", badIP, resp.StatusCode)
+		}
+	}
+
+	// 3. Explicit test-only AllowLoopbackDial=true permits loopback echo server while STILL blocking IMDS 169.254.169.254!
+	echoAddr, stopEcho := startEchoServer(t)
+	defer stopEcho()
+	_, echoPortStr, _ := net.SplitHostPort(echoAddr)
+	echoPort := 443
+	_, _ = fmt.Sscanf(echoPortStr, "%d", &echoPort)
+
+	loopbackPol := NewPolicy(Config{
+		AllowedHosts:         []string{"api.githubcopilot.com"},
+		AllowedPorts:         []int{echoPort},
+		AllowLoopbackDial:    true,
+		EnterpriseDomainOnly: true,
+	})
+	loopbackProxy := NewProxy(
+		loopbackPol,
+		WithResolver(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}),
+	)
+	lbSrv := httptest.NewServer(loopbackProxy)
+	defer lbSrv.Close()
+	resp, conn, _ := sendRawConnect(t, strings.TrimPrefix(lbSrv.URL, "http://"), fmt.Sprintf("api.githubcopilot.com:%d", echoPort))
+	_ = conn.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected AllowLoopbackDial=true to connect to local test server, got %d", resp.StatusCode)
+	}
+
+	// 4. Admin token protection on /v1/pods and /v1/audit
+	auditLogger, _ := audit.NewLogger(audit.Config{RingCapacity: 16})
+	defer auditLogger.Close()
+	podDir := NewMemoryPodDirectory()
+	authedProxy := NewProxy(pol, WithPodDirectory(podDir), WithAuditRecorder(auditLogger), WithAdminToken("secret-internal-tok"))
+
+	for _, path := range []string{"/v1/pods", "/v1/audit", "/v1/policy"} {
+		unauthReq := httptest.NewRequest(http.MethodGet, path, nil)
+		unauthRec := httptest.NewRecorder()
+		authedProxy.ServeHTTP(unauthRec, unauthReq)
+		if unauthRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 Unauthorized on unauthenticated %s, got %d", path, unauthRec.Code)
+		}
+
+		okReq := httptest.NewRequest(http.MethodGet, path, nil)
+		okReq.Header.Set("X-Che-Internal-Token", "secret-internal-tok")
+		okRec := httptest.NewRecorder()
+		authedProxy.ServeHTTP(okRec, okReq)
+		if okRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK on authenticated %s, got %d", path, okRec.Code)
+		}
+	}
+
+	// 5. Dynamic Connection: hop-by-hop header stripping (RFC 7230 §6.1)
+	hdr := http.Header{}
+	hdr.Set("Connection", "X-Internal-Secret, Keep-Alive, x-custom-hop")
+	hdr.Set("X-Internal-Secret", "must-not-forward")
+	hdr.Set("X-Custom-Hop", "must-not-forward-2")
+	hdr.Set("User-Agent", "Copilot/1.0")
+	stripHopByHopHeaders(hdr)
+	if hdr.Get("X-Internal-Secret") != "" || hdr.Get("X-Custom-Hop") != "" || hdr.Get("Connection") != "" {
+		t.Fatalf("expected dynamic Connection hop-by-hop headers stripped, got %+v", hdr)
+	}
+	if hdr.Get("User-Agent") != "Copilot/1.0" {
+		t.Fatalf("expected end-to-end User-Agent preserved, got %+v", hdr)
 	}
 }

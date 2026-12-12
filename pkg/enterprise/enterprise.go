@@ -21,6 +21,8 @@ import (
 	"time"
 )
 
+const maxEnterpriseBodyBytes = 256 << 10 // 256 KiB
+
 // CustomRole defines a named permission bundle (e.g. template-admin, auditor).
 type CustomRole struct {
 	Name        string   `json:"name"`
@@ -41,6 +43,17 @@ type ServiceAccount struct {
 	Role        string    `json:"role"`
 	TokenPrefix string    `json:"token_prefix"`
 	TokenHash   string    `json:"-"`
+	CreatedAt   time.Time `json:"created_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	Revoked     bool      `json:"revoked"`
+}
+
+type persistedServiceAccount struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Role        string    `json:"role"`
+	TokenPrefix string    `json:"token_prefix"`
+	TokenHash   string    `json:"token_hash,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	ExpiresAt   time.Time `json:"expires_at"`
 	Revoked     bool      `json:"revoked"`
@@ -70,20 +83,20 @@ type Appearance struct {
 
 // DeploymentSettings stores cluster-wide MicroK8s, Entra ID, PowerStore CSI, SSH, and Copilot settings.
 type DeploymentSettings struct {
-	EntraIssuerURL        string `json:"entra_issuer_url"`
-	EntraClientID         string `json:"entra_client_id"`
-	AdminEntraGroup       string `json:"admin_entra_group"`
-	SCIMEnabled           bool   `json:"scim_enabled"`
-	RoutableIPv4CIDR      string `json:"routable_ipv4_cidr"`
-	SSHCertTTL            string `json:"ssh_cert_ttl"`
-	SSHRelayDefault       bool   `json:"ssh_relay_default"`
+	EntraIssuerURL         string `json:"entra_issuer_url"`
+	EntraClientID          string `json:"entra_client_id"`
+	AdminEntraGroup        string `json:"admin_entra_group"`
+	SCIMEnabled            bool   `json:"scim_enabled"`
+	RoutableIPv4CIDR       string `json:"routable_ipv4_cidr"`
+	SSHCertTTL             string `json:"ssh_cert_ttl"`
+	SSHRelayDefault        bool   `json:"ssh_relay_default"`
 	PowerStoreStorageClass string `json:"powerstore_storage_class"`
-	PowerStoreSnapClass   string `json:"powerstore_snap_class"`
-	DormancyPreDeleteSnap bool   `json:"dormancy_pre_delete_snapshot"`
-	CopilotEnterpriseHost string `json:"copilot_enterprise_host"`
-	BlockThirdPartyAI     bool   `json:"block_third_party_ai"`
-	DefaultIdleTTL        string `json:"default_idle_ttl"`
-	HardMaxDeadline       string `json:"hard_max_deadline"`
+	PowerStoreSnapClass    string `json:"powerstore_snap_class"`
+	DormancyPreDeleteSnap  bool   `json:"dormancy_pre_delete_snapshot"`
+	CopilotEnterpriseHost  string `json:"copilot_enterprise_host"`
+	BlockThirdPartyAI      bool   `json:"block_third_party_ai"`
+	DefaultIdleTTL         string `json:"default_idle_ttl"`
+	HardMaxDeadline        string `json:"hard_max_deadline"`
 }
 
 // Store holds custom roles, service accounts, connection logs, appearance, and deployment settings.
@@ -134,7 +147,7 @@ func NewStore() *Store {
 	}
 }
 
-// SetStateFile loads persisted enterprise config and writes future updates atomically.
+// SetStateFile loads persisted enterprise config (including SA TokenHash index) and writes future updates atomically.
 func (s *Store) SetStateFile(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -150,12 +163,12 @@ func (s *Store) SetStateFile(path string) error {
 		return err
 	}
 	var snap struct {
-		Roles       map[string]CustomRole      `json:"roles"`
-		Assignments []RoleAssignment           `json:"assignments"`
-		SA          map[string]*ServiceAccount `json:"service_accounts"`
-		Conns       []ConnectionRecord         `json:"connections"`
-		Appearance  Appearance                 `json:"appearance"`
-		Settings    DeploymentSettings         `json:"deployment_settings"`
+		Roles       map[string]CustomRole               `json:"roles"`
+		Assignments []RoleAssignment                    `json:"assignments"`
+		SA          map[string]*persistedServiceAccount `json:"service_accounts"`
+		Conns       []ConnectionRecord                  `json:"connections"`
+		Appearance  Appearance                          `json:"appearance"`
+		Settings    DeploymentSettings                  `json:"deployment_settings"`
 	}
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return err
@@ -167,7 +180,30 @@ func (s *Store) SetStateFile(path string) error {
 		s.assignments = snap.Assignments
 	}
 	if snap.SA != nil {
-		s.sa = snap.SA
+		s.sa = make(map[string]*ServiceAccount, len(snap.SA))
+		s.saHashes = make(map[string]string, len(snap.SA))
+		for id, psa := range snap.SA {
+			if psa == nil {
+				continue
+			}
+			acc := &ServiceAccount{
+				ID:          psa.ID,
+				Name:        psa.Name,
+				Role:        psa.Role,
+				TokenPrefix: psa.TokenPrefix,
+				TokenHash:   psa.TokenHash,
+				CreatedAt:   psa.CreatedAt,
+				ExpiresAt:   psa.ExpiresAt,
+				Revoked:     psa.Revoked,
+			}
+			if acc.ID == "" {
+				acc.ID = id
+			}
+			s.sa[acc.ID] = acc
+			if acc.TokenHash != "" {
+				s.saHashes[acc.TokenHash] = acc.ID
+			}
+		}
 	}
 	if snap.Conns != nil {
 		s.conns = snap.Conns
@@ -186,12 +222,28 @@ func (s *Store) persistLocked() {
 		return
 	}
 	if dir := filepath.Dir(s.stateFile); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o750)
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	persistedSAs := make(map[string]*persistedServiceAccount, len(s.sa))
+	for id, acc := range s.sa {
+		if acc == nil {
+			continue
+		}
+		persistedSAs[id] = &persistedServiceAccount{
+			ID:          acc.ID,
+			Name:        acc.Name,
+			Role:        acc.Role,
+			TokenPrefix: acc.TokenPrefix,
+			TokenHash:   acc.TokenHash,
+			CreatedAt:   acc.CreatedAt,
+			ExpiresAt:   acc.ExpiresAt,
+			Revoked:     acc.Revoked,
+		}
 	}
 	raw, err := json.MarshalIndent(map[string]any{
 		"roles":               s.roles,
 		"assignments":         s.assignments,
-		"service_accounts":    s.sa,
+		"service_accounts":    persistedSAs,
 		"connections":         s.conns,
 		"appearance":          s.appearance,
 		"deployment_settings": s.settings,
@@ -200,7 +252,7 @@ func (s *Store) persistLocked() {
 		return
 	}
 	tmp := s.stateFile + ".tmp"
-	if os.WriteFile(tmp, raw, 0o640) == nil {
+	if os.WriteFile(tmp, raw, 0o600) == nil {
 		_ = os.Rename(tmp, s.stateFile)
 	}
 }
@@ -281,6 +333,54 @@ func (s *Store) VerifyServiceAccountToken(rawToken string) (ServiceAccount, bool
 	return *acc, true
 }
 
+// AuthorizeServiceAccountRequest checks whether a verified ServiceAccount's CustomRole permits
+// calling method + path, returning (allowed, isPlatformAdmin).
+func (s *Store) AuthorizeServiceAccountRequest(sa ServiceAccount, method, path string) (bool, bool) {
+	s.mu.RLock()
+	rl, exists := s.roles[sa.Role]
+	s.mu.RUnlock()
+	if !exists {
+		return false, false
+	}
+	for _, perm := range rl.Permissions {
+		p := strings.TrimSpace(perm)
+		if p == "*" {
+			return true, true
+		}
+		switch p {
+		case "templates:write":
+			if strings.HasPrefix(path, "/v1/templates") {
+				return true, false
+			}
+		case "templates:read":
+			if method == http.MethodGet && strings.HasPrefix(path, "/v1/templates") {
+				return true, false
+			}
+		case "prebuilds:write":
+			if strings.HasPrefix(path, "/v1/prebuilds") {
+				return true, false
+			}
+		case "prebuilds:read":
+			if method == http.MethodGet && strings.HasPrefix(path, "/v1/prebuilds") {
+				return true, false
+			}
+		case "audit:read":
+			if method == http.MethodGet && strings.HasPrefix(path, "/v1/audit") {
+				return true, false
+			}
+		case "insights:read":
+			if method == http.MethodGet && strings.HasPrefix(path, "/v1/insights") {
+				return true, false
+			}
+		case "connections:read":
+			if method == http.MethodGet && strings.HasPrefix(path, "/v1/connections") {
+				return true, false
+			}
+		}
+	}
+	return false, false
+}
+
 // HTTPHandler serves /v1/roles, /v1/role-assignments, /v1/service-accounts, /v1/connections, /v1/appearance.
 func (s *Store) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -298,6 +398,7 @@ func (s *Store) HTTPHandler() http.Handler {
 			sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 			_ = json.NewEncoder(w).Encode(out)
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxEnterpriseBodyBytes)
 			var rl CustomRole
 			if err := json.NewDecoder(r.Body).Decode(&rl); err != nil || strings.TrimSpace(rl.Name) == "" {
 				http.Error(w, "valid role with name required", http.StatusBadRequest)
@@ -323,6 +424,7 @@ func (s *Store) HTTPHandler() http.Handler {
 			s.mu.RUnlock()
 			_ = json.NewEncoder(w).Encode(out)
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxEnterpriseBodyBytes)
 			var ra RoleAssignment
 			if err := json.NewDecoder(r.Body).Decode(&ra); err != nil || ra.Subject == "" || ra.Role == "" {
 				http.Error(w, "subject and role required", http.StatusBadRequest)
@@ -352,6 +454,7 @@ func (s *Store) HTTPHandler() http.Handler {
 			sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 			_ = json.NewEncoder(w).Encode(out)
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxEnterpriseBodyBytes)
 			var req struct {
 				Name    string `json:"name"`
 				Role    string `json:"role"`
@@ -391,6 +494,7 @@ func (s *Store) HTTPHandler() http.Handler {
 			s.mu.RUnlock()
 			_ = json.NewEncoder(w).Encode(out)
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxEnterpriseBodyBytes)
 			var rec ConnectionRecord
 			if err := json.NewDecoder(r.Body).Decode(&rec); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -413,6 +517,7 @@ func (s *Store) HTTPHandler() http.Handler {
 			s.mu.RUnlock()
 			_ = json.NewEncoder(w).Encode(ap)
 		case http.MethodPut, http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxEnterpriseBodyBytes)
 			var ap Appearance
 			if err := json.NewDecoder(r.Body).Decode(&ap); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -440,6 +545,7 @@ func (s *Store) HTTPHandler() http.Handler {
 			s.mu.RUnlock()
 			_ = json.NewEncoder(w).Encode(st)
 		case http.MethodPut, http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxEnterpriseBodyBytes)
 			var st DeploymentSettings
 			if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)

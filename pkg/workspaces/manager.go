@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: EPL-2.0
 
 // Package workspaces provides clean-room DevWorkspace lifecycle provisioning (Create,
-// Start, Stop, Delete) enforcing Entra ID group template ACLs, per-group & per-user quotas,
-// dedicated per-workspace Kubernetes PVCs (with Dell PowerStore CSI thin-clone prebuild support),
-// unique per-workspace UIDs (preventing 50M-LOC Linux inotify exhaustion), in-pod or local-process
-// che-agent SSH instances, sshrelay registration, build logs, and SIEM audit events.
+// Start, Stop, Delete) enforcing Entra ID group template ACLs, owner/admin object-level
+// authorization, per-group & per-user quotas, dedicated per-workspace Kubernetes PVCs
+// (with Dell PowerStore CSI thin-clone prebuild support), unique per-workspace UIDs,
+// confined WorkDir + O_NOFOLLOW file seeding, sshrelay registration, and SIEM audit events.
 package workspaces
 
 import (
@@ -33,7 +33,14 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
 )
 
-var validNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`)
+var (
+	validNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`)
+
+	// ErrNotFound indicates the requested workspace does not exist.
+	ErrNotFound = errors.New("workspace not found")
+	// ErrForbidden indicates the caller is neither the workspace owner nor a platform admin.
+	ErrForbidden = errors.New("access denied: workspace belongs to another user")
+)
 
 // Workspace represents a provisioned developer workspace.
 type Workspace struct {
@@ -71,7 +78,7 @@ type CreateRequest struct {
 	StorageGiB   int    `json:"storage_gib,omitempty"`
 }
 
-// KeyValuePersister abstracts pluggable persistence (FileStore or PostgresStore in Phase 3).
+// KeyValuePersister abstracts pluggable persistence (FileStore or PostgresStore).
 type KeyValuePersister interface {
 	LoadJSON(key string, dst any) (bool, error)
 	SaveJSON(key string, val any) error
@@ -87,7 +94,7 @@ type Config struct {
 	DefaultSSHPort     int
 	StorageClass       string
 	LabResourceCap     bool
-	AgentExecutionMode string // "in-pod" | "local-process" (default)
+	AgentExecutionMode string // "in-pod" | "local-process"
 	WorkspaceImage     string
 	K8sStorage         K8sStorageProvisioner
 	Prebuilds          *prebuild.Pool
@@ -109,13 +116,78 @@ type Manager struct {
 	stateFile string
 }
 
+// isConfinedWorkDir verifies that workDir resolves strictly inside root (with no symlink traversal).
+func isConfinedWorkDir(workDir, root string) bool {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(workDir) == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(workDir)
+	prefix := cleanRoot + string(os.PathSeparator)
+	if !strings.HasPrefix(cleanTarget, prefix) {
+		return false
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return false
+	}
+	cur := cleanRoot
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if fi, lerr := os.Lstat(cur); lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (m *Manager) sanitizeLoadedMap(loaded map[string]*Workspace) map[string]*Workspace {
+	out := make(map[string]*Workspace, len(loaded))
+	for rawKey, ws := range loaded {
+		if ws == nil {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(ws.Name))
+		if name == "" {
+			name = strings.ToLower(strings.TrimSpace(rawKey))
+		}
+		if !validNameRe.MatchString(name) {
+			continue
+		}
+		ws.Name = name
+		if ws.WorkDir != "" && ws.WorkDir != "/projects" {
+			if m.cfg.WorkspacesRoot == "" {
+				ws.WorkDir = "/projects"
+			} else {
+				expected := filepath.Join(filepath.Clean(m.cfg.WorkspacesRoot), name, "projects")
+				if !isConfinedWorkDir(ws.WorkDir, m.cfg.WorkspacesRoot) {
+					ws.WorkDir = expected
+				} else {
+					ws.WorkDir = filepath.Clean(ws.WorkDir)
+				}
+			}
+		}
+		out[name] = ws
+	}
+	return out
+}
+
 // NewManager creates a workspace Manager.
 func NewManager(cfg Config) *Manager {
 	if cfg.DefaultSSHPort <= 0 {
 		cfg.DefaultSSHPort = 2222
 	}
 	if strings.TrimSpace(cfg.AgentExecutionMode) == "" {
-		cfg.AgentExecutionMode = "local-process"
+		if cfg.K8sStorage != nil && strings.TrimSpace(cfg.WorkspacesRoot) == "" {
+			cfg.AgentExecutionMode = "in-pod"
+		} else {
+			cfg.AgentExecutionMode = "local-process"
+		}
 	}
 	m := &Manager{
 		cfg:   cfg,
@@ -125,7 +197,7 @@ func NewManager(cfg Config) *Manager {
 	if cfg.Persister != nil {
 		var loaded map[string]*Workspace
 		if ok, err := cfg.Persister.LoadJSON("workspaces", &loaded); err == nil && ok && loaded != nil {
-			m.items = loaded
+			m.items = m.sanitizeLoadedMap(loaded)
 			for _, ws := range m.items {
 				if ws.Status == "running" {
 					m.ensureAgentLocked(ws)
@@ -158,7 +230,7 @@ func (m *Manager) SetStateFile(path string) error {
 	if m.cfg.Persister != nil {
 		var loaded map[string]*Workspace
 		if ok, err := m.cfg.Persister.LoadJSON("workspaces", &loaded); err == nil && ok && loaded != nil {
-			m.items = loaded
+			m.items = m.sanitizeLoadedMap(loaded)
 			for _, ws := range m.items {
 				if ws.Status == "running" {
 					m.ensureAgentLocked(ws)
@@ -179,7 +251,7 @@ func (m *Manager) SetStateFile(path string) error {
 		return err
 	}
 	if loaded != nil {
-		m.items = loaded
+		m.items = m.sanitizeLoadedMap(loaded)
 	}
 	for _, ws := range m.items {
 		if ws.Status == "running" {
@@ -191,9 +263,9 @@ func (m *Manager) SetStateFile(path string) error {
 }
 
 // ensureAgentLocked guarantees a running workspace has a live SSH endpoint registered with
-// sshrelay (either its Kubernetes PodIP:2222 in "in-pod" mode or a local che-agent process).
+// sshrelay (either its Kubernetes PodIP:2222 in "in-pod" mode or a confined local che-agent process).
 func (m *Manager) ensureAgentLocked(ws *Workspace) {
-	if ws == nil {
+	if ws == nil || !validNameRe.MatchString(ws.Name) {
 		return
 	}
 	if ws.UID == 0 {
@@ -226,7 +298,6 @@ func (m *Manager) ensureAgentLocked(ws *Workspace) {
 	}
 
 	ws.AgentMode = "local-process"
-	// If already listening on its configured SSHPort (e.g. systemd-managed local-dev), just register.
 	if ws.SSHPort > 0 {
 		if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ws.SSHPort), 150*time.Millisecond); err == nil {
 			_ = c.Close()
@@ -241,7 +312,8 @@ func (m *Manager) ensureAgentLocked(ws *Workspace) {
 			return
 		}
 	}
-	if m.cfg.AgentBin != "" && m.cfg.CAPubKeyFile != "" {
+	confinedDir := ws.WorkDir != "" && ws.WorkDir != "/projects" && isConfinedWorkDir(ws.WorkDir, m.cfg.WorkspacesRoot)
+	if m.cfg.AgentBin != "" && m.cfg.CAPubKeyFile != "" && (ws.WorkDir == "/projects" || confinedDir) {
 		sshPort := ws.SSHPort
 		if sshPort <= 0 || sshPort == m.cfg.DefaultSSHPort {
 			if p, err := pickFreePort(); err == nil {
@@ -263,7 +335,7 @@ func (m *Manager) ensureAgentLocked(ws *Workspace) {
 			"--workdir", ws.WorkDir,
 			"--lifecycle-url", m.cfg.LifecycleURL,
 		}
-		if ws.WorkDir != "" {
+		if confinedDir {
 			args = append(args, "--host-key-file", filepath.Join(filepath.Dir(ws.WorkDir), "ssh_host_ed25519_key"))
 		}
 		cmd := exec.Command(m.cfg.AgentBin, args...)
@@ -290,14 +362,14 @@ func (m *Manager) persistLocked() {
 		return
 	}
 	if dir := filepath.Dir(m.stateFile); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o750)
+		_ = os.MkdirAll(dir, 0o700)
 	}
 	raw, err := json.MarshalIndent(m.items, "", "  ")
 	if err != nil {
 		return
 	}
 	tmp := m.stateFile + ".tmp"
-	if os.WriteFile(tmp, raw, 0o640) == nil {
+	if os.WriteFile(tmp, raw, 0o600) == nil {
 		_ = os.Rename(tmp, m.stateFile)
 	}
 }
@@ -327,9 +399,7 @@ func (m *Manager) List() []Workspace {
 	return out
 }
 
-// ListPaginated returns up to limit workspaces strictly after cursor (sorted by name), plus nextCursor.
-func (m *Manager) ListPaginated(cursor string, limit int) ([]Workspace, string) {
-	all := m.List()
+func paginateWorkspaces(all []Workspace, cursor string, limit int) ([]Workspace, string) {
 	if limit <= 0 {
 		return all, ""
 	}
@@ -351,14 +421,44 @@ func (m *Manager) ListPaginated(cursor string, limit int) ([]Workspace, string) 
 	return all[start:end], next
 }
 
+// ListPaginated returns up to limit workspaces strictly after cursor (sorted by name), plus nextCursor.
+func (m *Manager) ListPaginated(cursor string, limit int) ([]Workspace, string) {
+	return paginateWorkspaces(m.List(), cursor, limit)
+}
+
+func (m *Manager) listForOwner(ownerUPN string) []Workspace {
+	owner := strings.TrimSpace(ownerUPN)
+	if owner == "" {
+		return []Workspace{}
+	}
+	all := m.List()
+	filtered := make([]Workspace, 0, len(all))
+	for _, w := range all {
+		if strings.EqualFold(w.OwnerUPN, owner) {
+			filtered = append(filtered, w)
+		}
+	}
+	return filtered
+}
+
+func canAccessWorkspace(actor, ownerUPN string, isAdmin bool) bool {
+	if isAdmin {
+		return true
+	}
+	a := strings.TrimSpace(actor)
+	o := strings.TrimSpace(ownerUPN)
+	return a != "" && o != "" && strings.EqualFold(a, o)
+}
+
 // Create validates Entra group template ACL + quota, claims an optional Dell PowerStore
-// VolumeSnapshot thin-clone prebuild, provisions the per-user K8s Namespace/ResourceQuota/PVC/Pod
-// with a unique UID, seeds 50M-LOC Git/VSCode watcher settings, and registers sshrelay.
+// VolumeSnapshot thin-clone prebuild, provisions the per-user K8s Namespace/RoleBinding/ResourceQuota/PVC/Pod
+// with a unique UID, safely seeds 50M-LOC Git/VSCode watcher settings, and registers sshrelay.
 func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Workspace, error) {
 	name := strings.ToLower(strings.TrimSpace(req.Name))
 	if !validNameRe.MatchString(name) {
 		return nil, fmt.Errorf("invalid workspace name %q (lowercase alphanumeric and hyphens, 3-40 chars)", req.Name)
 	}
+	actor = strings.TrimSpace(actor)
 	if actor == "" {
 		actor = "ubuntu@corp.internal"
 	}
@@ -440,22 +540,42 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 
 	workDir := "/projects"
 	if !inPod && m.cfg.WorkspacesRoot != "" {
-		workDir = filepath.Join(m.cfg.WorkspacesRoot, name, "projects")
-		if err := os.MkdirAll(workDir, 0o755); err != nil {
+		candidate := filepath.Join(filepath.Clean(m.cfg.WorkspacesRoot), name, "projects")
+		if !isConfinedWorkDir(candidate, m.cfg.WorkspacesRoot) {
+			if m.cfg.Quotas != nil {
+				m.cfg.Quotas.Release(actor, name)
+			}
+			return nil, fmt.Errorf("workspace workDir %q escapes WorkspacesRoot", candidate)
+		}
+		workDir = candidate
+		if err := os.MkdirAll(workDir, 0o750); err != nil {
 			if m.cfg.Quotas != nil {
 				m.cfg.Quotas.Release(actor, name)
 			}
 			return nil, fmt.Errorf("create workspace dir: %w", err)
 		}
-		starter := filepath.Join(workDir, "hello.py")
-		if _, err := os.Stat(starter); errors.Is(err, os.ErrNotExist) {
-			_ = os.WriteFile(starter, []byte(fmt.Sprintf("import platform, sys\nprint('WORKSPACE_%s_OK', sys.version.split()[0], platform.node())\n", strings.ToUpper(strings.ReplaceAll(name, "-", "_")))), 0o644)
+		if !isConfinedWorkDir(workDir, m.cfg.WorkspacesRoot) {
+			if m.cfg.Quotas != nil {
+				m.cfg.Quotas.Release(actor, name)
+			}
+			return nil, fmt.Errorf("workspace workDir %q contains symlink escaping WorkspacesRoot", workDir)
 		}
-		// Seed 50M-LOC Git Scalar / FSMonitor & VS Code watcher exclusions
-		_ = agent.BootstrapMonorepoWorkspace(workDir, agent.MonorepoProfile{})
+		starter := filepath.Join(workDir, "hello.py")
+		starterBody := []byte(fmt.Sprintf("import platform, sys\nprint('WORKSPACE_%s_OK', sys.version.split()[0], platform.node())\n", strings.ToUpper(strings.ReplaceAll(name, "-", "_"))))
+		if err := agent.WriteNewFileNoFollow(starter, starterBody, 0o644); err != nil {
+			if m.cfg.Quotas != nil {
+				m.cfg.Quotas.Release(actor, name)
+			}
+			return nil, fmt.Errorf("seed workspace starter file: %w", err)
+		}
+		if err := agent.BootstrapMonorepoWorkspace(workDir, agent.MonorepoProfile{}); err != nil {
+			if m.cfg.Quotas != nil {
+				m.cfg.Quotas.Release(actor, name)
+			}
+			return nil, fmt.Errorf("bootstrap workspace settings: %w", err)
+		}
 	}
 
-	// Claim warm Dell PowerStore CSI VolumeSnapshot thin-clone prebuild if available for template
 	var claimedSnap *prebuild.GoldenSnapshot
 	if m.cfg.Prebuilds != nil && tplName != "" {
 		if claimRes, err := m.cfg.Prebuilds.Claim(context.Background(), prebuild.ClaimRequest{
@@ -528,7 +648,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		agentMode = "in-pod"
 		sshPort = 2222
 		idePort = 3100
-	} else if m.cfg.AgentBin != "" && m.cfg.CAPubKeyFile != "" {
+	} else if m.cfg.AgentBin != "" && m.cfg.CAPubKeyFile != "" && (workDir == "/projects" || isConfinedWorkDir(workDir, m.cfg.WorkspacesRoot)) {
 		if p, err := pickFreePort(); err == nil {
 			sshPort = p
 			httpPort, _ := pickFreePort()
@@ -626,11 +746,22 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 
 // Stop halts a workspace's che-agent + K8s Pod and suspends compute quota while retaining its dedicated PVC.
 func (m *Manager) Stop(name, actor string) (*Workspace, error) {
+	return m.stopWithRole(name, actor, false)
+}
+
+func (m *Manager) stopWithRole(rawName, actor string, isAdmin bool) (*Workspace, error) {
+	name := strings.ToLower(strings.TrimSpace(rawName))
 	m.mu.Lock()
 	ws, ok := m.items[name]
-	if !ok {
+	if !ok || ws == nil {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("workspace %q not found", name)
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if !canAccessWorkspace(actor, ws.OwnerUPN, isAdmin) {
+		owner := ws.OwnerUPN
+		m.mu.Unlock()
+		m.recordAudit("workspace.stop.denied", actor, name, "denied", fmt.Sprintf("actor %q is not owner %q", actor, owner))
+		return nil, ErrForbidden
 	}
 	if cmd, running := m.procs[name]; running && cmd.Process != nil {
 		_ = cmd.Process.Kill()
@@ -658,14 +789,24 @@ func (m *Manager) Stop(name, actor string) (*Workspace, error) {
 
 // Start marks a stopped workspace running again (re-checking quota, re-attaching its dedicated PVC Pod, and respawning/re-binding che-agent).
 func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error) {
-	m.mu.Lock()
-	ws, ok := m.items[name]
-	if !ok {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("workspace %q not found", name)
+	return m.startWithRole(name, actor, groups, false)
+}
+
+func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin bool) (*Workspace, error) {
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	m.mu.RLock()
+	wsCheck, ok := m.items[name]
+	if !ok || wsCheck == nil {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
 	}
-	cp := *ws
-	m.mu.Unlock()
+	cp := *wsCheck
+	m.mu.RUnlock()
+
+	if !canAccessWorkspace(actor, cp.OwnerUPN, isAdmin) {
+		m.recordAudit("workspace.start.denied", actor, name, "denied", fmt.Sprintf("actor %q is not owner %q", actor, cp.OwnerUPN))
+		return nil, ErrForbidden
+	}
 
 	effQuota := quotas.GroupQuota{MaxWorkspaces: 3, MaxCPU: 16, MaxMemoryGiB: 32, MaxStorageGiB: 100}
 	if m.cfg.Quotas != nil {
@@ -727,6 +868,11 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 	}
 
 	m.mu.Lock()
+	ws, exists := m.items[name]
+	if !exists || ws == nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
 	ws.Status = "running"
 	if podIP != "" {
 		ws.PodIP = podIP
@@ -748,11 +894,22 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 
 // Delete removes a workspace record, terminates its agent process + K8s Pod + dedicated PVC, releases prebuild clone slot, and frees all quota.
 func (m *Manager) Delete(name, actor string) error {
+	return m.deleteWithRole(name, actor, false)
+}
+
+func (m *Manager) deleteWithRole(rawName, actor string, isAdmin bool) error {
+	name := strings.ToLower(strings.TrimSpace(rawName))
 	m.mu.Lock()
 	ws, ok := m.items[name]
-	if !ok {
+	if !ok || ws == nil {
 		m.mu.Unlock()
-		return fmt.Errorf("workspace %q not found", name)
+		return fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if !canAccessWorkspace(actor, ws.OwnerUPN, isAdmin) {
+		owner := ws.OwnerUPN
+		m.mu.Unlock()
+		m.recordAudit("workspace.delete.denied", actor, name, "denied", fmt.Sprintf("actor %q is not owner %q", actor, owner))
+		return ErrForbidden
 	}
 	if cmd, running := m.procs[name]; running && cmd.Process != nil {
 		_ = cmd.Process.Kill()
@@ -784,31 +941,53 @@ func (m *Manager) Delete(name, actor string) error {
 	return nil
 }
 
-// HTTPHandler serves GET/POST /v1/ws (with optional cursor pagination), GET/DELETE /v1/ws/<name>, and POST /v1/ws/<name>/{start,stop}.
+func httpStatusForWorkspaceErr(err error, defaultCode int) int {
+	if errors.Is(err, ErrForbidden) {
+		return http.StatusForbidden
+	}
+	if errors.Is(err, ErrNotFound) {
+		return http.StatusNotFound
+	}
+	return defaultCode
+}
+
+// HTTPHandler serves GET/POST /v1/ws (with owner/admin filtering and cursor pagination),
+// GET/DELETE /v1/ws/<name>, POST /v1/ws/<name>/{start,stop}, and POST /v1/ws/batch.
 func (m *Manager) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/ws", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		actor, groups, role := callerRoleFromHeaders(r)
+		isAdmin := role == "admin"
+		isInternalLookup := actor == "" && role == ""
+
 		switch r.Method {
 		case http.MethodGet:
 			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 			cursor := r.URL.Query().Get("cursor")
+			var visible []Workspace
+			if isAdmin || isInternalLookup {
+				visible = m.List()
+			} else {
+				visible = m.listForOwner(actor)
+			}
 			if limit > 0 {
-				page, next := m.ListPaginated(cursor, limit)
+				page, next := paginateWorkspaces(visible, cursor, limit)
 				if next != "" {
 					w.Header().Set("X-Next-Cursor", next)
 				}
 				_ = json.NewEncoder(w).Encode(page)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(m.List())
+			_ = json.NewEncoder(w).Encode(visible)
+
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 			var req CreateRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			actor, groups := callerFromHeaders(r)
 			ws, err := m.Create(req, actor, groups)
 			if err != nil {
 				code := http.StatusBadRequest
@@ -820,6 +999,7 @@ func (m *Manager) HTTPHandler() http.Handler {
 			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(ws)
+
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -830,6 +1010,7 @@ func (m *Manager) HTTPHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 		var req struct {
 			Action string   `json:"action"` // start | stop | delete
 			Names  []string `json:"names"`
@@ -838,27 +1019,39 @@ func (m *Manager) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		actor, groups := callerFromHeaders(r)
+		actor, groups, role := callerRoleFromHeaders(r)
+		isAdmin := role == "admin"
+		if !isAdmin && actor == "" {
+			http.Error(w, ErrForbidden.Error(), http.StatusForbidden)
+			return
+		}
 		results := make(map[string]string, len(req.Names))
+		deniedCount := 0
 		for _, n := range req.Names {
 			var err error
 			switch req.Action {
 			case "stop":
-				_, err = m.Stop(n, actor)
+				_, err = m.stopWithRole(n, actor, isAdmin)
 			case "start":
-				_, err = m.Start(n, actor, groups)
+				_, err = m.startWithRole(n, actor, groups, isAdmin)
 			case "delete":
-				err = m.Delete(n, actor)
+				err = m.deleteWithRole(n, actor, isAdmin)
 			default:
 				err = fmt.Errorf("unsupported batch action %q", req.Action)
 			}
 			if err != nil {
+				if errors.Is(err, ErrForbidden) {
+					deniedCount++
+				}
 				results[n] = "error: " + err.Error()
 			} else {
 				results[n] = "ok"
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if len(req.Names) > 0 && deniedCount == len(req.Names) {
+			w.WriteHeader(http.StatusForbidden)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"action": req.Action, "results": results})
 	})
 
@@ -866,7 +1059,9 @@ func (m *Manager) HTTPHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		trimmed := strings.TrimPrefix(r.URL.Path, "/v1/ws/")
 		name, action, _ := strings.Cut(trimmed, "/")
-		actor, groups := callerFromHeaders(r)
+		actor, groups, role := callerRoleFromHeaders(r)
+		isAdmin := role == "admin"
+		isInternalLookup := actor == "" && role == ""
 
 		switch {
 		case r.Method == http.MethodGet && action == "":
@@ -875,27 +1070,35 @@ func (m *Manager) HTTPHandler() http.Handler {
 				http.Error(w, "workspace not found", http.StatusNotFound)
 				return
 			}
+			if !isInternalLookup && !canAccessWorkspace(actor, ws.OwnerUPN, isAdmin) {
+				http.Error(w, ErrForbidden.Error(), http.StatusForbidden)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(ws)
+
 		case r.Method == http.MethodPost && action == "stop":
-			ws, err := m.Stop(name, actor)
+			ws, err := m.stopWithRole(name, actor, isAdmin)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusNotFound)
+				http.Error(w, err.Error(), httpStatusForWorkspaceErr(err, http.StatusNotFound))
 				return
 			}
 			_ = json.NewEncoder(w).Encode(ws)
+
 		case r.Method == http.MethodPost && action == "start":
-			ws, err := m.Start(name, actor, groups)
+			ws, err := m.startWithRole(name, actor, groups, isAdmin)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				http.Error(w, err.Error(), httpStatusForWorkspaceErr(err, http.StatusBadRequest))
 				return
 			}
 			_ = json.NewEncoder(w).Encode(ws)
+
 		case r.Method == http.MethodDelete && action == "":
-			if err := m.Delete(name, actor); err != nil {
-				http.Error(w, err.Error(), http.StatusNotFound)
+			if err := m.deleteWithRole(name, actor, isAdmin); err != nil {
+				http.Error(w, err.Error(), httpStatusForWorkspaceErr(err, http.StatusNotFound))
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "name": name})
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "name": strings.ToLower(strings.TrimSpace(name))})
+
 		default:
 			http.Error(w, "not found", http.StatusNotFound)
 		}
@@ -911,7 +1114,7 @@ func (m *Manager) recordAudit(action, actor, ws, outcome, reason string) {
 	}
 }
 
-func callerFromHeaders(r *http.Request) (string, []string) {
+func callerRoleFromHeaders(r *http.Request) (string, []string, string) {
 	actor := strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
 	if actor == "" {
 		actor = strings.TrimSpace(r.Header.Get("X-Forwarded-User"))
@@ -922,7 +1125,8 @@ func callerFromHeaders(r *http.Request) (string, []string) {
 			groups = append(groups, t)
 		}
 	}
-	return actor, groups
+	role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
+	return actor, groups, role
 }
 
 func intersects(a, b []string) bool {

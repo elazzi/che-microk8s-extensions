@@ -1,17 +1,29 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: EPL-2.0
 #
-# Builds (and optionally pushes) all 7 clean-room distroless/Alpine container
+# Builds (and optionally pushes) all 8 clean-room distroless/Alpine container
 # images from Dockerfile plus the Windows che-ssh-auth.exe release artifact
-# with SHA256SUMS.
+# with SHA256SUMS. Rejects mutable :latest tags on PUSH=true unless explicitly
+# overridden with ALLOW_MUTABLE_LATEST=true.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REGISTRY="${IMAGE_REGISTRY:-ghcr.io/elazzi}"
-TAG="${IMAGE_TAG:-latest}"
+TAG="${IMAGE_TAG:-v2.0.1}"
 PUSH="${PUSH:-false}"
+ALLOW_MUTABLE_LATEST="${ALLOW_MUTABLE_LATEST:-false}"
+
+if [ -z "${TAG}" ]; then
+  echo "ERROR: IMAGE_TAG must not be empty" >&2
+  exit 1
+fi
+
+if [ "${PUSH}" = "true" ] && [ "${TAG}" = "latest" ] && [ "${ALLOW_MUTABLE_LATEST}" != "true" ]; then
+  echo "ERROR: refusing to push mutable ':latest' tag. Set an immutable release IMAGE_TAG (e.g. v2.0.1) or set ALLOW_MUTABLE_LATEST=true to override." >&2
+  exit 1
+fi
 
 TARGETS=(
   che-agent
@@ -20,6 +32,8 @@ TARGETS=(
   che-copilot-egress-proxy
   che-lifecycle-controller
   che-pod-sync
+  che-console
+  che-ssh-relay
 )
 
 cd "${REPO_ROOT}"
@@ -46,4 +60,4 @@ for target in "${TARGETS[@]}"; do
   fi
 done
 
-echo "=== Build complete (PUSH=${PUSH}) ==="
+echo "=== Build complete (TAG=${TAG}, PUSH=${PUSH}) ==="

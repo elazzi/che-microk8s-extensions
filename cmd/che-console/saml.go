@@ -20,6 +20,8 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/samlsp"
 )
 
+const maxSAMLACSFormBytes = 2 << 20 // 2 MiB
+
 func (a *authConfig) getSAML() samlsp.Config {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -91,7 +93,7 @@ func (a *authConfig) persistSAMLLocked() error {
 		return nil
 	}
 	if dir := filepath.Dir(a.SAMLFile); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o750)
+		_ = os.MkdirAll(dir, 0o700)
 	}
 	pt, err := json.Marshal(a.SAML)
 	if err != nil {
@@ -134,7 +136,15 @@ func (a *authConfig) syncGroupsWithLifecycle(email, source string, groups []stri
 	if client == nil {
 		client = &http.Client{Timeout: 3 * time.Second}
 	}
-	resp, err := client.Post(base+"/v1/groups/sync", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, base+"/v1/groups/sync", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := a.internalToken(); tok != "" {
+		req.Header.Set("X-Che-Internal-Token", tok)
+	}
+	resp, err := client.Do(req)
 	if err == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
@@ -175,6 +185,7 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 				"allow_idp_initiated": cfg.AllowIDPInit,
 			})
 		case http.MethodPut, http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
 			var in samlsp.Config
 			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -205,15 +216,16 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/auth/saml/metadata", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.getSAML()
 		if cfg.EntityID == "" || cfg.ACSURL == "" {
-			scheme := "http"
-			if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-				scheme = "https"
+			baseURL, err := a.resolvePublicBaseURL(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
 			}
 			if cfg.EntityID == "" {
-				cfg.EntityID = fmt.Sprintf("%s://%s/auth/saml/metadata", scheme, r.Host)
+				cfg.EntityID = baseURL + "/auth/saml/metadata"
 			}
 			if cfg.ACSURL == "" {
-				cfg.ACSURL = fmt.Sprintf("%s://%s/auth/saml/acs", scheme, r.Host)
+				cfg.ACSURL = baseURL + "/auth/saml/acs"
 			}
 		}
 		md, err := a.SAMLService.GenerateMetadata(cfg)
@@ -233,11 +245,12 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 			return
 		}
 		if cfg.ACSURL == "" {
-			scheme := "http"
-			if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-				scheme = "https"
+			baseURL, err := a.resolvePublicBaseURL(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
 			}
-			cfg.ACSURL = fmt.Sprintf("%s://%s/auth/saml/acs", scheme, r.Host)
+			cfg.ACSURL = baseURL + "/auth/saml/acs"
 		}
 		if cfg.EntityID == "" {
 			cfg.EntityID = strings.TrimSuffix(cfg.ACSURL, "/acs") + "/metadata"
@@ -261,8 +274,22 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 			http.Error(w, "SAML 2.0 SSO is not enabled", http.StatusForbidden)
 			return
 		}
+		if cfg.ACSURL == "" || cfg.EntityID == "" {
+			baseURL, err := a.resolvePublicBaseURL(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if cfg.ACSURL == "" {
+				cfg.ACSURL = baseURL + "/auth/saml/acs"
+			}
+			if cfg.EntityID == "" {
+				cfg.EntityID = baseURL + "/auth/saml/metadata"
+			}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxSAMLACSFormBytes)
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "invalid form body", http.StatusBadRequest)
+			http.Error(w, "invalid or oversized SAML form body", http.StatusBadRequest)
 			return
 		}
 		samlResp := r.FormValue("SAMLResponse")
@@ -275,8 +302,12 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 			http.Error(w, fmt.Sprintf("SAML authentication failed: %v", err), http.StatusUnauthorized)
 			return
 		}
+		if a.isUserRevoked(res.Username) {
+			http.Error(w, "user account is deactivated or revoked", http.StatusForbidden)
+			return
+		}
 
-		// JIT auto-create local account if enabled (mirrors cube0ps SAMLAutoCreateUsers)
+		// JIT auto-create local account if enabled
 		key := strings.ToLower(res.Username)
 		a.mu.Lock()
 		if _, exists := a.Accounts[key]; !exists && cfg.AutoCreateUsers {
@@ -313,7 +344,7 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 			Value:    tok,
 			Path:     "/",
 			HttpOnly: true,
-			Secure:   isHTTPS(r),
+			Secure:   a.isHTTPS(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   8 * 3600,
 		})

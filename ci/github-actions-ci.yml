@@ -16,16 +16,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Go 1.26
-        uses: actions/setup-go@v5
+      - name: Setup Go 1.26.12
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.26.12'
           cache: true
 
       - name: Setup Python 3 for manifest validation
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
@@ -51,7 +51,7 @@ jobs:
       - name: Run unit & cross-service E2E tests with -race
         run: make test
 
-      - name: Build all 6 Linux binaries
+      - name: Build all 9 Linux binaries
         run: make build
 
       - name: Cross-compile Windows che-ssh-auth.exe
@@ -69,7 +69,7 @@ jobs:
           done
 
       - name: Upload built binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: che-microk8s-extensions-binaries
           path: bin/

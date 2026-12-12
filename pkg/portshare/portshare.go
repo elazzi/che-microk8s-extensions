@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: EPL-2.0
 
 // Package portshare provides clean-room workspace app/port sharing with Azure Entra ID
-// visibility ACLs (owner, group, authenticated) and an HTTP reverse proxy targeting
-// workspaces over their routable MicroK8s IPv4 pod addresses.
+// visibility ACLs (owner, group, authenticated), workspace-ownership enforcement, and an
+// SSRF-safe HTTP reverse proxy targeting workspaces over their routable MicroK8s pod addresses.
 package portshare
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/netguard"
 )
 
 // Visibility controls who can access a shared workspace web application/port.
@@ -48,20 +50,34 @@ type ShareGrant struct {
 	ExpiresAt          time.Time  `json:"expires_at,omitempty"`
 }
 
-// Identity captures the authenticated caller from oauth2-proxy / Entra ID OIDC headers.
+// Identity captures the authenticated caller from verified proxy headers.
 type Identity struct {
 	UPN    string
 	Groups []string
+	Role   string
 }
+
+// WorkspaceResolver resolves a workspace name to its authoritative owner UPN and pod IP.
+type WorkspaceResolver func(workspace string) (ownerUPN, podIP string, found bool)
 
 // Manager stores active ShareGrants and serves both the management API (/v1/shares)
 // and the ACL-enforcing reverse proxy (/share/<id>/...).
 type Manager struct {
-	mu        sync.RWMutex
-	grants    map[string]*ShareGrant
-	stateFile string
-	audit     audit.Recorder
-	clock     func() time.Time
+	mu            sync.RWMutex
+	grants        map[string]*ShareGrant
+	stateFile     string
+	audit         audit.Recorder
+	clock         func() time.Time
+	resolver      WorkspaceResolver
+	safeTransport *http.Transport
+}
+
+// SetWorkspaceResolver wires authoritative workspace ownership and pod IP lookup so
+// non-admin users can only share workspaces they own and cannot supply arbitrary TargetIPs.
+func (m *Manager) SetWorkspaceResolver(fn WorkspaceResolver) {
+	m.mu.Lock()
+	m.resolver = fn
+	m.mu.Unlock()
 }
 
 // SetStateFile loads any persisted share grants from path and writes future changes atomically.
@@ -94,31 +110,32 @@ func (m *Manager) persistLocked() {
 		return
 	}
 	if dir := filepath.Dir(m.stateFile); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o750)
+		_ = os.MkdirAll(dir, 0o700)
 	}
 	raw, err := json.MarshalIndent(m.grants, "", "  ")
 	if err != nil {
 		return
 	}
 	tmp := m.stateFile + ".tmp"
-	if os.WriteFile(tmp, raw, 0o640) == nil {
+	if os.WriteFile(tmp, raw, 0o600) == nil {
 		_ = os.Rename(tmp, m.stateFile)
 	}
 }
 
-// NewManager creates a workspace port-sharing Manager.
+// NewManager creates a workspace port-sharing Manager with SSRF-guarded proxying.
 func NewManager(auditRec audit.Recorder, clock func() time.Time) *Manager {
 	if clock == nil {
 		clock = time.Now
 	}
 	return &Manager{
-		grants: make(map[string]*ShareGrant),
-		audit:  auditRec,
-		clock:  clock,
+		grants:        make(map[string]*ShareGrant),
+		audit:         auditRec,
+		clock:         clock,
+		safeTransport: netguard.NewSafeTransport(true, netguard.ControlPlaneLoopbackPorts...),
 	}
 }
 
-// Upsert registers or updates a ShareGrant.
+// Upsert registers or updates a ShareGrant after validating the target against SSRF blocklists.
 func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
 	g.ID = strings.TrimSpace(g.ID)
 	g.Workspace = strings.TrimSpace(g.Workspace)
@@ -127,9 +144,18 @@ func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
 	if g.ID == "" || g.Workspace == "" || g.OwnerUPN == "" || g.TargetIP == "" {
 		return nil, fmt.Errorf("id, workspace, owner_upn, and target_ip are required")
 	}
+	if strings.ContainsAny(g.ID, "/\\?#\r\n\t ") {
+		return nil, fmt.Errorf("invalid share id %q", g.ID)
+	}
 	if g.TargetPort <= 0 || g.TargetPort > 65535 {
 		return nil, fmt.Errorf("invalid target_port %d", g.TargetPort)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := netguard.ValidateHostPort(ctx, g.TargetIP, g.TargetPort, true, netguard.ControlPlaneLoopbackPorts...); err != nil {
+		return nil, fmt.Errorf("blocked share target %s:%d: %w", g.TargetIP, g.TargetPort, err)
+	}
+
 	switch g.Visibility {
 	case "", VisibilityOwner:
 		g.Visibility = VisibilityOwner
@@ -198,6 +224,25 @@ func (m *Manager) List() []ShareGrant {
 	return out
 }
 
+// ListForCaller returns all non-expired ShareGrants visible to caller.
+func (m *Manager) ListForCaller(caller Identity) []ShareGrant {
+	all := m.List()
+	if caller.Role == "admin" || caller.UPN == "" {
+		return all
+	}
+	out := make([]ShareGrant, 0, len(all))
+	for _, g := range all {
+		if strings.EqualFold(g.OwnerUPN, caller.UPN) {
+			out = append(out, g)
+			continue
+		}
+		if _, ok, _ := m.Authorize(g.ID, caller); ok {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
 // Authorize checks whether caller may access shareID.
 func (m *Manager) Authorize(shareID string, caller Identity) (*ShareGrant, bool, string) {
 	now := m.clock().UTC()
@@ -219,7 +264,7 @@ func (m *Manager) Authorize(shareID string, caller Identity) (*ShareGrant, bool,
 	if upn == "" {
 		return nil, false, "unauthenticated caller"
 	}
-	if strings.EqualFold(upn, cp.OwnerUPN) {
+	if caller.Role == "admin" || strings.EqualFold(upn, cp.OwnerUPN) {
 		return &cp, true, "owner"
 	}
 
@@ -247,31 +292,102 @@ func (m *Manager) Authorize(shareID string, caller Identity) (*ShareGrant, bool,
 }
 
 // HTTPHandler serves:
-//   - GET/POST/DELETE /v1/shares (manage share grants)
-//   - ANY /share/<id>/... (ACL-checked reverse HTTP proxy to workspace pod IPv4:port)
+//   - GET/POST/DELETE /v1/shares (manage share grants with workspace-owner authorization)
+//   - ANY /share/<id>/... (ACL-checked + SSRF-guarded reverse HTTP proxy)
 func (m *Manager) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/shares", func(w http.ResponseWriter, r *http.Request) {
+		caller := identityFromRequest(r)
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodGet:
-			_ = json.NewEncoder(w).Encode(m.List())
+			_ = json.NewEncoder(w).Encode(m.ListForCaller(caller))
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 			var g ShareGrant
 			if err := json.NewDecoder(r.Body).Decode(&g); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
+			g.ID = strings.TrimSpace(g.ID)
+			g.Workspace = strings.TrimSpace(g.Workspace)
+
+			m.mu.RLock()
+			resolver := m.resolver
+			existing, exists := m.grants[g.ID]
+			var existingOwner string
+			if exists && existing != nil {
+				existingOwner = existing.OwnerUPN
+			}
+			m.mu.RUnlock()
+
+			// Prevent overwriting another user's share ID.
+			if exists && caller.Role != "admin" && caller.UPN != "" && !strings.EqualFold(existingOwner, caller.UPN) {
+				http.Error(w, "forbidden: share ID belongs to another user", http.StatusForbidden)
+				return
+			}
+
+			if resolver != nil {
+				wsOwner, wsPodIP, found := resolver(g.Workspace)
+				if !found {
+					http.Error(w, fmt.Sprintf("workspace %q not found", g.Workspace), http.StatusNotFound)
+					return
+				}
+				if caller.Role != "admin" {
+					if caller.UPN == "" || !strings.EqualFold(wsOwner, caller.UPN) {
+						http.Error(w, "forbidden: caller does not own workspace", http.StatusForbidden)
+						return
+					}
+				}
+				if strings.TrimSpace(wsOwner) != "" {
+					g.OwnerUPN = strings.TrimSpace(wsOwner)
+				} else if caller.UPN != "" {
+					g.OwnerUPN = caller.UPN
+				}
+				// Never trust client-supplied TargetIP when workspace resolver is wired.
+				if strings.TrimSpace(wsPodIP) != "" {
+					g.TargetIP = strings.TrimSpace(wsPodIP)
+				} else {
+					g.TargetIP = "127.0.0.1"
+				}
+			} else if caller.UPN != "" && caller.Role != "admin" {
+				// Bind OwnerUPN strictly to the authenticated caller.
+				g.OwnerUPN = caller.UPN
+			}
+
 			saved, err := m.Upsert(g)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				status := http.StatusBadRequest
+				if errors.Is(err, netguard.ErrBlockedAddress) {
+					status = http.StatusForbidden
+				}
+				http.Error(w, err.Error(), status)
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(saved)
 		case http.MethodDelete:
 			id := strings.TrimSpace(r.URL.Query().Get("id"))
-			if id == "" || !m.Delete(id) {
+			if id == "" {
+				http.Error(w, "share not found", http.StatusNotFound)
+				return
+			}
+			m.mu.RLock()
+			existing, exists := m.grants[id]
+			var existingOwner string
+			if exists && existing != nil {
+				existingOwner = existing.OwnerUPN
+			}
+			m.mu.RUnlock()
+			if !exists {
+				http.Error(w, "share not found", http.StatusNotFound)
+				return
+			}
+			if caller.Role != "admin" && caller.UPN != "" && !strings.EqualFold(existingOwner, caller.UPN) {
+				http.Error(w, "forbidden: share belongs to another user", http.StatusForbidden)
+				return
+			}
+			if !m.Delete(id) {
 				http.Error(w, "share not found", http.StatusNotFound)
 				return
 			}
@@ -310,11 +426,18 @@ func (m *Manager) HTTPHandler() http.Handler {
 			return
 		}
 
+		// Re-validate grant target before proxying in case shares.json on disk was tampered with.
+		if err := netguard.ValidateHostPort(r.Context(), grant.TargetIP, grant.TargetPort, true, netguard.ControlPlaneLoopbackPorts...); err != nil {
+			http.Error(w, "blocked share target", http.StatusForbidden)
+			return
+		}
+
 		targetURL := &url.URL{
 			Scheme: "http",
 			Host:   fmt.Sprintf("%s:%d", grant.TargetIP, grant.TargetPort),
 		}
 		proxy := httputil.NewSingleHostReverseProxy(targetURL)
+		proxy.Transport = m.safeTransport
 		origDirector := proxy.Director
 		proxy.Director = func(req *http.Request) {
 			origDirector(req)
@@ -323,12 +446,36 @@ func (m *Manager) HTTPHandler() http.Handler {
 			} else {
 				req.URL.Path = "/"
 			}
+			req.URL.RawPath = ""
+			// Never leak control-plane tokens, internal identity headers, or console session cookies to shared user apps.
+			req.Header.Del("X-Che-Internal-Token")
+			req.Header.Del("X-Che-Agent-Token")
+			req.Header.Del("X-Forwarded-Email")
+			req.Header.Del("X-Forwarded-User")
+			req.Header.Del("X-Forwarded-Groups")
+			req.Header.Del("X-Che-Role")
+			req.Header.Del("Authorization")
+			stripConsoleCookie(req)
 			req.Header.Set("X-Che-Share-ID", grant.ID)
 			req.Header.Set("X-Che-Caller-UPN", caller.UPN)
 		}
 		proxy.ServeHTTP(w, r)
 	})
 	return mux
+}
+
+func stripConsoleCookie(req *http.Request) {
+	cookies := req.Cookies()
+	if len(cookies) == 0 {
+		return
+	}
+	req.Header.Del("Cookie")
+	for _, ck := range cookies {
+		if ck.Name == "che_console_session" || ck.Name == "che_oidc_state" {
+			continue
+		}
+		req.AddCookie(ck)
+	}
 }
 
 func identityFromRequest(r *http.Request) Identity {
@@ -344,7 +491,8 @@ func identityFromRequest(r *http.Request) Identity {
 			}
 		}
 	}
-	return Identity{UPN: upn, Groups: groups}
+	role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
+	return Identity{UPN: upn, Groups: groups, Role: role}
 }
 
 func cloneGrant(g ShareGrant) ShareGrant {

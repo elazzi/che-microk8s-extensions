@@ -46,6 +46,8 @@ type CAConfig struct {
 	ExtraPrincipals []string
 	// IncludeGroupsMetadata embeds Entra ID group OIDs and user OID in certificate extensions.
 	IncludeGroupsMetadata bool
+	// PermitAgentForwarding enables OpenSSH agent forwarding on issued certificates (disabled by default).
+	PermitAgentForwarding bool
 	// Now returns the current time. Defaults to time.Now.
 	Now func() time.Time
 }
@@ -69,6 +71,7 @@ type CA struct {
 	maxTTL                time.Duration
 	extraPrincipals       []string
 	includeGroupsMetadata bool
+	permitAgentForwarding bool
 	now                   func() time.Time
 	serial                atomic.Uint64
 }
@@ -155,6 +158,7 @@ func NewCAFromSigner(signer ssh.Signer, cfg CAConfig) (*CA, error) {
 		maxTTL:                maxTTL,
 		extraPrincipals:       extraCopy,
 		includeGroupsMetadata: cfg.IncludeGroupsMetadata,
+		permitAgentForwarding: cfg.PermitAgentForwarding,
 		now:                   nowFn,
 	}, nil
 }
@@ -211,10 +215,12 @@ func (c *CA) SignUserCert(claims *Claims, userPubKey ssh.PublicKey, requestedTTL
 	}
 
 	extensions := map[string]string{
-		"permit-pty":              "",
-		"permit-port-forwarding":  "",
-		"permit-user-rc":          "",
-		"permit-agent-forwarding": "",
+		"permit-pty":             "",
+		"permit-port-forwarding": "",
+		"permit-user-rc":         "",
+	}
+	if c.permitAgentForwarding {
+		extensions["permit-agent-forwarding"] = ""
 	}
 	if c.includeGroupsMetadata {
 		if len(claims.Groups) > 0 {

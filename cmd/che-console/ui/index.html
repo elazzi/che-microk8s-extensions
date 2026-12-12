@@ -237,7 +237,7 @@
       <div class="avatar" id="user-avatar">U</div>
       <span id="user-label">Authenticating…</span>
     </div>
-    <a class="btn btn-sm" href="/logout" onclick="if(window.__cheClearSession)window.__cheClearSession()">Sign out</a>
+    <form method="POST" action="/logout" style="display:inline;margin:0"><button type="submit" class="btn btn-sm">Sign out</button></form>
   </div>
 </header>
 
@@ -651,35 +651,14 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
 </aside>
 
 <script>
-// Support embedded IDE webview tabs (even sandboxed iframes where both HTTP cookies and sessionStorage are blocked)
+// Enforce HttpOnly same-origin cookie credentials and CSRF custom header on console API requests
 (function() {
-  let memTok = '';
-  try {
-    const sp = new URLSearchParams(window.location.search);
-    const cs = sp.get('_cs');
-    if (cs) {
-      memTok = cs;
-      try { sessionStorage.setItem('che_session_token', cs); } catch {}
-      sp.delete('_cs');
-      const qs = sp.toString();
-      try { history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash); } catch {}
-    }
-  } catch {}
-  const readTok = () => {
-    if (memTok) return memTok;
-    try { return sessionStorage.getItem('che_session_token') || ''; } catch { return ''; }
-  };
-  window.__cheClearSession = () => {
-    memTok = '';
-    try { sessionStorage.removeItem('che_session_token'); } catch {}
-  };
   const origFetch = window.fetch.bind(window);
   window.fetch = function(input, init) {
-    const tok = readTok();
-    if (tok && typeof input === 'string' && input.startsWith('/')) {
-      init = Object.assign({}, init);
+    if (typeof input === 'string' && input.startsWith('/') && !input.startsWith('//')) {
+      init = Object.assign({ credentials: 'same-origin' }, init);
       const hdrs = new Headers(init.headers || {});
-      if (!hdrs.has('X-Che-Session')) hdrs.set('X-Che-Session', tok);
+      if (!hdrs.has('X-Requested-With')) hdrs.set('X-Requested-With', 'CheConsole');
       init.headers = hdrs;
     }
     return origFetch(input, init);
@@ -903,7 +882,7 @@ async function refreshAll() {
   const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, myUsage, insights, auditDoc, quotas, userQuotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, oidcCfg, samlCfg, entGroups, relayStats, mcpRes] = await Promise.all([
     boot && boot.workspaces ? Promise.resolve(boot.workspaces) : getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     boot && Array.isArray(boot.managed_workspaces) ? Promise.resolve(boot.managed_workspaces) : getJSON('/api/lifecycle/v1/ws', []),
-    getJSON('/api/agent/telemetry', { system: {} }),
+    isAdmin ? getJSON('/api/agent/telemetry', { system: {} }) : Promise.resolve({ system: {} }),
     boot && Array.isArray(boot.templates) ? Promise.resolve(boot.templates) : getJSON('/api/lifecycle/v1/templates', []),
     boot && Array.isArray(boot.shares) ? Promise.resolve(boot.shares) : getJSON('/api/lifecycle/v1/shares', []),
     getJSON('/api/lifecycle/v1/appearance', { org_name: 'Eclipse Che Enterprise', banner_text: '' }),
@@ -1011,9 +990,9 @@ async function refreshAll() {
       gt.innerHTML = entGroups.length ? entGroups.map(g => {
         const srcCls = g.source === 'saml' ? 'pill-purple' : g.source === 'oidc' ? 'pill-blue' : 'pill-neutral';
         const mems = (g.members || []).length
-          ? g.members.map(m => `<span class="pill ${m.role === 'leader' ? 'pill-amber' : 'pill-neutral'}" style="margin:2px 4px 2px 0">${esc(m.email)} (${esc(m.role)}) <a href="#" onclick="removeGroupMember('${esc(g.id)}','${esc(m.email)}');return false" style="color:inherit;margin-left:4px;text-decoration:none">&times;</a></span>`).join('')
+          ? g.members.map(m => `<span class="pill ${m.role === 'leader' ? 'pill-amber' : 'pill-neutral'}" style="margin:2px 4px 2px 0">${esc(m.email)} (${esc(m.role)}) <a href="#" onclick="removeGroupMember(${jsArg(g.id)},${jsArg(m.email)});return false" style="color:inherit;margin-left:4px;text-decoration:none">&times;</a></span>`).join('')
           : '<span class="muted">No members yet</span>';
-        return `<tr><td><strong>${esc(g.name)}</strong><div class="sub">${esc(g.description || '')}</div></td><td><span class="pill ${srcCls}">${esc((g.source || 'local').toUpperCase())}</span></td><td>${esc(g.default_role || 'developer')}</td><td>${mems}</td><td><button class="btn btn-sm btn-danger" onclick="deleteGroup('${esc(g.id)}')">Delete</button></td></tr>`;
+        return `<tr><td><strong>${esc(g.name)}</strong><div class="sub">${esc(g.description || '')}</div></td><td><span class="pill ${srcCls}">${esc((g.source || 'local').toUpperCase())}</span></td><td>${esc(g.default_role || 'developer')}</td><td>${mems}</td><td><button class="btn btn-sm btn-danger" onclick="deleteGroup(${jsArg(g.id)})">Delete</button></td></tr>`;
       }).join('') : emptyRow(5, 'No groups configured', 'Create a team above or sign in via SAML / OIDC to auto-sync groups.');
     }
   }
@@ -1173,7 +1152,7 @@ async function refreshAll() {
   document.getElementById('admin-users-table').innerHTML = (Array.isArray(adminUsers) ? adminUsers : []).map(u => `
     <tr><td><code>${esc(u.email)}</code></td><td><span class="pill ${u.role === 'admin' ? 'pill-amber' : 'pill-blue'}">${esc(u.role)}</span></td><td><code>${esc((u.groups || []).join(', '))}</code></td>
     <td><span class="status"><span class="dot ${u.active ? 'dot-green' : 'dot-red'}"></span>${u.active ? 'Active' : 'Disabled'}</span></td>
-    <td class="right"><div class="actions"><button class="btn btn-sm" onclick='editUser(${esc(JSON.stringify({ email: u.email, groups: u.groups || [], active: !!u.active }))})'>Edit</button><button class="btn btn-sm btn-danger" onclick="deleteUser(${jsArg(u.email)})">Delete</button></div></td></tr>`).join('') ||
+    <td class="right"><div class="actions"><button class="btn btn-sm" onclick="editUser(${esc(JSON.stringify({ email: u.email, groups: u.groups || [], active: !!u.active }))})">Edit</button><button class="btn btn-sm btn-danger" onclick="deleteUser(${jsArg(u.email)})">Delete</button></div></td></tr>`).join('') ||
     emptyRow(5, 'No local users');
   const pbs = Array.isArray(prebuilds) ? prebuilds : [];
   document.getElementById('prebuilds-list').innerHTML = `<table><thead><tr><th>Template</th><th>Snapshot</th><th>Storage Class</th><th>Size</th></tr></thead><tbody>${

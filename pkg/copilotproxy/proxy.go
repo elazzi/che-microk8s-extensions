@@ -4,11 +4,15 @@ package copilotproxy
 
 import (
 	"context"
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,20 +22,62 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/metrics"
 )
 
+const defaultTunnelIdleTimeout = 10 * time.Minute
+
+var (
+	proxyIMDSv4Prefix  = netip.MustParsePrefix("169.254.0.0/16")
+	proxyIMDSv6Prefix  = netip.MustParsePrefix("fd00:ec2::254/128")
+	proxyZeroNetPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	proxyCGNATPrefix   = netip.MustParsePrefix("100.64.0.0/10")
+)
+
 // DialFunc dials an upstream TCP endpoint for allowed proxy tunnels.
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
+// LookupNetIPFunc resolves a hostname to netip.Addr values (injectable in unit tests to simulate DNS rebinding).
+type LookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+// IsBlockedUpstreamIP checks whether ip is a Cloud IMDS, link-local, multicast,
+// unspecified, RFC1918/ULA private, CGNAT, or (unless allowLoopback is true) loopback address.
+func IsBlockedUpstreamIP(addr netip.Addr, allowLoopback bool) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	u := addr.Unmap()
+	if u.IsUnspecified() || u.IsMulticast() || u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() {
+		return true
+	}
+	if proxyIMDSv4Prefix.Contains(u) || proxyIMDSv6Prefix.Contains(u) || proxyZeroNetPrefix.Contains(u) || proxyCGNATPrefix.Contains(u) {
+		return true
+	}
+	if u.IsPrivate() {
+		return true
+	}
+	if u.Is4() && u == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return true
+	}
+	if u.IsLoopback() {
+		return !allowLoopback
+	}
+	return false
+}
+
 // Proxy is an L7 HTTP/HTTPS CONNECT forward proxy enforcing a strict
-// GitHub Copilot Enterprise-only allowlist with per-connection SIEM audit logging.
+// GitHub Copilot Enterprise-only allowlist, DNS-rebinding/IMDS SSRF protection,
+// authenticated internal admin endpoints, and per-connection SIEM audit logging.
 type Proxy struct {
-	mu           sync.RWMutex
-	policy       *Policy
-	pods         PodDirectory
-	audit        audit.Recorder
-	auditHandler http.HandlerFunc
-	metrics      *metrics.Registry
-	dialContext  DialFunc
-	httpClient   *http.Client
+	mu                sync.RWMutex
+	policy            *Policy
+	pods              PodDirectory
+	audit             audit.Recorder
+	auditHandler      http.HandlerFunc
+	metrics           *metrics.Registry
+	dialContext       DialFunc
+	customDialer      bool
+	lookupNetIP       LookupNetIPFunc
+	adminToken        string
+	tunnelIdleTimeout time.Duration
+	httpClient        *http.Client
 }
 
 // Option customizes a Proxy instance.
@@ -59,32 +105,100 @@ func WithDialContext(fn DialFunc) Option {
 	return func(p *Proxy) {
 		if fn != nil {
 			p.dialContext = fn
+			p.customDialer = true
+		}
+	}
+}
+
+// WithResolver overrides DNS IP resolution inside the built-in DNS-rebinding-safe dialer.
+func WithResolver(fn LookupNetIPFunc) Option {
+	return func(p *Proxy) {
+		if fn != nil {
+			p.lookupNetIP = fn
+		}
+	}
+}
+
+// WithAdminToken requires X-Che-Internal-Token or Authorization: Bearer <token>
+// on /v1/pods and /v1/audit endpoints.
+func WithAdminToken(token string) Option {
+	return func(p *Proxy) {
+		p.adminToken = strings.TrimSpace(token)
+	}
+}
+
+// WithTunnelIdleTimeout overrides the sliding idle deadline on hijacked CONNECT tunnels.
+func WithTunnelIdleTimeout(d time.Duration) Option {
+	return func(p *Proxy) {
+		if d > 0 {
+			p.tunnelIdleTimeout = d
 		}
 	}
 }
 
 // NewProxy constructs a new L7 GitHub Copilot Enterprise egress Proxy.
 func NewProxy(policy *Policy, opts ...Option) *Proxy {
-	defaultDialer := &net.Dialer{
+	rawDialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
 	reg := metrics.NewRegistry()
 	reg.RegisterHelp("che_copilot_egress_total", "counter", "Total GitHub Copilot Enterprise egress proxy decisions by outcome and target host.")
 	p := &Proxy{
-		policy:      policy,
-		metrics:     reg,
-		dialContext: defaultDialer.DialContext,
+		policy:            policy,
+		metrics:           reg,
+		lookupNetIP:       net.DefaultResolver.LookupNetIP,
+		tunnelIdleTimeout: defaultTunnelIdleTimeout,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(p)
 		}
 	}
+	if !p.customDialer {
+		p.dialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, fmt.Errorf("invalid dial address %q: %w", address, err)
+			}
+			cleanHost := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+			allowLoopback := p.currentPolicy().AllowLoopbackDial()
+
+			if parsed, pErr := netip.ParseAddr(cleanHost); pErr == nil {
+				if IsBlockedUpstreamIP(parsed, allowLoopback) {
+					return nil, fmt.Errorf("egress to blocked IP %q is forbidden (IMDS/private/link-local/loopback SSRF protection)", parsed.String())
+				}
+				return rawDialer.DialContext(ctx, network, net.JoinHostPort(parsed.Unmap().String(), port))
+			}
+
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			ips, err := p.lookupNetIP(rctx, "ip", cleanHost)
+			if err != nil {
+				return nil, fmt.Errorf("resolve %q: %w", cleanHost, err)
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("resolve %q returned no IP addresses", cleanHost)
+			}
+			for _, ip := range ips {
+				if IsBlockedUpstreamIP(ip, allowLoopback) {
+					return nil, fmt.Errorf("DNS rebinding / internal IP blocked: %q resolved to forbidden IP %q", cleanHost, ip.String())
+				}
+			}
+			validatedAddr := net.JoinHostPort(ips[0].Unmap().String(), port)
+			return rawDialer.DialContext(ctx, network, validatedAddr)
+		}
+	}
 	p.httpClient = &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
-			DialContext: p.dialContext,
+			DialContext:           p.dialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       60 * time.Second,
+			MaxIdleConns:          256,
+			MaxIdleConnsPerHost:   32,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -109,8 +223,83 @@ func (p *Proxy) currentPolicy() *Policy {
 	return p.policy
 }
 
+func (p *Proxy) expectedAdminToken() string {
+	if p.adminToken != "" {
+		return p.adminToken
+	}
+	if tok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(os.Getenv("COPILOT_PROXY_ADMIN_TOKEN"))
+}
+
+func (p *Proxy) authorizeAdminRequest(w http.ResponseWriter, r *http.Request) bool {
+	expected := p.expectedAdminToken()
+	if expected == "" {
+		return true
+	}
+	candidate := strings.TrimSpace(r.Header.Get("X-Che-Internal-Token"))
+	if candidate == "" {
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+			candidate = strings.TrimSpace(authHdr[7:])
+		}
+	}
+	if candidate == "" || subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) != 1 {
+		writeProxyJSONError(w, http.StatusUnauthorized, "unauthorized", "valid X-Che-Internal-Token or bearer token required")
+		return false
+	}
+	return true
+}
+
+// AdminHandler serves only internal administrative & observability endpoints
+// (/healthz, /readyz, /metrics, /v1/policy, /v1/pods, /v1/audit) for dedicated admin-port listeners.
+func (p *Proxy) AdminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.Handle("/metrics", p.metrics)
+	mux.HandleFunc("/v1/policy", func(w http.ResponseWriter, r *http.Request) {
+		if !p.authorizeAdminRequest(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(p.currentPolicy().Summary())
+	})
+	mux.HandleFunc("/v1/pods", func(w http.ResponseWriter, r *http.Request) {
+		if !p.authorizeAdminRequest(w, r) {
+			return
+		}
+		if memDir, ok := p.pods.(*MemoryPodDirectory); ok && memDir != nil {
+			memDir.HandlePods(w, r)
+			return
+		}
+		writeProxyJSONError(w, http.StatusNotFound, "pod_directory_disabled", "pod directory endpoint is not enabled")
+	})
+	mux.HandleFunc("/v1/audit", func(w http.ResponseWriter, r *http.Request) {
+		if !p.authorizeAdminRequest(w, r) {
+			return
+		}
+		if p.auditHandler != nil {
+			p.auditHandler(w, r)
+			return
+		}
+		writeProxyJSONError(w, http.StatusNotFound, "audit_disabled", "audit endpoint is not enabled")
+	})
+	return mux
+}
+
 // ServeHTTP handles HTTP CONNECT tunnels, plain HTTP forward-proxy requests,
-// and local health/admin endpoints.
+// and authenticated local health/admin endpoints.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r)
@@ -129,16 +318,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/metrics":
 		p.metrics.ServeHTTP(w, r)
 	case "/v1/policy":
+		if !p.authorizeAdminRequest(w, r) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(p.currentPolicy().Summary())
 	case "/v1/pods":
+		if !p.authorizeAdminRequest(w, r) {
+			return
+		}
 		if memDir, ok := p.pods.(*MemoryPodDirectory); ok && memDir != nil {
 			memDir.HandlePods(w, r)
 			return
 		}
 		writeProxyJSONError(w, http.StatusNotFound, "pod_directory_disabled", "pod directory endpoint is not enabled")
 	case "/v1/audit":
+		if !p.authorizeAdminRequest(w, r) {
+			return
+		}
 		if p.auditHandler != nil {
 			p.auditHandler(w, r)
 			return
@@ -177,6 +375,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	upstreamAddr := net.JoinHostPort(host, strconv.Itoa(port))
 	upstreamConn, err := p.dialContext(r.Context(), "tcp", upstreamAddr)
 	if err != nil {
+		if strings.Contains(err.Error(), "blocked") || strings.Contains(err.Error(), "forbidden") {
+			p.metrics.IncCounter("che_copilot_egress_total", map[string]string{"decision": "denied", "host": host})
+			p.emitAudit("copilot.egress.denied", "denied", err.Error(), sourceIP, podID, host, port, http.MethodConnect)
+			writeProxyJSONError(w, http.StatusForbidden, "copilot_egress_denied", err.Error())
+			return
+		}
 		p.metrics.IncCounter("che_copilot_egress_total", map[string]string{"decision": "error", "host": host})
 		p.emitAudit("copilot.egress.error", "error", fmt.Sprintf("dial %s: %v", upstreamAddr, err), sourceIP, podID, host, port, http.MethodConnect)
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream_dial_failed", fmt.Sprintf("failed to connect to %s: %v", upstreamAddr, err))
@@ -205,13 +409,15 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	p.emitAudit("copilot.egress.allowed", "allowed", reason, sourceIP, podID, host, port, http.MethodConnect)
 
-	// Flush any already-buffered bytes from the client before starting raw copies.
-	var clientReader io.Reader = clientConn
+	wrappedClient := &tunnelIdleConn{Conn: clientConn, idle: p.tunnelIdleTimeout}
+	wrappedUpstream := &tunnelIdleConn{Conn: upstreamConn, idle: p.tunnelIdleTimeout}
+
+	var clientReader io.Reader = wrappedClient
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
-		clientReader = io.MultiReader(clientBuf.Reader, clientConn)
+		clientReader = io.MultiReader(io.LimitReader(clientBuf.Reader, int64(clientBuf.Reader.Buffered())), wrappedClient)
 	}
 
-	tunnel(clientConn, clientReader, upstreamConn)
+	tunnel(wrappedClient, clientReader, wrappedUpstream, clientConn, upstreamConn)
 }
 
 func (p *Proxy) handleHTTPForward(w http.ResponseWriter, r *http.Request) {
@@ -252,6 +458,11 @@ func (p *Proxy) handleHTTPForward(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.httpClient.Do(outReq)
 	if err != nil {
+		if strings.Contains(err.Error(), "blocked") || strings.Contains(err.Error(), "forbidden") {
+			p.emitAudit("copilot.egress.denied", "denied", err.Error(), sourceIP, podID, host, port, r.Method)
+			writeProxyJSONError(w, http.StatusForbidden, "copilot_egress_denied", err.Error())
+			return
+		}
 		p.emitAudit("copilot.egress.error", "error", fmt.Sprintf("forward %s: %v", r.URL.String(), err), sourceIP, podID, host, port, r.Method)
 		writeProxyJSONError(w, http.StatusBadGateway, "upstream_request_failed", err.Error())
 		return
@@ -260,10 +471,30 @@ func (p *Proxy) handleHTTPForward(w http.ResponseWriter, r *http.Request) {
 
 	p.emitAudit("copilot.egress.allowed", "allowed", reason, sourceIP, podID, host, port, r.Method)
 
+	stripHopByHopHeaders(resp.Header)
 	copyHeaders(w.Header(), resp.Header)
 	stripHopByHopHeaders(w.Header())
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+type tunnelIdleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *tunnelIdleConn) Read(b []byte) (int, error) {
+	if c.idle > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *tunnelIdleConn) Write(b []byte) (int, error) {
+	if c.idle > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.idle))
+	}
+	return c.Conn.Write(b)
 }
 
 var copilotTunnelBufPool = sync.Pool{
@@ -281,11 +512,11 @@ func tuneProxyTCP(c net.Conn) {
 	}
 }
 
-func tunnel(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn) {
-	defer clientConn.Close()
-	defer upstreamConn.Close()
-	tuneProxyTCP(clientConn)
-	tuneProxyTCP(upstreamConn)
+func tunnel(clientWrapped net.Conn, clientReader io.Reader, upstreamWrapped net.Conn, rawClient, rawUpstream net.Conn) {
+	defer rawClient.Close()
+	defer rawUpstream.Close()
+	tuneProxyTCP(rawClient)
+	tuneProxyTCP(rawUpstream)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -294,16 +525,16 @@ func tunnel(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn) 
 		defer wg.Done()
 		bufPtr := copilotTunnelBufPool.Get().(*[]byte)
 		defer copilotTunnelBufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(upstreamConn, clientReader, *bufPtr)
-		closeWrite(upstreamConn)
+		_, _ = io.CopyBuffer(upstreamWrapped, clientReader, *bufPtr)
+		closeWrite(rawUpstream)
 	}()
 
 	go func() {
 		defer wg.Done()
 		bufPtr := copilotTunnelBufPool.Get().(*[]byte)
 		defer copilotTunnelBufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(clientConn, upstreamConn, *bufPtr)
-		closeWrite(clientConn)
+		_, _ = io.CopyBuffer(clientWrapped, upstreamWrapped, *bufPtr)
+		closeWrite(rawClient)
 	}()
 
 	wg.Wait()
@@ -378,7 +609,19 @@ func copyHeaders(dst, src http.Header) {
 	}
 }
 
+// stripHopByHopHeaders removes dynamic hop-by-hop headers listed in `Connection:`
+// BEFORE removing `Connection` itself and the standard RFC 7230 §6.1 / RFC 9110 §7.6.1 headers.
 func stripHopByHopHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, connVal := range h.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if field := strings.TrimSpace(tok); field != "" {
+				h.Del(field)
+			}
+		}
+	}
 	for _, key := range []string{
 		"Connection",
 		"Keep-Alive",
@@ -386,6 +629,7 @@ func stripHopByHopHeaders(h http.Header) {
 		"Proxy-Authorization",
 		"Proxy-Connection",
 		"TE",
+		"Trailer",
 		"Trailers",
 		"Transfer-Encoding",
 		"Upgrade",
