@@ -20,6 +20,10 @@ import (
 //go:embed ui/index.html
 var uiFS embed.FS
 
+// consoleVersion is the released che-console / che-microk8s-extensions version
+// surfaced in /healthz, /auth/me, the console top bar and the /login card.
+const consoleVersion = "v1.3.0"
+
 func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string) http.Handler {
 	mux := http.NewServeMux()
 
@@ -34,7 +38,7 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"ok","component":"che-console"}`)
+		_, _ = io.WriteString(w, `{"status":"ok","component":"che-console","version":"`+consoleVersion+`"}`)
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +51,7 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 		html = strings.ReplaceAll(html, "__VSCODE_WEB_URL__", vscodeWebURL)
 		html = strings.ReplaceAll(html, "__VSCODE_SSH_URI__", vscodeSSHURI)
 		html = strings.ReplaceAll(html, "__MCP_PUBLIC_URL__", strings.TrimRight(lifecycleURL, "/")+"/mcp")
+		html = strings.ReplaceAll(html, "__CONSOLE_VERSION__", consoleVersion)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, html)
 	})
@@ -98,6 +103,7 @@ func main() {
 		AdminGroups:  admList,
 		OIDCIssuer:   *oidcIssuer,
 		OIDCClientID: *oidcClientID,
+		LifecycleURL: *lifecycleURL,
 	}
 	if err := authCfg.loadUsersFile(); err != nil {
 		log.Fatalf("load users file: %v", err)
@@ -111,7 +117,7 @@ func main() {
 		Handler:           authCfg.wrap(baseHandler),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	log.Printf("che-console listening on %s (auth=%v lifecycle=%s agent=%s)", *addr, *requireAuth, *lifecycleURL, *agentURL)
+	log.Printf("che-console %s listening on %s (auth=%v lifecycle=%s agent=%s)", consoleVersion, *addr, *requireAuth, *lifecycleURL, *agentURL)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("che-console error: %v", err)
 	}

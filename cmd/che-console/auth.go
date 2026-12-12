@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"net/http"
 	"os"
@@ -50,6 +51,72 @@ type authConfig struct {
 	OIDCIssuer    string
 	OIDCClientID  string
 	RedirectURL   string
+	// LifecycleURL is the che-lifecycle-controller base URL used to fetch the
+	// live white-label Appearance (org title + banner) for the /login page.
+	LifecycleURL string
+}
+
+const defaultOrgTitle = "Eclipse Che Enterprise"
+
+// loginBranding fetches the live Appearance settings from
+// <LifecycleURL>/v1/appearance, falling back to the default org title.
+func (a *authConfig) loginBranding() (orgTitle, banner string) {
+	orgTitle = defaultOrgTitle
+	base := strings.TrimRight(strings.TrimSpace(a.LifecycleURL), "/")
+	if base == "" {
+		return orgTitle, ""
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Get(base + "/v1/appearance")
+	if err != nil {
+		return orgTitle, ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return orgTitle, ""
+	}
+	var ap struct {
+		OrgName    string `json:"org_name"`
+		BannerText string `json:"banner_text"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&ap); err != nil {
+		return orgTitle, ""
+	}
+	if t := strings.TrimSpace(ap.OrgName); t != "" {
+		orgTitle = t
+	}
+	return orgTitle, strings.TrimSpace(ap.BannerText)
+}
+
+// renderLoginPage renders the white-labelled /login card.
+func (a *authConfig) renderLoginPage(errMsg string) string {
+	org, banner := a.loginBranding()
+	ssoBlock := ""
+	if a.getOIDC().Enabled {
+		ssoBlock = `<a class="sso" href="/auth/oidc/login">` + microsoftIconSVG + `<span>Sign in with Microsoft Entra ID</span></a>
+    <div class="divider"><span>or sign in with local credentials</span></div>`
+	}
+	errBlock := ""
+	if errMsg != "" {
+		errBlock = `<div class="err" role="alert">` + html.EscapeString(errMsg) + `</div>`
+	}
+	bannerBlock := ""
+	if banner != "" {
+		bannerBlock = `<div class="notice">` + html.EscapeString(banner) + `</div>`
+	}
+	initial := "C"
+	if r := []rune(org); len(r) > 0 {
+		initial = strings.ToUpper(string(r[0]))
+	}
+	page := strings.NewReplacer(
+		"__ORG_TITLE__", html.EscapeString(org),
+		"__ORG_INITIAL__", html.EscapeString(initial),
+		"__LOGIN_ERROR__", errBlock,
+		"__LOGIN_BANNER__", bannerBlock,
+		"__ENTRA_SSO_BUTTON__", ssoBlock,
+		"__CONSOLE_VERSION__", consoleVersion,
+	).Replace(loginPageHTML)
+	return page
 }
 
 func (a *authConfig) loadUsersFile() error {
@@ -244,14 +311,15 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"ok","component":"che-console","auth_required":true}`)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":        "ok",
+			"component":     "che-console",
+			"version":       consoleVersion,
+			"auth_required": a.Enabled,
+		})
 	})
 
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		ssoBtn := ""
-		if a.getOIDC().Enabled {
-			ssoBtn = `<a href="/auth/oidc/login" style="display:block;text-align:center;margin-bottom:16px;padding:10px;border-radius:6px;background:#2f2f2f;border:1px solid #3b82f6;color:#fff;text-decoration:none;font-size:14px;font-weight:600">Sign in with Microsoft Entra ID</a>`
-		}
 		if r.Method == http.MethodPost {
 			_ = r.ParseForm()
 			email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
@@ -262,9 +330,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			if !ok || !acc.Active || subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) != 1 {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.WriteHeader(http.StatusUnauthorized)
-				page := strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", "Invalid or disabled corporate credentials. Please try again.")
-				page = strings.ReplaceAll(page, "__ENTRA_SSO_BUTTON__", ssoBtn)
-				_, _ = io.WriteString(w, page)
+				_, _ = io.WriteString(w, a.renderLoginPage("Invalid or disabled corporate credentials. Please try again."))
 				return
 			}
 			tok := a.signSession(sessionUser{
@@ -289,9 +355,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		page := strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", "")
-		page = strings.ReplaceAll(page, "__ENTRA_SSO_BUTTON__", ssoBtn)
-		_, _ = io.WriteString(w, page)
+		_, _ = io.WriteString(w, a.renderLoginPage(""))
 	})
 
 	a.registerOIDCRoutes(mux)
@@ -388,7 +452,10 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(u)
+		_ = json.NewEncoder(w).Encode(struct {
+			sessionUser
+			Version string `json:"version"`
+		}{u, consoleVersion})
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -420,40 +487,61 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 	return mux
 }
 
+// microsoftIconSVG is a simple four-square glyph used on the Entra ID SSO button.
+const microsoftIconSVG = `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="0" y="0" width="7.5" height="7.5" fill="#f25022"/><rect x="8.5" y="0" width="7.5" height="7.5" fill="#7fba00"/><rect x="0" y="8.5" width="7.5" height="7.5" fill="#00a4ef"/><rect x="8.5" y="8.5" width="7.5" height="7.5" fill="#ffb900"/></svg>`
+
 const loginPageHTML = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Sign in — Eclipse Che Enterprise</title>
+<title>Sign in — __ORG_TITLE__</title>
 <style>
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0b0e14; color:#e6edf7; font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  .box { width:400px; max-width:92vw; background:#111622; border:1px solid #252f44; border-radius:12px; padding:28px; box-shadow:0 16px 40px rgba(0,0,0,0.5); }
-  .logo { width:36px; height:36px; border-radius:8px; background:linear-gradient(135deg,#3b82f6,#8b5cf6); display:grid; place-items:center; font-weight:800; font-size:18px; margin-bottom:14px; }
-  h1 { margin:0 0 6px; font-size:20px; }
-  p { margin:0 0 20px; font-size:13px; color:#8b99b5; }
-  label { display:block; font-size:11px; text-transform:uppercase; letter-spacing:0.5px; color:#8b99b5; margin:12px 0 5px; }
-  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:6px; border:1px solid #252f44; background:#0b0e14; color:#e6edf7; font-size:14px; }
-  button { width:100%; margin-top:18px; padding:10px; border:none; border-radius:6px; background:#3b82f6; color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; color:#e2e8f0; font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; -webkit-font-smoothing:antialiased;
+         background:radial-gradient(1200px 600px at 50% -10%, rgba(59,130,246,0.10), transparent 60%), #0a0e17; }
+  .wrap { width:400px; max-width:92vw; }
+  .box { background:#0f1522; border:1px solid rgba(148,163,184,0.14); border-radius:14px; padding:32px 30px 26px; box-shadow:0 1px 0 rgba(255,255,255,0.03) inset, 0 24px 60px rgba(0,0,0,0.55); }
+  .brand { display:flex; align-items:center; gap:12px; margin-bottom:22px; }
+  .logo { width:38px; height:38px; flex-shrink:0; border-radius:10px; background:linear-gradient(135deg,#3b82f6,#6366f1); display:grid; place-items:center; font-weight:700; font-size:17px; color:#fff; box-shadow:0 6px 18px rgba(59,130,246,0.35); }
+  h1 { margin:0; font-size:18px; font-weight:650; letter-spacing:-0.01em; line-height:1.25; }
+  .tag { font-size:12px; color:#64748b; margin-top:2px; }
+  p.lead { margin:0 0 20px; font-size:13px; line-height:1.55; color:#94a3b8; }
+  .notice { margin:0 0 16px; padding:9px 12px; border-radius:8px; font-size:12px; color:#93c5fd; background:rgba(59,130,246,0.08); border:1px solid rgba(59,130,246,0.25); }
+  .err { margin:0 0 16px; padding:9px 12px; border-radius:8px; font-size:12px; color:#fca5a5; background:rgba(239,68,68,0.08); border:1px solid rgba(239,68,68,0.3); }
+  .sso { display:flex; align-items:center; justify-content:center; gap:10px; width:100%; padding:10px 12px; border-radius:8px; background:#151c2c; border:1px solid rgba(148,163,184,0.22); color:#f1f5f9; text-decoration:none; font-size:14px; font-weight:600; white-space:nowrap; transition:background .15s,border-color .15s; }
+  .sso:hover { background:#1b2436; border-color:rgba(148,163,184,0.36); }
+  .sso:focus-visible, input:focus-visible, button:focus-visible { outline:none; box-shadow:0 0 0 3px rgba(59,130,246,0.35); border-color:#3b82f6; }
+  .divider { display:flex; align-items:center; gap:12px; margin:20px 0 4px; font-size:11px; color:#64748b; white-space:nowrap; }
+  .divider::before, .divider::after { content:""; flex:1; height:1px; background:rgba(148,163,184,0.14); }
+  label { display:block; font-size:12px; font-weight:500; color:#94a3b8; margin:14px 0 6px; }
+  input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid rgba(148,163,184,0.18); background:#0a0e17; color:#e2e8f0; font-size:14px; transition:border-color .15s; }
+  input::placeholder { color:#475569; }
+  button { width:100%; margin-top:20px; padding:10px; border:1px solid #3b82f6; border-radius:8px; background:#3b82f6; color:#fff; font-size:14px; font-weight:600; cursor:pointer; white-space:nowrap; transition:background .15s; }
   button:hover { background:#2563eb; }
-  .err { color:#f87171; font-size:12px; margin-bottom:10px; min-height:16px; }
-  .hint { margin-top:16px; padding-top:14px; border-top:1px solid #252f44; font-size:11px; color:#8b99b5; }
+  .foot { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-top:16px; padding:0 4px; font-size:11px; color:#475569; }
+  .ver { padding:2px 8px; border-radius:99px; border:1px solid rgba(148,163,184,0.18); color:#94a3b8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
 </style>
 </head>
 <body>
-  <div class="box">
-    <div class="logo">C</div>
-    <h1>Eclipse Che Enterprise</h1>
-    <p>Sign in with your corporate Entra ID credentials to access workspaces, templates, and Copilot Enterprise MCP.</p>
-    <div class="err">__LOGIN_ERROR__</div>
-    __ENTRA_SSO_BUTTON__
-    <form method="POST" action="/login">
-      <label>Corporate Email (UPN)</label>
-      <input name="email" type="email" required autofocus placeholder="ubuntu@corp.internal"/>
-      <label>Password</label>
-      <input name="password" type="password" required placeholder="••••••••••••"/>
-      <button type="submit">Sign In</button>
-    </form>
-    <div class="hint">Protected by HMAC-SHA256 HttpOnly sessions &amp; Entra ID OIDC / oauth2-proxy header verification.</div>
+  <div class="wrap">
+    <div class="box">
+      <div class="brand">
+        <div class="logo">__ORG_INITIAL__</div>
+        <div><h1>__ORG_TITLE__</h1><div class="tag">Cloud Development Environments</div></div>
+      </div>
+      <p class="lead">Sign in to access your workspaces, templates and GitHub Copilot Enterprise.</p>
+      __LOGIN_BANNER__
+      __LOGIN_ERROR__
+      __ENTRA_SSO_BUTTON__
+      <form method="POST" action="/login">
+        <label for="email">Corporate email (UPN)</label>
+        <input id="email" name="email" type="email" required autofocus autocomplete="username" placeholder="ubuntu@corp.internal"/>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" required autocomplete="current-password" placeholder="••••••••••••"/>
+        <button type="submit">Sign in</button>
+      </form>
+    </div>
+    <div class="foot"><span>Secured by Entra ID OIDC &amp; signed HttpOnly sessions</span><span class="ver">__CONSOLE_VERSION__</span></div>
   </div>
 </body>
 </html>`
