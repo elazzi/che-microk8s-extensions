@@ -41,6 +41,22 @@ type TemplateVersion struct {
 	CreatedBy          string            `yaml:"created_by,omitempty" json:"created_by,omitempty"`
 }
 
+// KeyValuePersister abstracts pluggable HA state persistence (FileStore or PostgresStore).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
+
+type templatesSnapshot struct {
+	Versions map[string]map[string]*TemplateVersion `json:"versions"`
+	Active   map[string]string                      `json:"active"`
+}
+
 // Registry manages immutable DevWorkspaceTemplate versions, active promotion,
 // preset resolution, and outdated-workspace checks.
 type Registry struct {
@@ -48,14 +64,98 @@ type Registry struct {
 	versions  map[string]map[string]*TemplateVersion // templateName -> version -> record
 	active    map[string]string                      // templateName -> active version
 	stateFile string
+	persister KeyValuePersister
+	lastRev   uint64
+	lastSync  time.Time
+	onChange  func()
 	clock     func() time.Time
 }
 
+// SetOnChange registers an optional callback invoked after template mutations.
+func (r *Registry) SetOnChange(fn func()) {
+	r.mu.Lock()
+	r.onChange = fn
+	r.mu.Unlock()
+}
+
+// SetPersister attaches an HA Store (e.g. PostgresStore) using key "templates".
+// If PostgreSQL already holds "templates", PostgreSQL is authoritative; if absent and local
+// state was already loaded, local state is auto-migrated into PostgreSQL.
+func (r *Registry) SetPersister(p KeyValuePersister) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.persister = p
+	r.lastRev = 0
+	r.lastSync = time.Time{}
+	if p == nil {
+		return nil
+	}
+	var snap templatesSnapshot
+	if vp, isVP := p.(versionedKeyValuePersister); isVP {
+		rev, ok, err := vp.LoadVersionedJSON("templates", &snap)
+		if err != nil {
+			return err
+		}
+		if ok {
+			r.applySnapshotLocked(snap)
+			r.lastRev = rev
+			r.lastSync = time.Now()
+			return nil
+		}
+	} else {
+		ok, err := p.LoadJSON("templates", &snap)
+		if err != nil {
+			return err
+		}
+		if ok {
+			r.applySnapshotLocked(snap)
+			r.lastSync = time.Now()
+			return nil
+		}
+	}
+	if len(r.versions) > 0 || len(r.active) > 0 {
+		_ = p.SaveJSON("templates", templatesSnapshot{Versions: r.versions, Active: r.active})
+		if vp, isVP := p.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("templates"); err == nil && found {
+				r.lastRev = rev
+				r.lastSync = time.Now()
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Registry) applySnapshotLocked(snap templatesSnapshot) {
+	if snap.Versions != nil {
+		r.versions = snap.Versions
+	} else {
+		r.versions = make(map[string]map[string]*TemplateVersion)
+	}
+	if snap.Active != nil {
+		r.active = snap.Active
+	} else {
+		r.active = make(map[string]string)
+	}
+}
+
 // SetStateFile loads any persisted template versions from path and persists future mutations atomically.
+// When an HA Persister is attached and already holds "templates", PostgreSQL remains authoritative.
 func (r *Registry) SetStateFile(path string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stateFile = strings.TrimSpace(path)
+	if r.persister != nil {
+		if vp, isVP := r.persister.(versionedKeyValuePersister); isVP {
+			if _, found, err := vp.PeekRevision("templates"); err == nil && found {
+				return nil
+			}
+		} else {
+			var existing map[string]any
+			if ok, err := r.persister.LoadJSON("templates", &existing); err == nil && ok {
+				return nil
+			}
+		}
+	}
 	if r.stateFile == "" {
 		return nil
 	}
@@ -66,33 +166,47 @@ func (r *Registry) SetStateFile(path string) error {
 		}
 		return err
 	}
-	var snap struct {
-		Versions map[string]map[string]*TemplateVersion `json:"versions"`
-		Active   map[string]string                      `json:"active"`
-	}
+	var snap templatesSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return fmt.Errorf("decode templates state %q: %w", r.stateFile, err)
 	}
-	if snap.Versions != nil {
-		r.versions = snap.Versions
-	}
-	if snap.Active != nil {
-		r.active = snap.Active
+	r.applySnapshotLocked(snap)
+	if r.persister != nil {
+		_ = r.persister.SaveJSON("templates", templatesSnapshot{Versions: r.versions, Active: r.active})
+		if vp, isVP := r.persister.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("templates"); err == nil && found {
+				r.lastRev = rev
+				r.lastSync = time.Now()
+			}
+		}
 	}
 	return nil
 }
 
 func (r *Registry) persistLocked() {
+	snapshot := templatesSnapshot{
+		Versions: r.versions,
+		Active:   r.active,
+	}
+	if r.persister != nil {
+		_ = r.persister.SaveJSON("templates", snapshot)
+		if vp, ok := r.persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.PeekRevision("templates"); err == nil && found {
+				r.lastRev = rev
+				r.lastSync = time.Now()
+			}
+		}
+	}
+	if r.onChange != nil {
+		go r.onChange()
+	}
 	if r.stateFile == "" {
 		return
 	}
 	if dir := filepath.Dir(r.stateFile); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o750)
 	}
-	raw, err := json.MarshalIndent(map[string]any{
-		"versions": r.versions,
-		"active":   r.active,
-	}, "", "  ")
+	raw, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return
 	}
@@ -100,6 +214,45 @@ func (r *Registry) persistLocked() {
 	if os.WriteFile(tmp, raw, 0o640) == nil {
 		_ = os.Rename(tmp, r.stateFile)
 	}
+}
+
+func (r *Registry) syncFromPersister(force bool) {
+	r.mu.RLock()
+	p := r.persister
+	lastRev := r.lastRev
+	recent := !force && !r.lastSync.IsZero() && time.Since(r.lastSync) < 120*time.Millisecond
+	r.mu.RUnlock()
+	if p == nil || recent {
+		return
+	}
+	vp, ok := p.(versionedKeyValuePersister)
+	if !ok {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.lastSync = time.Now()
+		var snap templatesSnapshot
+		if okLoad, err := p.LoadJSON("templates", &snap); err == nil && okLoad {
+			r.applySnapshotLocked(snap)
+		}
+		return
+	}
+	rev, found, err := vp.PeekRevision("templates")
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lastSync = time.Now()
+	if !found || (rev == r.lastRev && rev == lastRev) {
+		return
+	}
+	var snap templatesSnapshot
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON("templates", &snap)
+	if lerr != nil || !okLoad {
+		return
+	}
+	r.applySnapshotLocked(snap)
+	r.lastRev = loadedRev
 }
 
 // NewRegistry creates an empty TemplateVersion Registry.
@@ -117,11 +270,14 @@ func NewRegistry(clock func() time.Time) *Registry {
 // Publish registers a new immutable TemplateVersion. Publishing an already-existing
 // (templateName, version) pair is rejected to preserve immutability.
 func (r *Registry) Publish(tv TemplateVersion) (*TemplateVersion, error) {
+	r.syncFromPersister(true)
 	name := strings.TrimSpace(tv.TemplateName)
 	ver := strings.TrimSpace(tv.Version)
 	if name == "" || ver == "" {
 		return nil, fmt.Errorf("template_name and version are required")
 	}
+	tv.TemplateName = name
+	tv.Version = ver
 	if tv.CreatedAt.IsZero() {
 		tv.CreatedAt = r.clock().UTC()
 	}
@@ -155,6 +311,7 @@ func (r *Registry) Publish(tv TemplateVersion) (*TemplateVersion, error) {
 
 // Promote switches the active version pointer for templateName to an existing non-archived version.
 func (r *Registry) Promote(templateName, version string) (*TemplateVersion, error) {
+	r.syncFromPersister(true)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -175,8 +332,89 @@ func (r *Registry) Promote(templateName, version string) (*TemplateVersion, erro
 	return &out, nil
 }
 
+// UpdateAllowedGroups mutates AllowedEntraGroups on the active TemplateVersion in-place
+// and persists the change across HA replicas (allowing dynamic group ACL updates without
+// breaking version immutability).
+func (r *Registry) UpdateAllowedGroups(templateName string, groups []string) error {
+	r.syncFromPersister(true)
+	target := strings.TrimSpace(templateName)
+	if target == "" {
+		return fmt.Errorf("template_name is required")
+	}
+
+	var cleaned []string
+	seen := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		t := strings.TrimSpace(g)
+		if t == "" {
+			continue
+		}
+		k := strings.ToLower(t)
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			cleaned = append(cleaned, t)
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	actualName := target
+	ver, ok := r.active[actualName]
+	if !ok || ver == "" {
+		for k, v := range r.active {
+			if strings.EqualFold(k, target) && v != "" {
+				actualName = k
+				ver = v
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok || ver == "" || r.versions[actualName] == nil || r.versions[actualName][ver] == nil {
+		return fmt.Errorf("active template %q not found", target)
+	}
+
+	r.versions[actualName][ver].AllowedEntraGroups = cleaned
+	r.persistLocked()
+	return nil
+}
+
+// Delete removes a template and all of its versions from the registry and persists the deletion.
+func (r *Registry) Delete(templateName string) error {
+	r.syncFromPersister(true)
+	target := strings.TrimSpace(templateName)
+	if target == "" {
+		return fmt.Errorf("template_name is required")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	actualName := target
+	_, hasVer := r.versions[actualName]
+	_, hasAct := r.active[actualName]
+	if !hasVer && !hasAct {
+		for k := range r.versions {
+			if strings.EqualFold(k, target) {
+				actualName = k
+				hasVer = true
+				break
+			}
+		}
+	}
+	if !hasVer && !hasAct {
+		return fmt.Errorf("template %q not found", target)
+	}
+	delete(r.versions, actualName)
+	delete(r.active, actualName)
+	r.persistLocked()
+	return nil
+}
+
 // Active returns the currently promoted active version for templateName.
 func (r *Registry) Active(templateName string) (*TemplateVersion, bool) {
+	r.syncFromPersister(false)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	ver := r.active[templateName]
@@ -202,6 +440,7 @@ func (r *Registry) IsWorkspaceOutdated(templateName, pinnedVersion string) (bool
 
 // ResolvePresetParams merges a template version's default/named preset parameters with caller overrides.
 func (r *Registry) ResolvePresetParams(templateName, version, presetName string, overrides map[string]string) (map[string]string, error) {
+	r.syncFromPersister(false)
 	r.mu.RLock()
 	vers := r.versions[templateName]
 	var tv *TemplateVersion
@@ -248,6 +487,7 @@ func (r *Registry) ResolvePresetParams(templateName, version, presetName string,
 
 // ListVersions returns all versions for a template sorted by creation timestamp ascending.
 func (r *Registry) ListVersions(templateName string) []TemplateVersion {
+	r.syncFromPersister(false)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	vers := r.versions[templateName]
@@ -266,6 +506,7 @@ func (r *Registry) ListVersions(templateName string) []TemplateVersion {
 
 // ListTemplates returns the currently active version for every registered template sorted by name.
 func (r *Registry) ListTemplates() []TemplateVersion {
+	r.syncFromPersister(false)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]TemplateVersion, 0, len(r.active))
@@ -278,22 +519,45 @@ func (r *Registry) ListTemplates() []TemplateVersion {
 	return out
 }
 
-// HTTPHandler serves /v1/templates, /v1/templates/publish, /v1/templates/promote, and /v1/templates/versions?name=<tpl>.
+// HTTPHandler serves GET/DELETE /v1/templates, POST /v1/templates/publish, POST /v1/templates/promote,
+// and GET /v1/templates/versions?name=<tpl>.
 func (r *Registry) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/templates", func(w http.ResponseWriter, req *http.Request) {
-		if req.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	handleDelete := func(w http.ResponseWriter, name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			http.Error(w, "name query parameter is required", http.StatusBadRequest)
+			return
+		}
+		if err := r.Delete(name); err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(r.ListTemplates())
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "name": name})
+	}
+
+	mux.HandleFunc("/v1/templates", func(w http.ResponseWriter, req *http.Request) {
+		switch req.Method {
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(r.ListTemplates())
+		case http.MethodDelete:
+			name := strings.TrimSpace(req.URL.Query().Get("name"))
+			if name == "" {
+				name = strings.TrimSpace(req.URL.Query().Get("template_name"))
+			}
+			handleDelete(w, name)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
 	})
 	mux.HandleFunc("/v1/templates/publish", func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		req.Body = http.MaxBytesReader(w, req.Body, 1<<20)
 		var tv TemplateVersion
 		if err := json.NewDecoder(req.Body).Decode(&tv); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -301,7 +565,11 @@ func (r *Registry) HTTPHandler() http.Handler {
 		}
 		out, err := r.Publish(tv)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusConflict)
+			status := http.StatusConflict
+			if strings.Contains(err.Error(), "are required") {
+				status = http.StatusBadRequest
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -313,6 +581,7 @@ func (r *Registry) HTTPHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		req.Body = http.MaxBytesReader(w, req.Body, 256<<10)
 		var body struct {
 			TemplateName string `json:"template_name"`
 			Version      string `json:"version"`
@@ -330,9 +599,21 @@ func (r *Registry) HTTPHandler() http.Handler {
 		_ = json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("/v1/templates/versions", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		name := strings.TrimSpace(req.URL.Query().Get("name"))
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(r.ListVersions(name))
+	})
+	mux.HandleFunc("/v1/templates/", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodDelete {
+			name := strings.TrimPrefix(req.URL.Path, "/v1/templates/")
+			handleDelete(w, name)
+			return
+		}
+		http.NotFound(w, req)
 	})
 	return mux
 }

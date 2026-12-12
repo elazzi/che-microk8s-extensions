@@ -29,7 +29,20 @@ const (
 	DefaultDebounceFraction = 0.05
 	// DefaultCheckInterval is the default sweep interval for autostop/autostart checks.
 	DefaultCheckInterval = 15 * time.Second
+
+	lifecycleStateKey = "lifecycle_state"
 )
+
+// KeyValuePersister abstracts pluggable HA state persistence (FileStore or PostgresStore).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
 
 // ActivityHeartbeat represents a JSON activity report posted by che-agent
 // (compatible with both SSH sessions/port-forwards and browser che-code /activity/tick).
@@ -109,6 +122,221 @@ type Controller struct {
 	mu         sync.Mutex
 	workspaces map[string]*WorkspaceState
 	schedules  map[string]*AutostartSchedule
+	persister  KeyValuePersister
+	lastRev    uint64
+	lastSync   time.Time
+	onChange   func()
+}
+
+type lifecycleStateSnapshot struct {
+	Workspaces map[string]*WorkspaceState    `json:"workspaces"`
+	Schedules  map[string]*AutostartSchedule `json:"schedules"`
+}
+
+// SetPersister attaches an HA Store (e.g. PostgresStore) using key "lifecycle_state",
+// loading existing workspace heartbeats and cron schedules across active-active replicas.
+// If the HA store has no "lifecycle_state" record yet, any pre-loaded schedules/workspaces
+// are auto-migrated into the persister.
+func (c *Controller) SetPersister(p KeyValuePersister) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.persister = p
+	if p == nil {
+		return nil
+	}
+	var snap lifecycleStateSnapshot
+	var found bool
+	var err error
+	if vp, ok := p.(versionedKeyValuePersister); ok {
+		var rev uint64
+		rev, found, err = vp.LoadVersionedJSON(lifecycleStateKey, &snap)
+		if err != nil {
+			return err
+		}
+		if found {
+			c.lastRev = rev
+			c.lastSync = time.Now()
+		}
+	} else {
+		found, err = p.LoadJSON(lifecycleStateKey, &snap)
+		if err != nil {
+			return err
+		}
+	}
+	if !found {
+		if len(c.workspaces) > 0 || len(c.schedules) > 0 {
+			c.persistLocked()
+		}
+		return nil
+	}
+	c.applySnapshotLocked(snap, true)
+	return nil
+}
+
+// SetOnChange registers an optional callback invoked after persisted lifecycle state mutations.
+func (c *Controller) SetOnChange(fn func()) {
+	c.mu.Lock()
+	c.onChange = fn
+	c.mu.Unlock()
+}
+
+func (c *Controller) applySnapshotLocked(snap lifecycleStateSnapshot, preserveLocalSchedules bool) {
+	if snap.Workspaces != nil {
+		nextWS := make(map[string]*WorkspaceState, len(snap.Workspaces))
+		for k, ws := range snap.Workspaces {
+			if ws != nil {
+				cp := *ws
+				nextWS[k] = &cp
+			}
+		}
+		c.workspaces = nextWS
+	}
+	if snap.Schedules != nil {
+		nextSched := make(map[string]*AutostartSchedule, len(snap.Schedules))
+		if preserveLocalSchedules {
+			for k, existing := range c.schedules {
+				if existing != nil {
+					nextSched[k] = existing
+				}
+			}
+		}
+		for k, s := range snap.Schedules {
+			if s == nil {
+				continue
+			}
+			cp := *s
+			if parsed, err := ParseCron(cp.CronExpr); err == nil {
+				cp.parsed = parsed
+			}
+			nextSched[k] = &cp
+		}
+		c.schedules = nextSched
+	}
+}
+
+func (c *Controller) persistLocked() {
+	if c.persister != nil {
+		_ = c.persister.SaveJSON(lifecycleStateKey, lifecycleStateSnapshot{
+			Workspaces: c.workspaces,
+			Schedules:  c.schedules,
+		})
+		if vp, ok := c.persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.PeekRevision(lifecycleStateKey); err == nil && found {
+				c.lastRev = rev
+				c.lastSync = time.Now()
+			}
+		}
+	}
+	if c.onChange != nil {
+		fn := c.onChange
+		go fn()
+	}
+}
+
+func (c *Controller) syncFromPersister(force bool) {
+	c.mu.Lock()
+	p := c.persister
+	lastRev := c.lastRev
+	recent := !force && !c.lastSync.IsZero() && time.Since(c.lastSync) < 120*time.Millisecond
+	c.mu.Unlock()
+	if p == nil || recent {
+		return
+	}
+	vp, ok := p.(versionedKeyValuePersister)
+	if !ok {
+		return
+	}
+	rev, found, err := vp.PeekRevision(lifecycleStateKey)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastSync = time.Now()
+	if !found || (rev == c.lastRev && rev == lastRev) {
+		return
+	}
+	var snap lifecycleStateSnapshot
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON(lifecycleStateKey, &snap)
+	if lerr != nil || !okLoad {
+		return
+	}
+	c.applySnapshotLocked(snap, false)
+	c.lastRev = loadedRev
+}
+
+// RemoveWorkspace purges a deleted workspace (by "namespace/name" key or bare workspace name)
+// from tracked lifecycle heartbeats so deleted workspaces never reappear as ghost EXTERNAL rows.
+func (c *Controller) RemoveWorkspace(id string) {
+	target := strings.TrimSpace(id)
+	if target == "" {
+		return
+	}
+	c.syncFromPersister(true)
+	c.mu.Lock()
+	removed := false
+	for k, ws := range c.workspaces {
+		if strings.EqualFold(k, target) || (ws != nil && strings.EqualFold(strings.TrimSpace(ws.Workspace), target)) {
+			delete(c.workspaces, k)
+			removed = true
+		}
+	}
+	if removed {
+		c.persistLocked()
+	}
+	c.mu.Unlock()
+}
+
+// SetDefaults dynamically updates default idle TTL and maximum session lifetime at runtime
+// (actuated from Deployment Settings) and refreshes active workspaces using the previous defaults.
+func (c *Controller) SetDefaults(idleTTL, maxLifetime time.Duration) {
+	c.syncFromPersister(true)
+	c.mu.Lock()
+	prevIdle := c.defaultIdleTTL
+	prevMax := c.defaultMaxLifetime
+	changed := false
+	if idleTTL > 0 && idleTTL != c.defaultIdleTTL {
+		c.defaultIdleTTL = idleTTL
+		changed = true
+	}
+	if maxLifetime >= 0 && maxLifetime != c.defaultMaxLifetime {
+		c.defaultMaxLifetime = maxLifetime
+		changed = true
+	}
+	if changed {
+		for _, ws := range c.workspaces {
+			if ws == nil || ws.Stopped {
+				continue
+			}
+			if idleTTL > 0 && (ws.IdleTTL <= 0 || ws.IdleTTL == prevIdle) {
+				ws.IdleTTL = c.defaultIdleTTL
+				ws.IdleTTLSeconds = int64(c.defaultIdleTTL.Seconds())
+				ws.DebounceWindow = time.Duration(float64(c.defaultIdleTTL) * c.debounceFraction)
+				ws.IdleDeadline = ws.LastActivityAt.Add(ws.IdleTTL)
+			}
+			if maxLifetime >= 0 {
+				if c.defaultMaxLifetime == 0 {
+					if prevMax > 0 && ws.MaxDeadline.Equal(ws.StartedAt.Add(prevMax)) {
+						ws.MaxDeadline = time.Time{}
+					}
+				} else {
+					hardCap := ws.StartedAt.Add(c.defaultMaxLifetime)
+					if ws.MaxDeadline.IsZero() || ws.MaxDeadline.After(hardCap) || (prevMax > 0 && ws.MaxDeadline.Equal(ws.StartedAt.Add(prevMax))) {
+						ws.MaxDeadline = hardCap
+					}
+				}
+			}
+		}
+		c.persistLocked()
+	}
+	c.mu.Unlock()
+}
+
+// Defaults returns the active default idle TTL and maximum session lifetime.
+func (c *Controller) Defaults() (idleTTL, maxLifetime time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.defaultIdleTTL, c.defaultMaxLifetime
 }
 
 // NewController constructs a server-side lifecycle Controller.
@@ -184,16 +412,18 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 		}
 	}
 
-	idleTTL := c.defaultIdleTTL
-	if hb.IdleTTLSeconds > 0 {
-		idleTTL = time.Duration(hb.IdleTTLSeconds) * time.Second
-	}
-	debounceWindow := time.Duration(float64(idleTTL) * c.debounceFraction)
+	c.syncFromPersister(true)
 
 	key := workspaceKey(ns, wsName)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	idleTTL := c.defaultIdleTTL
+	if hb.IdleTTLSeconds > 0 {
+		idleTTL = time.Duration(hb.IdleTTLSeconds) * time.Second
+	}
+	debounceWindow := time.Duration(float64(idleTTL) * c.debounceFraction)
 
 	ws, exists := c.workspaces[key]
 	if !exists {
@@ -216,6 +446,7 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 			ActivityBumps:     1,
 		}
 		c.workspaces[key] = ws
+		c.persistLocked()
 		return *ws, nil
 	}
 
@@ -271,6 +502,7 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 	ws.ActiveConnections = hb.ActiveConnections
 	ws.IdleDeadline = ws.LastActivityAt.Add(ws.IdleTTL)
 	ws.HeartbeatCount++
+	c.persistLocked()
 
 	return *ws, nil
 }
@@ -308,8 +540,10 @@ func (c *Controller) RegisterSchedule(sched AutostartSchedule) error {
 	}
 	sched.parsed = parsed
 
+	c.syncFromPersister(true)
 	c.mu.Lock()
 	c.schedules[workspaceKey(sched.Namespace, sched.Workspace)] = &sched
+	c.persistLocked()
 	c.mu.Unlock()
 	return nil
 }
@@ -336,6 +570,7 @@ func (c *Controller) LoadSchedulesFile(filePath string) error {
 
 // Workspaces returns a sorted snapshot of all tracked workspace states.
 func (c *Controller) Workspaces() []WorkspaceState {
+	c.syncFromPersister(false)
 	c.mu.Lock()
 	out := make([]WorkspaceState, 0, len(c.workspaces))
 	for _, ws := range c.workspaces {
@@ -353,6 +588,7 @@ func (c *Controller) Workspaces() []WorkspaceState {
 
 // Schedules returns a sorted snapshot of all registered cron autostart schedules.
 func (c *Controller) Schedules() []AutostartSchedule {
+	c.syncFromPersister(false)
 	c.mu.Lock()
 	out := make([]AutostartSchedule, 0, len(c.schedules))
 	for _, s := range c.schedules {
@@ -390,6 +626,7 @@ type startAction struct {
 // Sweep evaluates all tracked workspaces for idle TTL or hard compliance MaxDeadline
 // expiration, and triggers any matching cron autostart schedules.
 func (c *Controller) Sweep(ctx context.Context) error {
+	c.syncFromPersister(true)
 	now := c.clock().UTC()
 	minuteKey := now.Truncate(time.Minute)
 
@@ -476,6 +713,7 @@ func (c *Controller) Sweep(ctx context.Context) error {
 			ws.StoppedAt = now
 			ws.StopReason = act.reason
 			ws.ActiveConnections = 0
+			c.persistLocked()
 		}
 		c.mu.Unlock()
 
@@ -515,8 +753,10 @@ func (c *Controller) Sweep(ctx context.Context) error {
 		}
 
 		c.mu.Lock()
+		mutated := false
 		if sched, ok := c.schedules[act.key]; ok {
 			sched.LastTriggeredAt = act.minuteKey
+			mutated = true
 		}
 		if ws, ok := c.workspaces[act.key]; ok && ws.Stopped {
 			ws.Stopped = false
@@ -529,6 +769,10 @@ func (c *Controller) Sweep(ctx context.Context) error {
 				ws.MaxDeadline = now.Add(c.defaultMaxLifetime)
 			}
 			ws.IdleDeadline = now.Add(ws.IdleTTL)
+			mutated = true
+		}
+		if mutated {
+			c.persistLocked()
 		}
 		c.mu.Unlock()
 

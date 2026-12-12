@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -65,6 +66,7 @@ type SignResult struct {
 
 // CA signs short-lived OpenSSH user certificates backed by an Ed25519 authority key.
 type CA struct {
+	mu                    sync.RWMutex
 	signer                ssh.Signer
 	pubKey                ssh.PublicKey
 	defaultTTL            time.Duration
@@ -178,6 +180,28 @@ func (c *CA) FingerprintSHA256() string {
 	return ssh.FingerprintSHA256(c.pubKey)
 }
 
+// SetDefaultTTL updates the default OpenSSH user certificate lifetime in a thread-safe manner.
+// Non-positive durations are ignored; values above maxTTL are clamped to maxTTL.
+func (c *CA) SetDefaultTTL(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if d > c.maxTTL {
+		d = c.maxTTL
+	}
+	c.defaultTTL = d
+	c.mu.Unlock()
+}
+
+// DefaultTTL returns the current default OpenSSH user certificate lifetime.
+func (c *CA) DefaultTTL() time.Duration {
+	c.mu.RLock()
+	d := c.defaultTTL
+	c.mu.RUnlock()
+	return d
+}
+
 // SignUserCert signs an OpenSSH UserCert for the verified Entra ID claims and caller SSH public key.
 func (c *CA) SignUserCert(claims *Claims, userPubKey ssh.PublicKey, requestedTTL time.Duration) (*SignResult, error) {
 	if claims == nil {
@@ -195,7 +219,9 @@ func (c *CA) SignUserCert(claims *Claims, userPubKey ssh.PublicKey, requestedTTL
 		return nil, ErrMissingPrincipal
 	}
 
+	c.mu.RLock()
 	ttl := c.defaultTTL
+	c.mu.RUnlock()
 	if requestedTTL > 0 {
 		if requestedTTL > c.maxTTL {
 			ttl = c.maxTTL

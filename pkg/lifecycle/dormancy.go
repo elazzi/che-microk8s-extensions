@@ -5,6 +5,7 @@ package lifecycle
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
@@ -45,6 +46,7 @@ type DormancyRecord struct {
 
 // DormancyReconciler enforces two-stage workspace dormancy -> optional PowerStore CSI snapshot -> auto-delete.
 type DormancyReconciler struct {
+	mu      sync.RWMutex
 	cfg     DormancyConfig
 	actions DormancyActions
 	audit   audit.Recorder
@@ -73,6 +75,33 @@ func NewDormancyReconciler(cfg DormancyConfig, actions DormancyActions, auditRec
 	}, nil
 }
 
+// Config returns a thread-safe snapshot of the active DormancyConfig.
+func (r *DormancyReconciler) Config() DormancyConfig {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cfg
+}
+
+// SetSnapshotBeforeDelete dynamically toggles PowerStore VolumeSnapshot backup before dormancy deletion.
+func (r *DormancyReconciler) SetSnapshotBeforeDelete(enabled bool) {
+	r.mu.Lock()
+	r.cfg.SnapshotBeforeDelete = enabled
+	r.mu.Unlock()
+}
+
+// SetConfig dynamically updates DormancyConfig at runtime.
+func (r *DormancyReconciler) SetConfig(cfg DormancyConfig) {
+	r.mu.Lock()
+	if cfg.TimeTilDormant > 0 {
+		r.cfg.TimeTilDormant = cfg.TimeTilDormant
+	}
+	if cfg.DeleteGracePeriod > 0 {
+		r.cfg.DeleteGracePeriod = cfg.DeleteGracePeriod
+	}
+	r.cfg.SnapshotBeforeDelete = cfg.SnapshotBeforeDelete
+	r.mu.Unlock()
+}
+
 // Evaluate checks one workspace record and transitions it through:
 //
 //	Active -> Dormant (stamps deleting-at) -> [Optional PowerStore VolumeSnapshot] -> Deleted
@@ -80,14 +109,15 @@ func (r *DormancyReconciler) Evaluate(ctx context.Context, rec *DormancyRecord) 
 	if rec == nil || rec.Deleted {
 		return nil
 	}
+	cfg := r.Config()
 	now := r.clock().UTC()
 
 	// Stage 1: Mark Dormant when idle exceeds TimeTilDormant.
 	if rec.DormantSince == nil {
-		if now.Sub(rec.LastActivityAt) < r.cfg.TimeTilDormant {
+		if now.Sub(rec.LastActivityAt) < cfg.TimeTilDormant {
 			return nil
 		}
-		deletingAt := now.Add(r.cfg.DeleteGracePeriod)
+		deletingAt := now.Add(cfg.DeleteGracePeriod)
 		if err := r.actions.MarkDormant(ctx, rec.Namespace, rec.Workspace, deletingAt); err != nil {
 			return fmt.Errorf("mark dormant %s/%s: %w", rec.Namespace, rec.Workspace, err)
 		}
@@ -99,7 +129,7 @@ func (r *DormancyReconciler) Evaluate(ctx context.Context, rec *DormancyRecord) 
 			Workspace: rec.Workspace,
 			Namespace: rec.Namespace,
 			Outcome:   "allowed",
-			Reason:    fmt.Sprintf("idle for %s (>= %s)", now.Sub(rec.LastActivityAt).Round(time.Second), r.cfg.TimeTilDormant),
+			Reason:    fmt.Sprintf("idle for %s (>= %s)", now.Sub(rec.LastActivityAt).Round(time.Second), cfg.TimeTilDormant),
 			Details: map[string]any{
 				"owner":       rec.Owner,
 				"deleting_at": deletingAt.Format(time.RFC3339),
@@ -110,7 +140,7 @@ func (r *DormancyReconciler) Evaluate(ctx context.Context, rec *DormancyRecord) 
 
 	// Stage 2: Past DeletingAt grace period -> optional PowerStore CSI snapshot -> auto-delete.
 	if rec.DeletingAt != nil && !now.Before(*rec.DeletingAt) {
-		if r.cfg.SnapshotBeforeDelete && rec.SnapshotTaken == "" {
+		if cfg.SnapshotBeforeDelete && rec.SnapshotTaken == "" {
 			snapName := fmt.Sprintf("%s-predelete-%s", rec.Workspace, now.Format("20060102-150405"))
 			if err := r.actions.CreatePowerStoreSnapshot(ctx, rec.Namespace, rec.Workspace, snapName); err != nil {
 				return fmt.Errorf("pre-delete PowerStore snapshot %s/%s: %w", rec.Namespace, rec.Workspace, err)

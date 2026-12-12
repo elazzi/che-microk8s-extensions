@@ -119,11 +119,11 @@ variable "bastion_allowed_cidrs" {
 variable "che_release_version" {
   description = "Release tag of elazzi/che-microk8s-extensions to download and SHA256-verify during cloud-init bootstrap."
   type        = string
-  default     = "v2.0.1"
+  default     = "v2.0.2"
 
   validation {
     condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9._-]+)?$", var.che_release_version))
-    error_message = "che_release_version must be a semantic version tag starting with 'v' (e.g. v2.0.1)."
+    error_message = "che_release_version must be a semantic version tag starting with 'v' (e.g. v2.0.2)."
   }
 }
 

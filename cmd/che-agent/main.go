@@ -7,12 +7,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,59 +25,111 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/agent"
 )
 
-func main() {
-	var (
-		sshAddr            = flag.String("ssh-addr", envOrDefault("CHE_AGENT_SSH_ADDR", "0.0.0.0:2222"), "SSH listen address on routable pod IPv4")
-		httpAddr           = flag.String("http-addr", envOrDefault("CHE_AGENT_HTTP_ADDR", "127.0.0.1:3333"), "Local HTTP address for /activity/tick, /telemetry, /scripts/status, and /healthz")
-		caPubKeyInline     = flag.String("ca-pubkey", os.Getenv("CHE_SSH_CA_PUBKEY"), "Trusted che-ssh-ca OpenSSH public key string")
-		caPubKeyFile       = flag.String("ca-pubkey-file", os.Getenv("CHE_SSH_CA_PUBKEY_FILE"), "Path to trusted che-ssh-ca OpenSSH public key file")
-		hostKeyFile        = flag.String("host-key-file", os.Getenv("CHE_SSH_HOST_KEY_FILE"), "Optional path to persist the SSH host Ed25519 private key")
-		ownerUPN           = flag.String("owner-upn", os.Getenv("CHE_WORKSPACE_OWNER_UPN"), "Required Entra ID UPN principal authorized to connect")
-		adminPrincipals    = flag.String("admin-principals", os.Getenv("CHE_SSH_ADMIN_PRINCIPALS"), "Optional comma-separated break-glass admin principals")
-		workspaceName      = flag.String("workspace", firstNonEmpty(os.Getenv("CHE_WORKSPACE_NAME"), os.Getenv("DEVWORKSPACE_NAME"), "unknown"), "DevWorkspace name")
-		namespace          = flag.String("namespace", firstNonEmpty(os.Getenv("CHE_WORKSPACE_NAMESPACE"), os.Getenv("DEVWORKSPACE_NAMESPACE"), "default"), "Kubernetes namespace")
-		lifecycleURL       = flag.String("lifecycle-url", os.Getenv("CHE_LIFECYCLE_URL"), "che-lifecycle-controller base URL for POST /v1/activity")
-		heartbeatInterval  = flag.Duration("heartbeat-interval", envDurationOrDefault("CHE_ACTIVITY_INTERVAL", 30*time.Second), "Activity heartbeat interval")
-		defaultShell       = flag.String("shell", os.Getenv("CHE_AGENT_SHELL"), "Shell executable for SSH sessions")
-		workDir            = flag.String("workdir", os.Getenv("CHE_AGENT_WORKDIR"), "Default working directory for SSH sessions")
-		startupScriptsFile = flag.String("startup-scripts-file", os.Getenv("CHE_AGENT_STARTUP_SCRIPTS_FILE"), "Optional YAML file defining DAG-ordered startup LifecycleScripts")
-		probePortsSpec     = flag.String("probe-ports", os.Getenv("CHE_AGENT_PROBE_PORTS"), "Optional comma-separated name=port list probed by GET /telemetry (e.g. ssh=2222,che-code=3100)")
-	)
-	flag.Parse()
+type agentConfig struct {
+	SSHAddr            string
+	HTTPAddr           string
+	CAPubKeyInline     string
+	CAPubKeyFile       string
+	HostKeyFile        string
+	OwnerUPN           string
+	AdminPrincipals    string
+	WorkspaceName      string
+	Namespace          string
+	LifecycleURL       string
+	HeartbeatInterval  time.Duration
+	DefaultShell       string
+	WorkDir            string
+	StartupScriptsFile string
+	ProbePortsSpec     string
+}
 
-	caPubKey, err := loadCAPublicKey(*caPubKeyInline, *caPubKeyFile)
+type agentBoundAddrs struct {
+	HTTPAddr string
+	SSHAddr  string
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], nil); err != nil {
+		log.Fatalf("che-agent: %v", err)
+	}
+}
+
+func parseConfig(args []string) (agentConfig, error) {
+	fs := flag.NewFlagSet("che-agent", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var cfg agentConfig
+	fs.StringVar(&cfg.SSHAddr, "ssh-addr", envOrDefault("CHE_AGENT_SSH_ADDR", "0.0.0.0:2222"), "SSH listen address on routable pod IPv4")
+	fs.StringVar(&cfg.HTTPAddr, "http-addr", envOrDefault("CHE_AGENT_HTTP_ADDR", "127.0.0.1:3333"), "Local HTTP address for /activity/tick, /telemetry, /scripts/status, and /healthz")
+	fs.StringVar(&cfg.CAPubKeyInline, "ca-pubkey", os.Getenv("CHE_SSH_CA_PUBKEY"), "Trusted che-ssh-ca OpenSSH public key string")
+	fs.StringVar(&cfg.CAPubKeyFile, "ca-pubkey-file", os.Getenv("CHE_SSH_CA_PUBKEY_FILE"), "Path to trusted che-ssh-ca OpenSSH public key file")
+	fs.StringVar(&cfg.HostKeyFile, "host-key-file", os.Getenv("CHE_SSH_HOST_KEY_FILE"), "Optional path to persist the SSH host Ed25519 private key")
+	fs.StringVar(&cfg.OwnerUPN, "owner-upn", os.Getenv("CHE_WORKSPACE_OWNER_UPN"), "Required Entra ID UPN principal authorized to connect")
+	fs.StringVar(&cfg.AdminPrincipals, "admin-principals", os.Getenv("CHE_SSH_ADMIN_PRINCIPALS"), "Optional comma-separated break-glass admin principals")
+	fs.StringVar(&cfg.WorkspaceName, "workspace", firstNonEmpty(os.Getenv("CHE_WORKSPACE_NAME"), os.Getenv("DEVWORKSPACE_NAME"), "unknown"), "DevWorkspace name")
+	fs.StringVar(&cfg.Namespace, "namespace", firstNonEmpty(os.Getenv("CHE_WORKSPACE_NAMESPACE"), os.Getenv("DEVWORKSPACE_NAMESPACE"), "default"), "Kubernetes namespace")
+	fs.StringVar(&cfg.LifecycleURL, "lifecycle-url", os.Getenv("CHE_LIFECYCLE_URL"), "che-lifecycle-controller base URL for POST /v1/activity")
+	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", envDurationOrDefault("CHE_ACTIVITY_INTERVAL", 30*time.Second), "Activity heartbeat interval")
+	fs.StringVar(&cfg.DefaultShell, "shell", os.Getenv("CHE_AGENT_SHELL"), "Shell executable for SSH sessions")
+	fs.StringVar(&cfg.WorkDir, "workdir", os.Getenv("CHE_AGENT_WORKDIR"), "Default working directory for SSH sessions")
+	fs.StringVar(&cfg.StartupScriptsFile, "startup-scripts-file", os.Getenv("CHE_AGENT_STARTUP_SCRIPTS_FILE"), "Optional YAML file defining DAG-ordered startup LifecycleScripts")
+	fs.StringVar(&cfg.ProbePortsSpec, "probe-ports", os.Getenv("CHE_AGENT_PROBE_PORTS"), "Optional comma-separated name=port list probed by GET /telemetry (e.g. ssh=2222,che-code=3100)")
+
+	if err := fs.Parse(args); err != nil {
+		return agentConfig{}, err
+	}
+	return cfg, nil
+}
+
+func run(ctx context.Context, args []string, ready chan<- agentBoundAddrs) error {
+	cfg, err := parseConfig(args)
 	if err != nil {
-		log.Fatalf("che-agent: load CA public key failed: %v", err)
+		return err
+	}
+	return runAgent(ctx, cfg, ready)
+}
+
+func runAgent(ctx context.Context, cfg agentConfig, ready chan<- agentBoundAddrs) error {
+	caPubKey, err := loadCAPublicKey(cfg.CAPubKeyInline, cfg.CAPubKeyFile)
+	if err != nil {
+		return fmt.Errorf("load CA public key failed: %w", err)
 	}
 
 	var admins []string
-	for _, p := range strings.Split(*adminPrincipals, ",") {
+	for _, p := range strings.Split(cfg.AdminPrincipals, ",") {
 		p = strings.TrimSpace(p)
 		if p != "" {
 			admins = append(admins, p)
 		}
 	}
 
-	tracker := agent.NewActivityTracker(*workspaceName, *namespace, *ownerUPN)
-	scriptRunner := agent.NewScriptRunner(*defaultShell, *workDir)
-	probePorts := parseProbePorts(*probePortsSpec)
+	tracker := agent.NewActivityTracker(cfg.WorkspaceName, cfg.Namespace, cfg.OwnerUPN)
+	scriptRunner := agent.NewScriptRunner(cfg.DefaultShell, cfg.WorkDir)
+	probePorts := parseProbePorts(cfg.ProbePortsSpec)
 
 	sshSrv, err := agent.NewSSHServer(agent.SSHServerConfig{
-		ListenAddr:      *sshAddr,
+		ListenAddr:      cfg.SSHAddr,
 		CAPublicKey:     caPubKey,
-		OwnerUPN:        *ownerUPN,
+		OwnerUPN:        cfg.OwnerUPN,
 		AdminPrincipals: admins,
-		HostKeyPath:     *hostKeyFile,
-		DefaultShell:    *defaultShell,
-		WorkDir:         *workDir,
+		HostKeyPath:     cfg.HostKeyFile,
+		DefaultShell:    cfg.DefaultShell,
+		WorkDir:         cfg.WorkDir,
 		Tracker:         tracker,
 	})
 	if err != nil {
-		log.Fatalf("che-agent: init SSH server failed: %v", err)
+		return fmt.Errorf("init SSH server failed: %w", err)
+	}
+
+	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("listen HTTP %s: %w", cfg.HTTPAddr, err)
 	}
 
 	httpSrv := &http.Server{
-		Addr:              *httpAddr,
+		Addr:              httpLn.Addr().String(),
 		Handler:           agent.NewHTTPHandlerWithOptions(tracker, scriptRunner, probePorts),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -83,33 +138,45 @@ func main() {
 		MaxHeaderBytes:    64 << 10,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	heartbeatDone := tracker.StartHeartbeatLoop(ctx, agent.HeartbeatConfig{
-		LifecycleURL: *lifecycleURL,
-		Interval:     *heartbeatInterval,
+	heartbeatDone := tracker.StartHeartbeatLoop(runCtx, agent.HeartbeatConfig{
+		LifecycleURL: cfg.LifecycleURL,
+		Interval:     cfg.HeartbeatInterval,
 	})
 
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
 	go func() {
-		log.Printf("che-agent: local HTTP server listening on %s (/activity/tick, /telemetry, /scripts/status, /healthz)", *httpAddr)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		defer bgWG.Done()
+		log.Printf("che-agent: local HTTP server listening on %s (/activity/tick, /telemetry, /scripts/status, /healthz)", httpLn.Addr().String())
+		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("che-agent: HTTP server error: %v", err)
-			stop()
+			cancel()
 		}
 	}()
 
+	bgWG.Add(1)
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+		defer bgWG.Done()
+		<-runCtx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	if strings.TrimSpace(*startupScriptsFile) != "" {
-		scripts, err := loadStartupScripts(strings.TrimSpace(*startupScriptsFile))
+	waitAll := func() {
+		cancel()
+		bgWG.Wait()
+		<-heartbeatDone
+	}
+
+	if strings.TrimSpace(cfg.StartupScriptsFile) != "" {
+		scripts, err := loadStartupScripts(strings.TrimSpace(cfg.StartupScriptsFile))
 		if err != nil {
-			log.Fatalf("che-agent: load startup scripts failed: %v", err)
+			waitAll()
+			return fmt.Errorf("load startup scripts failed: %w", err)
 		}
 		blocksLogin := false
 		for _, sc := range scripts {
@@ -120,23 +187,35 @@ func main() {
 		}
 		if blocksLogin {
 			log.Printf("che-agent: running %d DAG startup scripts (start_blocks_login=true) before opening SSH", len(scripts))
-			if _, err := scriptRunner.RunDAG(ctx, scripts); err != nil {
-				log.Fatalf("che-agent: blocking startup script failed: %v", err)
+			if _, err := scriptRunner.RunDAG(runCtx, scripts); err != nil {
+				waitAll()
+				return fmt.Errorf("blocking startup script failed: %w", err)
 			}
 		} else {
+			bgWG.Add(1)
 			go func() {
+				defer bgWG.Done()
 				log.Printf("che-agent: running %d DAG startup scripts asynchronously", len(scripts))
-				if _, err := scriptRunner.RunDAG(ctx, scripts); err != nil {
+				if _, err := scriptRunner.RunDAG(runCtx, scripts); err != nil {
 					log.Printf("che-agent: startup scripts finished with error: %v", err)
 				}
 			}()
 		}
 	}
 
-	if err := sshSrv.ListenAndServe(ctx); err != nil {
-		log.Fatalf("che-agent: SSH server failed: %v", err)
+	sshBound, err := sshSrv.Start(runCtx)
+	if err != nil {
+		waitAll()
+		return fmt.Errorf("SSH server failed: %w", err)
 	}
-	<-heartbeatDone
+	log.Printf("che-agent: SSH server listening on %s (owner=%s)", sshBound.String(), cfg.OwnerUPN)
+	if ready != nil {
+		ready <- agentBoundAddrs{HTTPAddr: httpLn.Addr().String(), SSHAddr: sshBound.String()}
+	}
+
+	sshSrv.Wait()
+	waitAll()
+	return nil
 }
 
 func loadStartupScripts(path string) ([]agent.LifecycleScript, error) {

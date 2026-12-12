@@ -3,6 +3,7 @@
 package policy
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
 )
@@ -85,6 +87,30 @@ func (e *Engine) Validate(req *AdmissionRequest) *AdmissionResponse {
 // Mutate evaluates a Kubernetes AdmissionRequest and returns an RFC 6902 JSON Patch.
 func (e *Engine) Mutate(req *AdmissionRequest) *AdmissionResponse {
 	return e.evaluate(req, true)
+}
+
+// ApplyRuntimePolicy hot-updates the Engine's underlying ConfigStore from a control-plane RuntimePolicySnapshot.
+func (e *Engine) ApplyRuntimePolicy(snap RuntimePolicySnapshot) error {
+	if e == nil || e.store == nil {
+		return fmt.Errorf("policy engine store is nil")
+	}
+	return e.store.ApplyRuntimePolicy(snap)
+}
+
+// SyncControlPlaneOnce performs a single GET /v1/internal/runtime-policy fetch and applies it to the Engine's ConfigStore.
+func (e *Engine) SyncControlPlaneOnce(ctx context.Context, lifecycleURL, internalToken string) error {
+	if e == nil || e.store == nil {
+		return fmt.Errorf("policy engine store is nil")
+	}
+	return e.store.SyncControlPlaneOnce(ctx, lifecycleURL, internalToken)
+}
+
+// StartControlPlaneSync runs a background loop polling GET /v1/internal/runtime-policy until ctx is canceled.
+func (e *Engine) StartControlPlaneSync(ctx context.Context, lifecycleURL, internalToken string, interval time.Duration) {
+	if e == nil || e.store == nil {
+		return
+	}
+	e.store.StartControlPlaneSync(ctx, lifecycleURL, internalToken, interval)
 }
 
 func isPodAdmission(req *AdmissionRequest, rawObj map[string]any) bool {

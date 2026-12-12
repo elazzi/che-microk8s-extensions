@@ -516,6 +516,7 @@ PY_EOF
 cat >/opt/che-microk8s/cfg/secrets.env <<CHE_SECRETS_EOF
 CHE_DATABASE_MODE=postgres
 CHE_DATABASE_URL=postgres://che_ctrl:$${PG_PW_URLENC}@127.0.0.1:15432/che_control_plane?sslmode=disable
+CHE_LIFECYCLE_URL=http://127.0.0.1:18090
 CHE_INTERNAL_API_TOKEN=${internal_api_token}
 CHE_SSH_RELAY_TOKEN=${ssh_relay_token}
 SCIM_BEARER_TOKEN=${scim_bearer_token}
@@ -590,6 +591,8 @@ ExecStart=/opt/che-microk8s/bin/che-policy-webhook \
   --policy-config /opt/che-microk8s/cfg/policy.yaml \
   --stamp-secret-file /opt/che-microk8s/cfg/policy_stamp_secret \
   --require-catalog-template=true \
+  --lifecycle-url http://127.0.0.1:18090 \
+  --audit-url http://127.0.0.1:18090/v1/audit \
   --audit-file /opt/che-microk8s/state/policy-audit.jsonl
 Restart=on-failure
 RestartSec=3
@@ -617,6 +620,8 @@ EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
 ExecStart=/opt/che-microk8s/bin/che-copilot-egress-proxy \
   --addr 127.0.0.1:13128 \
   --enterprise-domain-only=true \
+  --lifecycle-url http://127.0.0.1:18090 \
+  --audit-url http://127.0.0.1:18090/v1/audit \
   --audit-file /opt/che-microk8s/state/copilot-audit.jsonl
 Restart=on-failure
 RestartSec=3
@@ -717,7 +722,7 @@ PrivateTmp=true
 WantedBy=multi-user.target
 EOF
 
-# Unit 7/8: che-ssh-relay (gateway stateless HTTP 101 Upgrade SSH Relay on 0.0.0.0:18092)
+# Unit 7/8: che-ssh-relay (gateway stateless HTTP 101 Upgrade SSH Relay on 0.0.0.0:18092 + HA che-ssh-relay@*.service template)
 cat >/etc/systemd/system/che-ssh-relay.service <<'EOF'
 # SPDX-License-Identifier: EPL-2.0
 [Unit]
@@ -733,6 +738,33 @@ WorkingDirectory=/opt/che-microk8s
 EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
 ExecStart=/opt/che-microk8s/bin/che-ssh-relay \
   --addr 0.0.0.0:18092 \
+  --lifecycle-url http://127.0.0.1:18090
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >/etc/systemd/system/che-ssh-relay@.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che Stateless SSH Relay HA Replica %i (127.0.0.1:2819%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s
+EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
+Environment=CHE_SSH_RELAY_INSTANCE_ID=che-ssh-relay-%i
+ExecStart=/opt/che-microk8s/bin/che-ssh-relay \
+  --addr 127.0.0.1:2819%i \
   --lifecycle-url http://127.0.0.1:18090
 Restart=on-failure
 RestartSec=3

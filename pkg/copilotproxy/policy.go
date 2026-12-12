@@ -59,11 +59,30 @@ type Config struct {
 	AllowPublicGitHubCom bool `yaml:"allowPublicGitHubCom" json:"allowPublicGitHubCom"`
 	// DeniedHosts appends additional explicitly denied host patterns on top of DefaultDeniedAIHosts.
 	DeniedHosts []string `yaml:"deniedHosts" json:"deniedHosts"`
+	// BlockThirdPartyAI controls whether DefaultDeniedAIHosts are blocked (defaults to true when nil).
+	BlockThirdPartyAI *bool `yaml:"blockThirdPartyAI,omitempty" json:"blockThirdPartyAI,omitempty"`
+	// CopilotGroups records synced Entra/SAML/local Copilot-enabled group names from control-plane sync.
+	CopilotGroups []string `yaml:"copilotGroups,omitempty" json:"copilotGroups,omitempty"`
 	// AllowedPorts restricts CONNECT target ports (defaults to [443]).
 	AllowedPorts []int `yaml:"allowedPorts" json:"allowedPorts"`
 	// AllowLoopbackDial is a test-only flag permitting resolved 127.0.0.1/::1 dials
 	// for local httptest.Server unit/scalebench tests (always false in production).
 	AllowLoopbackDial bool `yaml:"allowLoopbackDial,omitempty" json:"allowLoopbackDial,omitempty"`
+}
+
+// RuntimeDeploymentSettings mirrors the AI/Copilot governance fields of enterprise.DeploymentSettings.
+type RuntimeDeploymentSettings struct {
+	CopilotEnterpriseHost string `json:"copilot_enterprise_host,omitempty"`
+	BlockThirdPartyAI     *bool  `json:"block_third_party_ai,omitempty"`
+}
+
+// RuntimePolicySnapshot models the JSON payload returned by GET /v1/internal/runtime-policy.
+type RuntimePolicySnapshot struct {
+	CopilotGroups         []string                   `json:"copilot_groups,omitempty"`
+	CopilotEntraGroups    []string                   `json:"copilot_entra_groups,omitempty"`
+	BlockThirdPartyAI     *bool                      `json:"block_third_party_ai,omitempty"`
+	CopilotEnterpriseHost string                     `json:"copilot_enterprise_host,omitempty"`
+	DeploymentSettings    *RuntimeDeploymentSettings `json:"deployment_settings,omitempty"`
 }
 
 // Policy enforces default-deny L7 host/port checks for GitHub Copilot Enterprise egress.
@@ -81,6 +100,25 @@ func (p *Policy) AllowLoopbackDial() bool {
 		return false
 	}
 	return p.cfg.AllowLoopbackDial
+}
+
+// Config returns a copy of the underlying Config used to compile this Policy.
+func (p *Policy) Config() Config {
+	if p == nil {
+		return Config{}
+	}
+	cp := p.cfg
+	cp.AllowedHosts = append([]string(nil), p.cfg.AllowedHosts...)
+	cp.EnterpriseDomains = append([]string(nil), p.cfg.EnterpriseDomains...)
+	cp.ExtraAllowedHosts = append([]string(nil), p.cfg.ExtraAllowedHosts...)
+	cp.DeniedHosts = append([]string(nil), p.cfg.DeniedHosts...)
+	cp.CopilotGroups = append([]string(nil), p.cfg.CopilotGroups...)
+	cp.AllowedPorts = append([]int(nil), p.cfg.AllowedPorts...)
+	if p.cfg.BlockThirdPartyAI != nil {
+		v := *p.cfg.BlockThirdPartyAI
+		cp.BlockThirdPartyAI = &v
+	}
+	return cp
 }
 
 // ParseConfigYAML parses a YAML Config document.
@@ -129,7 +167,12 @@ func NewPolicy(cfg Config) *Policy {
 	}
 
 	seenDeny := make(map[string]struct{})
-	for _, h := range append(append([]string(nil), DefaultDeniedAIHosts...), cfg.DeniedHosts...) {
+	var baseDenied []string
+	if cfg.BlockThirdPartyAI == nil || *cfg.BlockThirdPartyAI {
+		baseDenied = append(baseDenied, DefaultDeniedAIHosts...)
+	}
+	baseDenied = append(baseDenied, cfg.DeniedHosts...)
+	for _, h := range baseDenied {
 		norm := normalizeHost(h)
 		if norm == "" {
 			continue
@@ -236,12 +279,21 @@ func (p *Policy) Summary() map[string]any {
 	for port := range p.allowedPorts {
 		ports = append(ports, port)
 	}
-	return map[string]any{
+	blockAI := true
+	if p.cfg.BlockThirdPartyAI != nil {
+		blockAI = *p.cfg.BlockThirdPartyAI
+	}
+	out := map[string]any{
 		"allowed_hosts":          append([]string(nil), p.allowPatterns...),
 		"denied_hosts":           append([]string(nil), p.denyPatterns...),
 		"allowed_ports":          ports,
 		"enterprise_domain_only": p.blockPublicGH,
+		"block_third_party_ai":   blockAI,
 	}
+	if len(p.cfg.CopilotGroups) > 0 {
+		out["copilot_groups"] = append([]string(nil), p.cfg.CopilotGroups...)
+	}
+	return out
 }
 
 func normalizeHost(h string) string {

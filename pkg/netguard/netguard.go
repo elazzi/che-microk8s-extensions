@@ -58,9 +58,13 @@ var (
 
 	// ControlPlaneLoopbackPorts lists internal control-plane & Kubernetes API ports that
 	// user-supplied port-shares must never target on loopback even in single-node mode.
+	// Note: workspace IDE port 13100 is intentionally left open for local-process port shares.
 	ControlPlaneLoopbackPorts = []int{
-		8090, 18090, // che-lifecycle-controller
-		18088, 8088, // che-console
+		8090, 18090, 28091, 28092, 28093, // che-lifecycle-controller (LB & HA replicas)
+		18088, 8088, 28081, 28082, // che-console (LB & HA replicas)
+		18092, 28191, 28192, // che-ssh-relay (LB & HA replicas)
+		13333,       // che-agent host telemetry API
+		15432,       // PostgreSQL HA datastore
 		16443, 6443, // MicroK8s / Kubernetes apiserver
 		18443, 8443, // che-policy-webhook
 		13128, 3128, // che-copilot-egress-proxy

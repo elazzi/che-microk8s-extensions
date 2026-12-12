@@ -34,7 +34,20 @@ const (
 	VisibilityGroup Visibility = "group"
 	// VisibilityAuthenticated allows any authenticated Entra ID user.
 	VisibilityAuthenticated Visibility = "authenticated"
+	// VisibilityPublic allows unauthenticated callers when explicitly configured.
+	VisibilityPublic Visibility = "public"
 )
+
+// KeyValuePersister abstracts pluggable HA state persistence (FileStore or PostgresStore).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
 
 // ShareGrant binds a short share ID to a workspace pod IPv4 + target port and ACL.
 type ShareGrant struct {
@@ -66,10 +79,21 @@ type Manager struct {
 	mu            sync.RWMutex
 	grants        map[string]*ShareGrant
 	stateFile     string
+	persister     KeyValuePersister
+	lastRev       uint64
+	lastSync      time.Time
+	onChange      func()
 	audit         audit.Recorder
 	clock         func() time.Time
 	resolver      WorkspaceResolver
 	safeTransport *http.Transport
+}
+
+// SetOnChange registers an optional callback invoked after share grant mutations.
+func (m *Manager) SetOnChange(fn func()) {
+	m.mu.Lock()
+	m.onChange = fn
+	m.mu.Unlock()
 }
 
 // SetWorkspaceResolver wires authoritative workspace ownership and pod IP lookup so
@@ -80,11 +104,77 @@ func (m *Manager) SetWorkspaceResolver(fn WorkspaceResolver) {
 	m.mu.Unlock()
 }
 
+// SetPersister attaches an HA Store (e.g. PostgresStore) using key "shares".
+func (m *Manager) SetPersister(p KeyValuePersister) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.persister = p
+	m.lastRev = 0
+	m.lastSync = time.Time{}
+	if p == nil {
+		return nil
+	}
+	var grants map[string]*ShareGrant
+	if vp, isVP := p.(versionedKeyValuePersister); isVP {
+		rev, ok, err := vp.LoadVersionedJSON("shares", &grants)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if grants != nil {
+				m.grants = grants
+			} else {
+				m.grants = make(map[string]*ShareGrant)
+			}
+			m.lastRev = rev
+			m.lastSync = time.Now()
+			return nil
+		}
+	} else {
+		ok, err := p.LoadJSON("shares", &grants)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if grants != nil {
+				m.grants = grants
+			} else {
+				m.grants = make(map[string]*ShareGrant)
+			}
+			m.lastSync = time.Now()
+			return nil
+		}
+	}
+	if len(m.grants) > 0 {
+		_ = p.SaveJSON("shares", m.grants)
+		if vp, isVP := p.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("shares"); err == nil && found {
+				m.lastRev = rev
+				m.lastSync = time.Now()
+			}
+		}
+	}
+	return nil
+}
+
 // SetStateFile loads any persisted share grants from path and writes future changes atomically.
+// When an HA Persister is attached and already holds "shares", PostgreSQL remains authoritative.
 func (m *Manager) SetStateFile(path string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stateFile = strings.TrimSpace(path)
+	if m.persister != nil {
+		if vp, isVP := m.persister.(versionedKeyValuePersister); isVP {
+			if _, found, err := vp.PeekRevision("shares"); err == nil && found {
+				return nil
+			}
+		} else {
+			var existing map[string]*ShareGrant
+			if ok, err := m.persister.LoadJSON("shares", &existing); err == nil && ok {
+				return nil
+			}
+		}
+	}
 	if m.stateFile == "" {
 		return nil
 	}
@@ -102,10 +192,31 @@ func (m *Manager) SetStateFile(path string) error {
 	if grants != nil {
 		m.grants = grants
 	}
+	if m.persister != nil {
+		_ = m.persister.SaveJSON("shares", m.grants)
+		if vp, isVP := m.persister.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("shares"); err == nil && found {
+				m.lastRev = rev
+				m.lastSync = time.Now()
+			}
+		}
+	}
 	return nil
 }
 
 func (m *Manager) persistLocked() {
+	if m.persister != nil {
+		_ = m.persister.SaveJSON("shares", m.grants)
+		if vp, ok := m.persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.PeekRevision("shares"); err == nil && found {
+				m.lastRev = rev
+				m.lastSync = time.Now()
+			}
+		}
+	}
+	if m.onChange != nil {
+		go m.onChange()
+	}
 	if m.stateFile == "" {
 		return
 	}
@@ -120,6 +231,53 @@ func (m *Manager) persistLocked() {
 	if os.WriteFile(tmp, raw, 0o600) == nil {
 		_ = os.Rename(tmp, m.stateFile)
 	}
+}
+
+func (m *Manager) syncFromPersister(force bool) {
+	m.mu.RLock()
+	p := m.persister
+	lastRev := m.lastRev
+	recent := !force && !m.lastSync.IsZero() && time.Since(m.lastSync) < 120*time.Millisecond
+	m.mu.RUnlock()
+	if p == nil || recent {
+		return
+	}
+	vp, ok := p.(versionedKeyValuePersister)
+	if !ok {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.lastSync = time.Now()
+		var grants map[string]*ShareGrant
+		if okLoad, err := p.LoadJSON("shares", &grants); err == nil && okLoad {
+			if grants != nil {
+				m.grants = grants
+			} else {
+				m.grants = make(map[string]*ShareGrant)
+			}
+		}
+		return
+	}
+	rev, found, err := vp.PeekRevision("shares")
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastSync = time.Now()
+	if !found || (rev == m.lastRev && rev == lastRev) {
+		return
+	}
+	var grants map[string]*ShareGrant
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON("shares", &grants)
+	if lerr != nil || !okLoad {
+		return
+	}
+	if grants != nil {
+		m.grants = grants
+	} else {
+		m.grants = make(map[string]*ShareGrant)
+	}
+	m.lastRev = loadedRev
 }
 
 // NewManager creates a workspace port-sharing Manager with SSRF-guarded proxying.
@@ -137,6 +295,7 @@ func NewManager(auditRec audit.Recorder, clock func() time.Time) *Manager {
 
 // Upsert registers or updates a ShareGrant after validating the target against SSRF blocklists.
 func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
+	m.syncFromPersister(true)
 	g.ID = strings.TrimSpace(g.ID)
 	g.Workspace = strings.TrimSpace(g.Workspace)
 	g.OwnerUPN = strings.TrimSpace(g.OwnerUPN)
@@ -163,9 +322,9 @@ func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
 		if len(g.AllowedEntraGroups) == 0 {
 			return nil, fmt.Errorf("allowed_entra_groups is required when visibility is %q", VisibilityGroup)
 		}
-	case VisibilityAuthenticated:
+	case VisibilityAuthenticated, VisibilityPublic:
 	default:
-		return nil, fmt.Errorf("unsupported visibility %q (allowed: owner, group, authenticated)", g.Visibility)
+		return nil, fmt.Errorf("unsupported visibility %q (allowed: owner, group, authenticated, public)", g.Visibility)
 	}
 	if g.CreatedAt.IsZero() {
 		g.CreatedAt = m.clock().UTC()
@@ -196,8 +355,42 @@ func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
 	return &out, nil
 }
 
+// Get looks up a single non-expired ShareGrant by ID, syncing across HA replicas if needed.
+func (m *Manager) Get(id string) (*ShareGrant, bool) {
+	m.syncFromPersister(false)
+	key := strings.TrimSpace(id)
+	if key == "" {
+		return nil, false
+	}
+	now := m.clock().UTC()
+	m.mu.RLock()
+	g, ok := m.grants[key]
+	var cp ShareGrant
+	if ok && g != nil {
+		cp = cloneGrant(*g)
+	}
+	m.mu.RUnlock()
+	if !ok || g == nil {
+		m.syncFromPersister(true)
+		m.mu.RLock()
+		g, ok = m.grants[key]
+		if ok && g != nil {
+			cp = cloneGrant(*g)
+		}
+		m.mu.RUnlock()
+	}
+	if !ok || g == nil {
+		return nil, false
+	}
+	if !cp.ExpiresAt.IsZero() && !now.Before(cp.ExpiresAt) {
+		return nil, false
+	}
+	return &cp, true
+}
+
 // Delete removes a ShareGrant by ID.
 func (m *Manager) Delete(id string) bool {
+	m.syncFromPersister(true)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.grants[id]; !ok {
@@ -210,6 +403,7 @@ func (m *Manager) Delete(id string) bool {
 
 // List returns all non-expired ShareGrants sorted by ID.
 func (m *Manager) List() []ShareGrant {
+	m.syncFromPersister(false)
 	now := m.clock().UTC()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -245,20 +439,33 @@ func (m *Manager) ListForCaller(caller Identity) []ShareGrant {
 
 // Authorize checks whether caller may access shareID.
 func (m *Manager) Authorize(shareID string, caller Identity) (*ShareGrant, bool, string) {
+	m.syncFromPersister(false)
 	now := m.clock().UTC()
 	m.mu.RLock()
 	g, ok := m.grants[shareID]
 	var cp ShareGrant
-	if ok {
+	if ok && g != nil {
 		cp = cloneGrant(*g)
 	}
 	m.mu.RUnlock()
+	if !ok || g == nil {
+		m.syncFromPersister(true)
+		m.mu.RLock()
+		g, ok = m.grants[shareID]
+		if ok && g != nil {
+			cp = cloneGrant(*g)
+		}
+		m.mu.RUnlock()
+	}
 
-	if !ok {
+	if !ok || g == nil {
 		return nil, false, "share not found"
 	}
 	if !cp.ExpiresAt.IsZero() && !now.Before(cp.ExpiresAt) {
 		return nil, false, "share expired"
+	}
+	if cp.Visibility == VisibilityPublic {
+		return &cp, true, "public"
 	}
 	upn := strings.TrimSpace(caller.UPN)
 	if upn == "" {
@@ -291,6 +498,73 @@ func (m *Manager) Authorize(shareID string, caller Identity) (*ShareGrant, bool,
 	}
 }
 
+// ServeShare serves ACL-checked and SSRF-guarded HTTP reverse proxy requests on /share/<id>/...
+func (m *Manager) ServeShare(w http.ResponseWriter, r *http.Request) {
+	m.syncFromPersister(false)
+	trimmed := strings.TrimPrefix(r.URL.Path, "/share/")
+	shareID, rest, hasSlash := strings.Cut(trimmed, "/")
+	if shareID == "" {
+		http.Error(w, "missing share id", http.StatusBadRequest)
+		return
+	}
+	caller := identityFromRequest(r)
+	grant, allowed, reason := m.Authorize(shareID, caller)
+	if !allowed {
+		if m.audit != nil {
+			_ = m.audit.Record(audit.Event{
+				Action:  "portshare.access",
+				Actor:   caller.UPN,
+				Outcome: "denied",
+				Reason:  reason,
+				Details: map[string]any{"share_id": shareID},
+			})
+		}
+		status := http.StatusForbidden
+		if reason == "unauthenticated caller" {
+			status = http.StatusUnauthorized
+		} else if reason == "share not found" || reason == "share expired" {
+			status = http.StatusNotFound
+		}
+		http.Error(w, reason, status)
+		return
+	}
+
+	// Re-validate grant target before proxying in case shares.json on disk was tampered with.
+	if err := netguard.ValidateHostPort(r.Context(), grant.TargetIP, grant.TargetPort, true, netguard.ControlPlaneLoopbackPorts...); err != nil {
+		http.Error(w, "blocked share target", http.StatusForbidden)
+		return
+	}
+
+	targetURL := &url.URL{
+		Scheme: "http",
+		Host:   fmt.Sprintf("%s:%d", grant.TargetIP, grant.TargetPort),
+	}
+	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	proxy.Transport = m.safeTransport
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		if hasSlash {
+			req.URL.Path = "/" + rest
+		} else {
+			req.URL.Path = "/"
+		}
+		req.URL.RawPath = ""
+		// Never leak control-plane tokens, internal identity headers, or console session cookies to shared user apps.
+		req.Header.Del("X-Che-Internal-Token")
+		req.Header.Del("X-Che-Agent-Token")
+		req.Header.Del("X-Forwarded-Email")
+		req.Header.Del("X-Forwarded-User")
+		req.Header.Del("X-Forwarded-Groups")
+		req.Header.Del("X-Che-Role")
+		req.Header.Del("Authorization")
+		stripConsoleCookie(req)
+		req.Header.Set("X-Che-Share-ID", grant.ID)
+		req.Header.Set("X-Che-Caller-UPN", caller.UPN)
+	}
+	proxy.ServeHTTP(w, r)
+}
+
 // HTTPHandler serves:
 //   - GET/POST/DELETE /v1/shares (manage share grants with workspace-owner authorization)
 //   - ANY /share/<id>/... (ACL-checked + SSRF-guarded reverse HTTP proxy)
@@ -303,6 +577,7 @@ func (m *Manager) HTTPHandler() http.Handler {
 		case http.MethodGet:
 			_ = json.NewEncoder(w).Encode(m.ListForCaller(caller))
 		case http.MethodPost:
+			m.syncFromPersister(true)
 			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 			var g ShareGrant
 			if err := json.NewDecoder(r.Body).Decode(&g); err != nil {
@@ -367,6 +642,7 @@ func (m *Manager) HTTPHandler() http.Handler {
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(saved)
 		case http.MethodDelete:
+			m.syncFromPersister(true)
 			id := strings.TrimSpace(r.URL.Query().Get("id"))
 			if id == "" {
 				http.Error(w, "share not found", http.StatusNotFound)
@@ -397,70 +673,7 @@ func (m *Manager) HTTPHandler() http.Handler {
 		}
 	})
 
-	mux.HandleFunc("/share/", func(w http.ResponseWriter, r *http.Request) {
-		trimmed := strings.TrimPrefix(r.URL.Path, "/share/")
-		shareID, rest, hasSlash := strings.Cut(trimmed, "/")
-		if shareID == "" {
-			http.Error(w, "missing share id", http.StatusBadRequest)
-			return
-		}
-		caller := identityFromRequest(r)
-		grant, allowed, reason := m.Authorize(shareID, caller)
-		if !allowed {
-			if m.audit != nil {
-				_ = m.audit.Record(audit.Event{
-					Action:  "portshare.access",
-					Actor:   caller.UPN,
-					Outcome: "denied",
-					Reason:  reason,
-					Details: map[string]any{"share_id": shareID},
-				})
-			}
-			status := http.StatusForbidden
-			if reason == "unauthenticated caller" {
-				status = http.StatusUnauthorized
-			} else if reason == "share not found" || reason == "share expired" {
-				status = http.StatusNotFound
-			}
-			http.Error(w, reason, status)
-			return
-		}
-
-		// Re-validate grant target before proxying in case shares.json on disk was tampered with.
-		if err := netguard.ValidateHostPort(r.Context(), grant.TargetIP, grant.TargetPort, true, netguard.ControlPlaneLoopbackPorts...); err != nil {
-			http.Error(w, "blocked share target", http.StatusForbidden)
-			return
-		}
-
-		targetURL := &url.URL{
-			Scheme: "http",
-			Host:   fmt.Sprintf("%s:%d", grant.TargetIP, grant.TargetPort),
-		}
-		proxy := httputil.NewSingleHostReverseProxy(targetURL)
-		proxy.Transport = m.safeTransport
-		origDirector := proxy.Director
-		proxy.Director = func(req *http.Request) {
-			origDirector(req)
-			if hasSlash {
-				req.URL.Path = "/" + rest
-			} else {
-				req.URL.Path = "/"
-			}
-			req.URL.RawPath = ""
-			// Never leak control-plane tokens, internal identity headers, or console session cookies to shared user apps.
-			req.Header.Del("X-Che-Internal-Token")
-			req.Header.Del("X-Che-Agent-Token")
-			req.Header.Del("X-Forwarded-Email")
-			req.Header.Del("X-Forwarded-User")
-			req.Header.Del("X-Forwarded-Groups")
-			req.Header.Del("X-Che-Role")
-			req.Header.Del("Authorization")
-			stripConsoleCookie(req)
-			req.Header.Set("X-Che-Share-ID", grant.ID)
-			req.Header.Set("X-Che-Caller-UPN", caller.UPN)
-		}
-		proxy.ServeHTTP(w, r)
-	})
+	mux.HandleFunc("/share/", m.ServeShare)
 	return mux
 }
 

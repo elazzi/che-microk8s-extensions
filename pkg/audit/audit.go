@@ -3,6 +3,7 @@
 package audit
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -21,9 +22,15 @@ import (
 const (
 	// DefaultRingCapacity is the default number of recent audit events retained in memory.
 	DefaultRingCapacity = 1024
-	// DefaultMaxBodyBytes limits the size of incoming POST /v1/audit payloads.
-	DefaultMaxBodyBytes = 1 << 20 // 1 MiB
+	// DefaultMaxBodyBytes limits the size of incoming POST /v1/audit payloads (256 KiB).
+	DefaultMaxBodyBytes = 256 << 10
 )
+
+// AuditBackingStore abstracts shared multi-replica SIEM audit persistence (e.g. store.Store / PostgresStore).
+type AuditBackingStore interface {
+	AppendAudit(actor, action, workspace, outcome, reason string, rawJSON []byte) error
+	QueryAudit(ctx context.Context, limit int) ([]json.RawMessage, error)
+}
 
 // Event represents a structured SIEM-ready audit record emitted by Eclipse Che
 // MicroK8s extension components.
@@ -77,7 +84,8 @@ type Config struct {
 }
 
 // Logger is a thread-safe structured JSONL audit logger backed by an optional
-// append-only file, an optional stream mirror, and an in-memory ring buffer.
+// append-only file, an optional shared HA backing store, an optional stream mirror,
+// and an in-memory ring buffer.
 type Logger struct {
 	mu            sync.Mutex
 	file          *os.File
@@ -86,6 +94,7 @@ type Logger struct {
 	ringCap       int
 	ringHead      int
 	ringCount     int
+	auditStore    AuditBackingStore
 	remoteURL     string
 	internalToken string
 	httpClient    *http.Client
@@ -93,7 +102,8 @@ type Logger struct {
 	closed        bool
 }
 
-// NewLogger constructs a new audit Logger.
+// NewLogger constructs a new audit Logger, rehydrating the in-memory ring buffer
+// from the tail of cfg.FilePath when present so recent events survive restarts.
 func NewLogger(cfg Config) (*Logger, error) {
 	capacity := cfg.RingCapacity
 	if capacity <= 0 {
@@ -104,6 +114,10 @@ func NewLogger(cfg Config) (*Logger, error) {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
 
+	ring := make([]Event, capacity)
+	ringHead := 0
+	ringCount := 0
+
 	var f *os.File
 	if cfg.FilePath != "" {
 		dir := filepath.Dir(cfg.FilePath)
@@ -111,6 +125,26 @@ func NewLogger(cfg Config) (*Logger, error) {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("create audit log directory %q: %w", dir, err)
 			}
+		}
+		if existing, err := os.Open(cfg.FilePath); err == nil {
+			sc := bufio.NewScanner(existing)
+			sc.Buffer(make([]byte, 64<<10), 1<<20)
+			for sc.Scan() {
+				trimmed := bytes.TrimSpace(sc.Bytes())
+				if len(trimmed) == 0 {
+					continue
+				}
+				var evt Event
+				if err := json.Unmarshal(trimmed, &evt); err != nil || strings.TrimSpace(evt.Action) == "" {
+					continue
+				}
+				ring[ringHead] = cloneEvent(evt)
+				ringHead = (ringHead + 1) % capacity
+				if ringCount < capacity {
+					ringCount++
+				}
+			}
+			_ = existing.Close()
 		}
 		opened, err := os.OpenFile(cfg.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
@@ -131,13 +165,44 @@ func NewLogger(cfg Config) (*Logger, error) {
 	return &Logger{
 		file:          f,
 		mirror:        cfg.MirrorWriter,
-		ring:          make([]Event, capacity),
+		ring:          ring,
 		ringCap:       capacity,
+		ringHead:      ringHead,
+		ringCount:     ringCount,
 		remoteURL:     strings.TrimSpace(cfg.RemoteURL),
 		internalToken: internalTok,
 		httpClient:    client,
 		clock:         clock,
 	}, nil
+}
+
+// SetAuditStore attaches an HA backing store (e.g. PostgresStore or FileStore) so
+// Record writes to shared storage and Recent / GET /v1/audit reads cluster-wide audit history.
+func (l *Logger) SetAuditStore(st AuditBackingStore) {
+	l.mu.Lock()
+	l.auditStore = st
+	var toBackfill []Event
+	if st != nil && l.ringCount > 0 {
+		start := 0
+		if l.ringCount == l.ringCap {
+			start = l.ringHead
+		}
+		toBackfill = make([]Event, 0, l.ringCount)
+		for i := 0; i < l.ringCount; i++ {
+			toBackfill = append(toBackfill, cloneEvent(l.ring[(start+i)%l.ringCap]))
+		}
+	}
+	l.mu.Unlock()
+
+	if st != nil && len(toBackfill) > 0 {
+		if existing, err := st.QueryAudit(context.Background(), 1); err == nil && len(existing) == 0 {
+			for _, evt := range toBackfill {
+				if raw, merr := json.Marshal(evt); merr == nil {
+					_ = st.AppendAudit(evt.Actor, evt.Action, evt.Workspace, evt.Outcome, evt.Reason, raw)
+				}
+			}
+		}
+	}
 }
 
 // Close flushes and closes the underlying append-only file, if configured.
@@ -204,7 +269,21 @@ func (l *Logger) Record(evt Event) error {
 	}
 	remoteURL := l.remoteURL
 	httpClient := l.httpClient
+	auditStore := l.auditStore
 	l.mu.Unlock()
+
+	if auditStore != nil {
+		if err := auditStore.AppendAudit(
+			normalized.Actor,
+			normalized.Action,
+			normalized.Workspace,
+			normalized.Outcome,
+			normalized.Reason,
+			line,
+		); err != nil && writeErr == nil {
+			writeErr = fmt.Errorf("append audit store: %w", err)
+		}
+	}
 
 	if remoteURL != "" && httpClient != nil {
 		l.forwardRemote(remoteURL, httpClient, line)
@@ -232,10 +311,47 @@ func (l *Logger) forwardRemote(remoteURL string, client *http.Client, payload []
 	_ = resp.Body.Close()
 }
 
-// Recent returns up to limit matching events from the in-memory ring buffer in
-// chronological order (oldest to newest). If limit <= 0, all matching buffered
-// events are returned.
+// Recent returns up to limit matching events from the attached HA AuditBackingStore
+// (falling back to the in-memory ring buffer) in chronological order (oldest to newest).
+// If limit <= 0, all matching buffered events are returned.
 func (l *Logger) Recent(limit int, filter Filter) []Event {
+	l.mu.Lock()
+	st := l.auditStore
+	ringCap := l.ringCap
+	l.mu.Unlock()
+
+	if st != nil {
+		fetchLimit := limit
+		if fetchLimit <= 0 {
+			fetchLimit = ringCap
+		}
+		if (filter != Filter{}) && fetchLimit < ringCap {
+			fetchLimit = ringCap
+		}
+		rawRows, err := st.QueryAudit(context.Background(), fetchLimit)
+		if err == nil && len(rawRows) > 0 {
+			// QueryAudit returns newest-first; collect up to limit newest matches, then reverse to chronological order.
+			newestFirst := make([]Event, 0, len(rawRows))
+			for _, raw := range rawRows {
+				var evt Event
+				if uerr := json.Unmarshal(raw, &evt); uerr != nil {
+					continue
+				}
+				if !matchesFilter(evt, filter) {
+					continue
+				}
+				newestFirst = append(newestFirst, evt)
+				if limit > 0 && len(newestFirst) >= limit {
+					break
+				}
+			}
+			for i, j := 0, len(newestFirst)-1; i < j; i, j = i+1, j-1 {
+				newestFirst[i], newestFirst[j] = newestFirst[j], newestFirst[i]
+			}
+			return newestFirst
+		}
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -285,14 +401,16 @@ func (l *Logger) HandleAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (l *Logger) handlePostAudit(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, DefaultMaxBodyBytes)
 	defer r.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(r.Body, DefaultMaxBodyBytes+1))
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request payload too large")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
-		return
-	}
-	if len(body) > DefaultMaxBodyBytes {
-		writeJSONError(w, http.StatusRequestEntityTooLarge, "request payload too large")
 		return
 	}
 

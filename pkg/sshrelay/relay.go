@@ -8,6 +8,7 @@ package sshrelay
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -97,6 +98,10 @@ func ValidateTargetHost(host string) error {
 }
 
 func dialSafeRelayTarget(ctx context.Context, host string, port int, timeout time.Duration) (net.Conn, error) {
+	return dialSafeRelayTargetWithCIDR(ctx, host, port, timeout, nil)
+}
+
+func dialSafeRelayTargetWithCIDR(ctx context.Context, host string, port int, timeout time.Duration, allowedCIDR *netip.Prefix) (net.Conn, error) {
 	if err := ValidateTargetHost(host); err != nil {
 		return nil, err
 	}
@@ -113,6 +118,9 @@ func dialSafeRelayTarget(ctx context.Context, host string, port int, timeout tim
 			return nil, fmt.Errorf("relay target IP %q is blocked (IMDS/link-local/multicast/unspecified forbidden)", cleanHost)
 		}
 		targetIP = parsed.Unmap()
+		if allowedCIDR != nil && !allowedCIDR.Contains(targetIP) {
+			return nil, fmt.Errorf("relay target IP %q is blocked (outside allowed CIDR %s)", targetIP.String(), allowedCIDR.String())
+		}
 	} else {
 		ips, err := net.DefaultResolver.LookupNetIP(resolveCtx, "ip", cleanHost)
 		if err != nil {
@@ -124,6 +132,9 @@ func dialSafeRelayTarget(ctx context.Context, host string, port int, timeout tim
 		for _, ip := range ips {
 			if isBlockedRelayTargetIP(ip) {
 				return nil, fmt.Errorf("relay target %q resolved to blocked IP %q (IMDS/link-local/multicast/unspecified forbidden)", cleanHost, ip.String())
+			}
+			if allowedCIDR != nil && !allowedCIDR.Contains(ip.Unmap()) {
+				return nil, fmt.Errorf("relay target %q resolved to blocked IP %q (outside allowed CIDR %s)", cleanHost, ip.Unmap().String(), allowedCIDR.String())
 			}
 		}
 		targetIP = ips[0].Unmap()
@@ -144,6 +155,18 @@ type RelayStats struct {
 	EndpointsCount int   `json:"endpoints_count"`
 }
 
+// RelayStatsReport carries per-instance SSH relay transport metrics pushed periodically
+// by standalone che-ssh-relay replicas to POST /v1/ssh-relay/report on che-lifecycle-controller.
+type RelayStatsReport struct {
+	InstanceID        string    `json:"instance_id"`
+	ActiveConnections int64     `json:"active_connections"`
+	TotalConnections  int64     `json:"total_connections"`
+	BytesIn           int64     `json:"bytes_in"`
+	BytesOut          int64     `json:"bytes_out"`
+	EndpointsCount    int       `json:"endpoints_count"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
 // Endpoint describes a workspace's routable IPv4 and che-agent SSH port.
 type Endpoint struct {
 	Workspace string `json:"workspace"`
@@ -160,16 +183,50 @@ type ConnectionHook func(workspace, ownerUPN, sourceIP string, startedAt time.Ti
 type Relay struct {
 	mu                sync.RWMutex
 	endpoints         map[string]Endpoint
+	resolvedEndpoints map[string]struct{}
 	stateFile         string
 	onClose           ConnectionHook
 	validateToken     func(token string) bool
 	internalValidator func(token string) bool
 	dynamicResolve    func(workspace string) (Endpoint, bool)
+	allowedTargetCIDR *netip.Prefix
 
 	activeSessions atomic.Int64
 	totalSessions  atomic.Int64
 	totalBytesIn   atomic.Int64
 	totalBytesOut  atomic.Int64
+}
+
+// SetAllowedTargetCIDR restricts relayed target IPs to cidr in a thread-safe manner.
+// An empty string clears any CIDR restriction.
+func (r *Relay) SetAllowedTargetCIDR(cidr string) error {
+	trimmed := strings.TrimSpace(cidr)
+	if trimmed == "" {
+		r.mu.Lock()
+		r.allowedTargetCIDR = nil
+		r.mu.Unlock()
+		return nil
+	}
+	prefix, err := netip.ParsePrefix(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid allowed target CIDR %q: %w", cidr, err)
+	}
+	masked := prefix.Masked()
+	r.mu.Lock()
+	r.allowedTargetCIDR = &masked
+	r.mu.Unlock()
+	return nil
+}
+
+// AllowedTargetCIDR returns the currently configured allowed target CIDR, or "" if unrestricted.
+func (r *Relay) AllowedTargetCIDR() string {
+	r.mu.RLock()
+	p := r.allowedTargetCIDR
+	r.mu.RUnlock()
+	if p == nil {
+		return ""
+	}
+	return p.String()
 }
 
 // SetTokenValidator configures a bearer-token validator enforced across /v1/ssh-relay/*,
@@ -192,6 +249,11 @@ func (r *Relay) SetInternalTokenValidator(fn func(token string) bool) {
 func (r *Relay) Stats() RelayStats {
 	r.mu.RLock()
 	n := len(r.endpoints)
+	for k := range r.resolvedEndpoints {
+		if _, ok := r.endpoints[k]; !ok {
+			n++
+		}
+	}
 	r.mu.RUnlock()
 	return RelayStats{
 		ActiveSessions: r.activeSessions.Load(),
@@ -214,7 +276,8 @@ func (r *Relay) SetConnectionHook(h ConnectionHook) {
 // NewRelay creates an sshrelay Relay.
 func NewRelay() *Relay {
 	return &Relay{
-		endpoints: make(map[string]Endpoint),
+		endpoints:         make(map[string]Endpoint),
+		resolvedEndpoints: make(map[string]struct{}),
 	}
 }
 
@@ -282,6 +345,17 @@ func (r *Relay) Register(ep Endpoint) error {
 		ep.Port = 2222
 	}
 	r.mu.Lock()
+	if r.allowedTargetCIDR != nil {
+		rawIP := strings.TrimSuffix(strings.TrimPrefix(ep.Host, "["), "]")
+		if addr, err := netip.ParseAddr(rawIP); err == nil {
+			u := addr.Unmap()
+			if !r.allowedTargetCIDR.Contains(u) {
+				cidrStr := r.allowedTargetCIDR.String()
+				r.mu.Unlock()
+				return fmt.Errorf("relay target IP %q is blocked (outside allowed CIDR %s)", u.String(), cidrStr)
+			}
+		}
+	}
 	r.endpoints[ep.Workspace] = ep
 	r.persistLocked()
 	r.mu.Unlock()
@@ -307,9 +381,169 @@ func (r *Relay) Lookup(workspace string) (Endpoint, bool) {
 		return ep, true
 	}
 	if resolver != nil {
-		return resolver(key)
+		ep, found := resolver(key)
+		if found && key != "" {
+			r.mu.Lock()
+			if r.resolvedEndpoints == nil {
+				r.resolvedEndpoints = make(map[string]struct{})
+			}
+			r.resolvedEndpoints[key] = struct{}{}
+			r.mu.Unlock()
+		}
+		return ep, found
 	}
 	return Endpoint{}, false
+}
+
+// NewLifecycleConnectionHook constructs a ConnectionHook that pushes completed SSH relay
+// sessions to POST /v1/connections and POST /v1/insights/record on che-lifecycle-controller.
+func NewLifecycleConnectionHook(lifecycleURL, internalToken string) ConnectionHook {
+	base := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
+	tok := strings.TrimSpace(internalToken)
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	postJSON := func(path string, payload any) {
+		if base == "" {
+			return
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(raw))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if tok != "" {
+			req.Header.Set("X-Che-Internal-Token", tok)
+		}
+		if resp, err := client.Do(req); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}
+	}
+
+	return func(workspace, ownerUPN, sourceIP string, startedAt time.Time, durationSec float64, bytesIn, bytesOut int64) {
+		postJSON("/v1/connections", map[string]any{
+			"workspace":    workspace,
+			"user_upn":     ownerUPN,
+			"protocol":     "ssh-relay",
+			"source_ip":    sourceIP,
+			"started_at":   startedAt.UTC(),
+			"duration_sec": durationSec,
+			"bytes_in":     bytesIn,
+			"bytes_out":    bytesOut,
+			"status":       "closed",
+		})
+		activeMins := durationSec / 60.0
+		if activeMins < 0.1 {
+			activeMins = 0.1
+		}
+		postJSON("/v1/insights/record", map[string]any{
+			"user_upn":        ownerUPN,
+			"workspace":       workspace,
+			"ide":             "windows-vscode-ssh",
+			"copilot_enabled": true,
+			"active_minutes":  activeMins,
+			"timestamp":       time.Now().UTC(),
+		})
+	}
+}
+
+// ReportStatsOnce pushes a point-in-time RelayStatsReport to POST /v1/ssh-relay/report
+// on che-lifecycle-controller authenticated by X-Che-Internal-Token.
+func (r *Relay) ReportStatsOnce(ctx context.Context, lifecycleURL, internalToken, instanceID string) error {
+	base := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
+	if base == "" {
+		return nil
+	}
+	inst := strings.TrimSpace(instanceID)
+	if inst == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			inst = strings.TrimSpace(h)
+		} else {
+			inst = "che-ssh-relay"
+		}
+	}
+	st := r.Stats()
+	report := RelayStatsReport{
+		InstanceID:        inst,
+		ActiveConnections: st.ActiveSessions,
+		TotalConnections:  st.TotalSessions,
+		BytesIn:           st.TotalBytesIn,
+		BytesOut:          st.TotalBytesOut,
+		EndpointsCount:    st.EndpointsCount,
+		UpdatedAt:         time.Now().UTC(),
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, base+"/v1/ssh-relay/report", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(internalToken); tok != "" {
+		req.Header.Set("X-Che-Internal-Token", tok)
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("POST /v1/ssh-relay/report returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// StartTelemetryReporter wires a completed-session ConnectionHook (if none is already set)
+// pushing session records to POST /v1/connections + POST /v1/insights/record, and starts a
+// background loop pushing live RelayStatsReport snapshots to POST /v1/ssh-relay/report.
+func (r *Relay) StartTelemetryReporter(ctx context.Context, lifecycleURL, internalToken, instanceID string, interval time.Duration) {
+	base := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
+	if base == "" {
+		return
+	}
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	inst := strings.TrimSpace(instanceID)
+	if inst == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			inst = strings.TrimSpace(h)
+		} else {
+			inst = "che-ssh-relay"
+		}
+	}
+
+	r.mu.Lock()
+	if r.onClose == nil {
+		r.onClose = NewLifecycleConnectionHook(base, internalToken)
+	}
+	r.mu.Unlock()
+
+	go func() {
+		_ = r.ReportStatsOnce(ctx, base, internalToken, inst)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = r.ReportStatsOnce(ctx, base, internalToken, inst)
+			}
+		}
+	}()
 }
 
 func extractBearerOrInternalToken(req *http.Request) (bearer string, internal string) {
@@ -482,7 +716,15 @@ func (r *Relay) HTTPHandler() http.Handler {
 			return
 		}
 
-		backendConn, err := dialSafeRelayTarget(req.Context(), ep.Host, ep.Port, 5*time.Second)
+		r.mu.RLock()
+		var allowedCIDR *netip.Prefix
+		if r.allowedTargetCIDR != nil {
+			cp := *r.allowedTargetCIDR
+			allowedCIDR = &cp
+		}
+		r.mu.RUnlock()
+
+		backendConn, err := dialSafeRelayTargetWithCIDR(req.Context(), ep.Host, ep.Port, 5*time.Second, allowedCIDR)
 		if err != nil {
 			status := http.StatusBadGateway
 			if strings.Contains(err.Error(), "blocked") {

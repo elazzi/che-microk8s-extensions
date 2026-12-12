@@ -91,6 +91,7 @@ type UpsertGroupInput struct {
 	AllowedTemplates []string         `json:"allowed_templates,omitempty"`
 	HasTemplates     bool             `json:"has_templates,omitempty"`
 	Quota            *QuotaPolicySpec `json:"quota,omitempty"`
+	DeleteQuota      bool             `json:"delete_quota,omitempty"`
 	Members          []Member         `json:"members,omitempty"`
 	ReplaceMembers   bool             `json:"replace_members,omitempty"`
 }
@@ -106,9 +107,13 @@ type EffectiveUserGroups struct {
 	Email          string   `json:"email"`
 	Groups         []string `json:"groups"`
 	LeaderGroups   []string `json:"leader_groups"`
+	EffectiveRole  string   `json:"effective_role"`
 	CopilotEnabled bool     `json:"copilot_enabled"`
 	IsPlatformAdm  bool     `json:"is_platform_admin"`
 }
+
+// EffectiveAccess aliases EffectiveUserGroups for control-plane RBAC consumers.
+type EffectiveAccess = EffectiveUserGroups
 
 // SyncResult reports the outcome of idempotent IdP group-to-team sync on login.
 type SyncResult struct {
@@ -477,19 +482,51 @@ func (s *Store) IsLeaderOfUser(leaderEmail, memberEmail string) bool {
 	return false
 }
 
-// EffectiveForUser computes a user's live group memberships, led groups, and platform-admin/Copilot entitlements.
+func roleRank(role string) int {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "platform-admin", "admin":
+		return 5
+	case "team-leader":
+		return 4
+	case "template-admin":
+		return 3
+	case "auditor":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func canonicalRoleForRank(rank int) string {
+	switch rank {
+	case 5:
+		return "platform-admin"
+	case 4:
+		return "team-leader"
+	case 3:
+		return "template-admin"
+	case 2:
+		return "auditor"
+	default:
+		return "developer"
+	}
+}
+
+// EffectiveForUser computes a user's live group memberships, led groups, effective role, and platform-admin/Copilot entitlements.
 func (s *Store) EffectiveForUser(email string) EffectiveUserGroups {
 	s.syncFromPersister(false)
 	clean := strings.TrimSpace(email)
 	key := strings.ToLower(clean)
 	res := EffectiveUserGroups{
-		Email:        clean,
-		Groups:       []string{},
-		LeaderGroups: []string{},
+		Email:         clean,
+		Groups:        []string{},
+		LeaderGroups:  []string{},
+		EffectiveRole: "developer",
 	}
 	if key == "" {
 		return res
 	}
+	bestRank := 1
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, g := range s.groups {
@@ -500,14 +537,21 @@ func (s *Store) EffectiveForUser(email string) EffectiveUserGroups {
 		res.Groups = append(res.Groups, g.ID)
 		if m.Role == RoleLeader {
 			res.LeaderGroups = append(res.LeaderGroups, g.ID)
+			if roleRank("team-leader") > bestRank {
+				bestRank = roleRank("team-leader")
+			}
 		}
-		if g.CopilotEnabled || g.ID == "local-copilot" {
+		if g.CopilotEnabled || g.ID == "local-copilot" || strings.EqualFold(strings.TrimSpace(g.Name), "local-copilot") {
 			res.CopilotEnabled = true
 		}
 		if g.ID == "che-admins" || strings.EqualFold(g.DefaultRole, "platform-admin") || strings.EqualFold(g.DefaultRole, "admin") {
 			res.IsPlatformAdm = true
+			bestRank = 5
+		} else if r := roleRank(g.DefaultRole); r > bestRank {
+			bestRank = r
 		}
 	}
+	res.EffectiveRole = canonicalRoleForRank(bestRank)
 	sort.Strings(res.Groups)
 	sort.Strings(res.LeaderGroups)
 	return res
@@ -644,8 +688,12 @@ func (s *Store) UpsertGroup(targetID string, in UpsertGroupInput) (GroupSummary,
 	hook := s.policyHook
 	s.mu.Unlock()
 
-	if hook != nil && (in.Quota != nil || in.HasTemplates || len(in.AllowedTemplates) > 0) {
-		hook(summary, in.Quota, in.HasTemplates || len(in.AllowedTemplates) > 0)
+	if hook != nil && (in.Quota != nil || in.DeleteQuota || targetID != "" || in.HasTemplates || len(in.AllowedTemplates) > 0) {
+		quotaArg := in.Quota
+		if in.DeleteQuota {
+			quotaArg = nil
+		}
+		hook(summary, quotaArg, in.HasTemplates || len(in.AllowedTemplates) > 0)
 		if qSummary, ok := s.Get(id); ok {
 			summary = qSummary
 		}

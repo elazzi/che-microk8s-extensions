@@ -67,6 +67,17 @@ type ClaimResponse struct {
 	PVCManifest map[string]any `json:"pvc_manifest"`
 }
 
+// KeyValuePersister abstracts pluggable HA state persistence (FileStore or PostgresStore).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
+
 // Pool manages warm Dell PowerStore CSI VolumeSnapshots per DevWorkspace template.
 type Pool struct {
 	mu        sync.Mutex
@@ -74,6 +85,10 @@ type Pool struct {
 	audit     audit.Recorder
 	clock     func() time.Time
 	stateFile string
+	persister KeyValuePersister
+	lastRev   uint64
+	lastSync  time.Time
+	onChange  func()
 }
 
 // NewPool constructs a PowerStore CSI prebuild snapshot Pool.
@@ -87,11 +102,76 @@ func NewPool(auditRec audit.Recorder, clock func() time.Time) *Pool {
 	}
 }
 
+// SetOnChange registers an optional callback invoked after prebuild pool mutations.
+func (p *Pool) SetOnChange(fn func()) {
+	p.mu.Lock()
+	p.onChange = fn
+	p.mu.Unlock()
+}
+
+// SetPersister attaches an HA Store (e.g. PostgresStore) using key "prebuilds".
+func (p *Pool) SetPersister(persister KeyValuePersister) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.persister = persister
+	p.lastRev = 0
+	p.lastSync = time.Time{}
+	if persister == nil {
+		return nil
+	}
+	var loaded []*GoldenSnapshot
+	if vp, isVP := persister.(versionedKeyValuePersister); isVP {
+		rev, ok, err := vp.LoadVersionedJSON("prebuilds", &loaded)
+		if err != nil {
+			return err
+		}
+		if ok {
+			p.items = loaded
+			p.lastRev = rev
+			p.lastSync = time.Now()
+			return nil
+		}
+	} else {
+		ok, err := persister.LoadJSON("prebuilds", &loaded)
+		if err != nil {
+			return err
+		}
+		if ok {
+			p.items = loaded
+			p.lastSync = time.Now()
+			return nil
+		}
+	}
+	if len(p.items) > 0 {
+		_ = persister.SaveJSON("prebuilds", p.items)
+		if vp, isVP := persister.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("prebuilds"); err == nil && found {
+				p.lastRev = rev
+				p.lastSync = time.Now()
+			}
+		}
+	}
+	return nil
+}
+
 // SetStateFile loads persisted prebuilds and saves future mutations atomically.
+// When an HA Persister is attached and already holds "prebuilds", PostgreSQL remains authoritative.
 func (p *Pool) SetStateFile(path string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stateFile = strings.TrimSpace(path)
+	if p.persister != nil {
+		if vp, isVP := p.persister.(versionedKeyValuePersister); isVP {
+			if _, found, err := vp.PeekRevision("prebuilds"); err == nil && found {
+				return nil
+			}
+		} else {
+			var existing []*GoldenSnapshot
+			if ok, err := p.persister.LoadJSON("prebuilds", &existing); err == nil && ok {
+				return nil
+			}
+		}
+	}
 	if p.stateFile == "" {
 		return nil
 	}
@@ -107,10 +187,31 @@ func (p *Pool) SetStateFile(path string) error {
 		return err
 	}
 	p.items = loaded
+	if p.persister != nil {
+		_ = p.persister.SaveJSON("prebuilds", p.items)
+		if vp, isVP := p.persister.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("prebuilds"); err == nil && found {
+				p.lastRev = rev
+				p.lastSync = time.Now()
+			}
+		}
+	}
 	return nil
 }
 
 func (p *Pool) persistLocked() {
+	if p.persister != nil {
+		_ = p.persister.SaveJSON("prebuilds", p.items)
+		if vp, ok := p.persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.PeekRevision("prebuilds"); err == nil && found {
+				p.lastRev = rev
+				p.lastSync = time.Now()
+			}
+		}
+	}
+	if p.onChange != nil {
+		go p.onChange()
+	}
 	if p.stateFile == "" {
 		return
 	}
@@ -127,11 +228,54 @@ func (p *Pool) persistLocked() {
 	}
 }
 
+func (p *Pool) syncFromPersister(force bool) {
+	p.mu.Lock()
+	persister := p.persister
+	lastRev := p.lastRev
+	recent := !force && !p.lastSync.IsZero() && time.Since(p.lastSync) < 120*time.Millisecond
+	p.mu.Unlock()
+	if persister == nil || recent {
+		return
+	}
+	vp, ok := persister.(versionedKeyValuePersister)
+	if !ok {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.lastSync = time.Now()
+		var loaded []*GoldenSnapshot
+		if okLoad, err := persister.LoadJSON("prebuilds", &loaded); err == nil && okLoad {
+			p.items = loaded
+		}
+		return
+	}
+	rev, found, err := vp.PeekRevision("prebuilds")
+	if err != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastSync = time.Now()
+	if !found || (rev == p.lastRev && rev == lastRev) {
+		return
+	}
+	var loaded []*GoldenSnapshot
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON("prebuilds", &loaded)
+	if lerr != nil || !okLoad {
+		return
+	}
+	p.items = loaded
+	p.lastRev = loadedRev
+}
+
 // Register adds a ready golden PowerStore CSI VolumeSnapshot into the pool.
 func (p *Pool) Register(snap GoldenSnapshot) error {
+	p.syncFromPersister(true)
 	if strings.TrimSpace(snap.TemplateName) == "" || strings.TrimSpace(snap.SnapshotName) == "" {
 		return fmt.Errorf("template_name and snapshot_name are required")
 	}
+	snap.TemplateName = strings.TrimSpace(snap.TemplateName)
+	snap.SnapshotName = strings.TrimSpace(snap.SnapshotName)
+	snap.SnapshotContentHandle = strings.TrimSpace(snap.SnapshotContentHandle)
 	if strings.TrimSpace(snap.StorageClass) == "" {
 		snap.StorageClass = "powerstore-ext4"
 	}
@@ -159,9 +303,34 @@ func (p *Pool) Register(snap GoldenSnapshot) error {
 	return nil
 }
 
+// Delete removes a prebuild snapshot by ID (or SnapshotName) and persists the deletion.
+func (p *Pool) Delete(id string) error {
+	p.syncFromPersister(true)
+	key := strings.TrimSpace(id)
+	if key == "" {
+		return fmt.Errorf("prebuild id is required")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	idx := -1
+	for i, s := range p.items {
+		if s != nil && (s.ID == key || s.SnapshotName == key) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("prebuild %q not found", key)
+	}
+	p.items = append(p.items[:idx], p.items[idx+1:]...)
+	p.persistLocked()
+	return nil
+}
+
 // Claim atomically claims or leases a thin-clone slot on the freshest unexpired
 // PowerStore VolumeSnapshot with remaining capacity for req.TemplateName.
 func (p *Pool) Claim(_ context.Context, req ClaimRequest) (*ClaimResponse, error) {
+	p.syncFromPersister(true)
 	if strings.TrimSpace(req.TemplateName) == "" || strings.TrimSpace(req.TargetNamespace) == "" || strings.TrimSpace(req.TargetPVCName) == "" {
 		return nil, fmt.Errorf("template_name, target_namespace, and target_pvc_name are required")
 	}
@@ -217,6 +386,7 @@ func (p *Pool) Claim(_ context.Context, req ClaimRequest) (*ClaimResponse, error
 
 // ReleaseClone decrements ActiveClones when a thin-cloned workspace PVC is deleted.
 func (p *Pool) ReleaseClone(snapshotIDOrName string) {
+	p.syncFromPersister(true)
 	key := strings.TrimSpace(snapshotIDOrName)
 	if key == "" {
 		return
@@ -270,6 +440,7 @@ func BuildClonedPVCManifest(targetNamespace, targetPVCName string, snap GoldenSn
 
 // Available returns all currently unexpired snapshots that still have thin-clone capacity.
 func (p *Pool) Available() []GoldenSnapshot {
+	p.syncFromPersister(false)
 	now := p.clock().UTC()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -282,26 +453,46 @@ func (p *Pool) Available() []GoldenSnapshot {
 	return out
 }
 
-// HTTPHandler exposes GET /v1/prebuilds, POST /v1/prebuilds, and POST /v1/prebuilds/claim.
+// HTTPHandler exposes GET/POST/DELETE /v1/prebuilds and POST /v1/prebuilds/claim.
 func (p *Pool) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
+	handleDelete := func(w http.ResponseWriter, id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			http.Error(w, "id query parameter is required", http.StatusBadRequest)
+			return
+		}
+		if err := p.Delete(id); err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "id": id})
+	}
+
 	mux.HandleFunc("/v1/prebuilds", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodGet:
 			_ = json.NewEncoder(w).Encode(p.Available())
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 			var snap GoldenSnapshot
 			if err := json.NewDecoder(r.Body).Decode(&snap); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
+			}
+			if snap.ID == "" && strings.TrimSpace(snap.SnapshotName) != "" {
+				snap.ID = fmt.Sprintf("%s-%d", strings.TrimSpace(snap.SnapshotName), p.clock().UTC().UnixNano())
 			}
 			if err := p.Register(snap); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]string{"status": "registered"})
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "registered", "id": snap.ID})
+		case http.MethodDelete:
+			handleDelete(w, r.URL.Query().Get("id"))
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -311,6 +502,7 @@ func (p *Pool) HTTPHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 		var req ClaimRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -323,6 +515,13 @@ func (p *Pool) HTTPHandler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mux.HandleFunc("/v1/prebuilds/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			handleDelete(w, strings.TrimPrefix(r.URL.Path, "/v1/prebuilds/"))
+			return
+		}
+		http.NotFound(w, r)
 	})
 	return mux
 }

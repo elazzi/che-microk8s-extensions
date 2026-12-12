@@ -65,9 +65,12 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	var reader io.Reader
 
 	if *autoDirect {
-		if directConn := tryDialDirectWorkspacePod(base, ws, resolvedTok); directConn != nil {
-			conn = directConn
-			reader = directConn
+		skipDirect := *relayMode && shouldPreferSSHRelay(base, resolvedTok)
+		if !skipDirect {
+			if directConn := tryDialDirectWorkspacePod(base, ws, resolvedTok, *relayMode); directConn != nil {
+				conn = directConn
+				reader = directConn
+			}
 		}
 	}
 
@@ -118,24 +121,69 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	defer conn.Close()
 
-	done := make(chan error, 2)
+	writeDone := make(chan error, 1)
+	readDone := make(chan error, 1)
 	go func() {
 		buf := make([]byte, sshrelay.RelayBufferSize)
 		_, err := io.CopyBuffer(conn, stdin, buf)
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if err != nil {
+			_ = conn.Close()
+		} else if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
-		done <- err
+		writeDone <- err
 	}()
 	go func() {
 		buf := make([]byte, sshrelay.RelayBufferSize)
 		_, err := io.CopyBuffer(stdout, reader, buf)
-		done <- err
+		readDone <- err
 	}()
-	return <-done
+
+	readErr := <-readDone
+	_ = conn.Close()
+	select {
+	case writeErr := <-writeDone:
+		if readErr == nil && writeErr != nil {
+			return writeErr
+		}
+	default:
+	}
+	return readErr
 }
 
-func tryDialDirectWorkspacePod(base, ws, tok string) net.Conn {
+func shouldPreferSSHRelay(base, tok string) bool {
+	client := &http.Client{Timeout: 350 * time.Millisecond}
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+"/v1/bootstrap", nil)
+	if err != nil {
+		return false
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if intTok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN")); intTok != "" {
+		req.Header.Set("X-Che-Internal-Token", intTok)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var doc struct {
+		SSHRelayDefault    bool `json:"ssh_relay_default"`
+		DeploymentSettings *struct {
+			SSHRelayDefault bool `json:"ssh_relay_default"`
+		} `json:"deployment_settings"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&doc) != nil {
+		return false
+	}
+	return doc.SSHRelayDefault || (doc.DeploymentSettings != nil && doc.DeploymentSettings.SSHRelayDefault)
+}
+
+func tryDialDirectWorkspacePod(base, ws, tok string, relayMode bool) net.Conn {
 	client := &http.Client{Timeout: 350 * time.Millisecond}
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+"/v1/ws/"+url.PathEscape(ws), nil)
 	if err != nil {
@@ -156,11 +204,15 @@ func tryDialDirectWorkspacePod(base, ws, tok string) net.Conn {
 		return nil
 	}
 	var doc struct {
-		PodIP   string `json:"pod_ip"`
-		SSHPort int    `json:"ssh_port"`
-		Status  string `json:"status"`
+		PodIP           string `json:"pod_ip"`
+		SSHPort         int    `json:"ssh_port"`
+		Status          string `json:"status"`
+		SSHRelayDefault bool   `json:"ssh_relay_default"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc) != nil {
+		return nil
+	}
+	if relayMode && doc.SSHRelayDefault {
 		return nil
 	}
 	ip := strings.TrimSpace(doc.PodIP)

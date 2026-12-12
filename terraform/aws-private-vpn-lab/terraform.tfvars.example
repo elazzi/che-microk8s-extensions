@@ -21,8 +21,8 @@ enable_bastion        = false
 bastion_instance_type = "t3.micro"
 bastion_allowed_cidrs = [] # Example when enable_bastion = true: ["203.0.113.10/32"] (0.0.0.0/0 is rejected)
 
-# Che Enterprise Extensions v2.0.1 software stack & bootstrap admin identity
-che_release_version       = "v2.0.1"
+# Che Enterprise Extensions v2.0.2 software stack & bootstrap admin identity
+che_release_version       = "v2.0.2"
 microk8s_channel          = "1.31/stable"
 openvscode_version        = "1.96.4"
 copilot_enterprise_domain = "corp.ghe.com"

@@ -51,11 +51,26 @@ type Summary struct {
 	Templates           []TemplateMetrics `json:"templates"`
 }
 
-// Store collects UsageSamples with optional atomic JSON persistence.
+// KeyValuePersister abstracts pluggable HA state persistence (FileStore or PostgresStore).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
+
+// Store collects UsageSamples with optional atomic JSON or PostgreSQL HA persistence.
 type Store struct {
 	mu        sync.RWMutex
 	samples   []UsageSample
 	stateFile string
+	persister KeyValuePersister
+	lastRev   uint64
+	lastSync  time.Time
+	onChange  func()
 	clock     func() time.Time
 }
 
@@ -67,11 +82,76 @@ func NewStore(clock func() time.Time) *Store {
 	return &Store{clock: clock}
 }
 
+// SetOnChange registers an optional callback invoked after insights mutations.
+func (s *Store) SetOnChange(fn func()) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
+}
+
+// SetPersister attaches an HA Store (e.g. PostgresStore) using key "insights".
+func (s *Store) SetPersister(p KeyValuePersister) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.persister = p
+	s.lastRev = 0
+	s.lastSync = time.Time{}
+	if p == nil {
+		return nil
+	}
+	var loaded []UsageSample
+	if vp, isVP := p.(versionedKeyValuePersister); isVP {
+		rev, ok, err := vp.LoadVersionedJSON("insights", &loaded)
+		if err != nil {
+			return err
+		}
+		if ok {
+			s.samples = loaded
+			s.lastRev = rev
+			s.lastSync = time.Now()
+			return nil
+		}
+	} else {
+		ok, err := p.LoadJSON("insights", &loaded)
+		if err != nil {
+			return err
+		}
+		if ok {
+			s.samples = loaded
+			s.lastSync = time.Now()
+			return nil
+		}
+	}
+	if len(s.samples) > 0 {
+		_ = p.SaveJSON("insights", s.samples)
+		if vp, isVP := p.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("insights"); err == nil && found {
+				s.lastRev = rev
+				s.lastSync = time.Now()
+			}
+		}
+	}
+	return nil
+}
+
 // SetStateFile loads persisted insights samples and persists future updates atomically.
+// When an HA Persister is attached and already holds "insights", PostgreSQL remains authoritative.
 func (s *Store) SetStateFile(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stateFile = strings.TrimSpace(path)
+	if s.persister != nil {
+		if vp, isVP := s.persister.(versionedKeyValuePersister); isVP {
+			if _, found, err := vp.PeekRevision("insights"); err == nil && found {
+				return nil
+			}
+		} else {
+			var existing []UsageSample
+			if ok, err := s.persister.LoadJSON("insights", &existing); err == nil && ok {
+				return nil
+			}
+		}
+	}
 	if s.stateFile == "" {
 		return nil
 	}
@@ -87,10 +167,31 @@ func (s *Store) SetStateFile(path string) error {
 		return err
 	}
 	s.samples = loaded
+	if s.persister != nil {
+		_ = s.persister.SaveJSON("insights", s.samples)
+		if vp, isVP := s.persister.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("insights"); err == nil && found {
+				s.lastRev = rev
+				s.lastSync = time.Now()
+			}
+		}
+	}
 	return nil
 }
 
 func (s *Store) persistLocked() {
+	if s.persister != nil {
+		_ = s.persister.SaveJSON("insights", s.samples)
+		if vp, ok := s.persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.PeekRevision("insights"); err == nil && found {
+				s.lastRev = rev
+				s.lastSync = time.Now()
+			}
+		}
+	}
+	if s.onChange != nil {
+		go s.onChange()
+	}
 	if s.stateFile == "" {
 		return
 	}
@@ -107,8 +208,48 @@ func (s *Store) persistLocked() {
 	}
 }
 
+func (s *Store) syncFromPersister(force bool) {
+	s.mu.RLock()
+	p := s.persister
+	lastRev := s.lastRev
+	recent := !force && !s.lastSync.IsZero() && time.Since(s.lastSync) < 120*time.Millisecond
+	s.mu.RUnlock()
+	if p == nil || recent {
+		return
+	}
+	vp, ok := p.(versionedKeyValuePersister)
+	if !ok {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.lastSync = time.Now()
+		var loaded []UsageSample
+		if okLoad, err := p.LoadJSON("insights", &loaded); err == nil && okLoad {
+			s.samples = loaded
+		}
+		return
+	}
+	rev, found, err := vp.PeekRevision("insights")
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastSync = time.Now()
+	if !found || (rev == s.lastRev && rev == lastRev) {
+		return
+	}
+	var loaded []UsageSample
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON("insights", &loaded)
+	if lerr != nil || !okLoad {
+		return
+	}
+	s.samples = loaded
+	s.lastRev = loadedRev
+}
+
 // Record stores a workspace usage sample.
 func (s *Store) Record(sample UsageSample) {
+	s.syncFromPersister(true)
 	if sample.Timestamp.IsZero() {
 		sample.Timestamp = s.clock().UTC()
 	}
@@ -126,6 +267,7 @@ func (s *Store) Record(sample UsageSample) {
 
 // Summarize computes org-wide and per-template analytics.
 func (s *Store) Summarize() Summary {
+	s.syncFromPersister(false)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -201,6 +343,7 @@ func (s *Store) HTTPHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 		var sm UsageSample
 		if err := json.NewDecoder(r.Body).Decode(&sm); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)

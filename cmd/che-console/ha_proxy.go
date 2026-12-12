@@ -216,6 +216,7 @@ func newHAReverseProxy(rawUpstreams string, injectInternal, preserveHost bool) h
 
 		isStream := r.Header.Get("Upgrade") != "" ||
 			strings.HasPrefix(r.URL.Path, "/v1/events/stream") ||
+			strings.HasPrefix(r.URL.Path, "/v1/builds/stream") ||
 			strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 
 		if isStream {
@@ -321,6 +322,12 @@ func newHAReverseProxy(rawUpstreams string, injectInternal, preserveHost bool) h
 }
 
 func injectInternalLifecycleHeaders(req *http.Request) {
+	if extractServiceAccountBearer(req) != "" {
+		// External Service Account bearer requests must be authenticated strictly via
+		// che_sa_* in che-lifecycle-controller without injecting X-Che-Internal-Token.
+		req.Header.Del("X-Che-Internal-Token")
+		return
+	}
 	envInternalTok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN"))
 	scimTok := strings.TrimSpace(os.Getenv("SCIM_BEARER_TOKEN"))
 	if req.Header.Get("X-Che-Internal-Token") == "" && envInternalTok != "" {

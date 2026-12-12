@@ -4,6 +4,7 @@ GO      ?= go
 PYTHON3 ?= python3
 BIN_DIR ?= bin
 LDFLAGS ?= -s -w
+COVERAGE_MIN ?= 85.0
 
 BINARIES := \
 	che-agent \
@@ -14,9 +15,10 @@ BINARIES := \
 	che-lifecycle-controller \
 	che-pod-sync \
 	che-console \
-	che-ssh-relay
+	che-ssh-relay \
+	che-local-oidc
 
-.PHONY: all build build-windows test e2e vet validate-yaml lint-scripts check clean
+.PHONY: all build build-windows test coverage-gate e2e vet validate-yaml lint-scripts check clean
 
 all: check build build-windows
 
@@ -42,6 +44,15 @@ build-windows:
 
 test:
 	$(GO) test -v -race ./...
+
+coverage-gate:
+	@set -e; \
+	trap 'rm -f coverage.out' EXIT; \
+	$(GO) test -race -count=1 -coverprofile=coverage.out ./...; \
+	total=$$($(GO) tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $$NF); print $$NF}'); \
+	if [ -z "$$total" ]; then echo "ERROR: failed to parse total statement coverage"; exit 1; fi; \
+	echo "Total statement coverage: $${total}% (required >= $(COVERAGE_MIN)%)"; \
+	awk -v cov="$$total" -v min="$(COVERAGE_MIN)" 'BEGIN { if (cov + 0.0 < min + 0.0) { printf "ERROR: total statement coverage %.1f%% is below %.1f%% gate\n", cov, min; exit 1 } printf "OK: total statement coverage %.1f%% >= %.1f%% gate\n", cov, min }'
 
 vet:
 	$(GO) vet ./...

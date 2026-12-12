@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: EPL-2.0
 #
 # Developer / Operator Workstation Onboarding Helper for:
-#   terraform/aws-private-vpn-lab (Eclipse Che Enterprise Extensions v2.0.1)
+#   terraform/aws-private-vpn-lab (Eclipse Che Enterprise Extensions v2.0.2)
 #
 # Capabilities:
 #   1. Reads Terraform / OpenTofu outputs from the module directory.
@@ -164,7 +164,7 @@ resolve_che_ssh_auth() {
     fi
   done
   echo "che-ssh-proxy: 'che-ssh-auth' binary not found in ~/.local/bin or PATH." >&2
-  echo "Install from GitHub Release v2.0.1 or run 'make build' in ${REPO_ROOT}." >&2
+  echo "Install from GitHub Release v2.0.2 or run 'make build' in ${REPO_ROOT}." >&2
   exit 1
 }
 
@@ -249,7 +249,7 @@ PY_EOF
 # ---------------------------------------------------------------------------
 cat <<EOF
 ===============================================================================
- Eclipse Che Enterprise Lab (v2.0.1) — Workstation Onboarding Complete
+ Eclipse Che Enterprise Lab (v2.0.2) — Workstation Onboarding Complete
 ===============================================================================
 
 1. Configured Local SSH Relay & Wildcard Proxy:

@@ -23,6 +23,8 @@
   html, body { margin: 0; }
   body { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
   body:not(.is-admin) .admin-only { display: none !important; }
+  body:not(.is-admin):not(.is-auditor) .auditor-or-admin-only { display: none !important; }
+  body:not(.is-admin):not(.is-template-admin) .tpl-admin-or-admin-only { display: none !important; }
   body:not(.is-admin):not(.is-team-leader) .leader-or-admin-only { display: none !important; }
   :focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(59,130,246,0.38); }
   .ic { display: inline-flex; width: 16px; height: 16px; flex-shrink: 0; }
@@ -94,7 +96,7 @@
   thead tr:first-child th:last-child { border-top-right-radius: 6px; }
   tbody tr:last-child td { border-bottom: none; }
   tbody tr:not(.empty):hover td { background: rgba(148,163,184,0.035); }
-  td code { word-break: break-word; }
+  td code, .table code { white-space: nowrap; word-break: normal; }
   th.right, td.right { text-align: right; }
   tr.empty td { text-align: center; color: var(--dim); padding: 30px 12px; font-size: 12.5px; }
   tr.empty .empty-title { color: var(--muted); font-weight: 600; font-size: 13px; margin-bottom: 2px; }
@@ -104,7 +106,7 @@
   /* ---------- Workspace rows ---------- */
   .ws-name { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text-strong); font-size: 13.5px; }
   .meta { color: var(--dim); font-size: 12px; margin-top: 3px; }
-  .meta code { font-size: 11.5px; }
+  .meta code { font-size: 11.5px; white-space: normal; overflow-wrap: anywhere; }
   .actions { display: flex; flex-wrap: nowrap; gap: 6px; justify-content: flex-end; align-items: center; }
   .status { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
   .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--dim); }
@@ -250,9 +252,9 @@
     <button id="tab-templates" class="nav-item" onclick="showTab('templates')"><span class="ic" data-ic="layers"></span><span class="lbl">Templates</span></button>
     <div class="nav-group-label leader-or-admin-only">Identity &amp; Teams</div>
     <button id="tab-groups" class="nav-item leader-or-admin-only" onclick="showTab('groups')"><span class="ic" data-ic="users"></span><span class="lbl">Users &amp; Groups</span><span class="nav-count" id="nav-groups-count"></span></button>
-    <div class="nav-group-label admin-only">Platform Admin</div>
+    <div class="nav-group-label auditor-or-admin-only">Platform Admin</div>
     <button id="tab-insights" class="nav-item admin-only" onclick="showTab('insights')"><span class="ic" data-ic="chart"></span><span class="lbl">Insights</span></button>
-    <button id="tab-audit" class="nav-item admin-only" onclick="showTab('audit')"><span class="ic" data-ic="shield"></span><span class="lbl">Audit &amp; Sessions</span></button>
+    <button id="tab-audit" class="nav-item auditor-or-admin-only" onclick="showTab('audit')"><span class="ic" data-ic="shield"></span><span class="lbl">Audit &amp; Sessions</span></button>
     <button id="tab-quotas" class="nav-item admin-only" onclick="showTab('quotas')"><span class="ic" data-ic="disk"></span><span class="lbl">Quotas &amp; SCIM</span></button>
     <button id="tab-enterprise" class="nav-item admin-only" onclick="showTab('enterprise')"><span class="ic" data-ic="sliders"></span><span class="lbl">Deployment Settings</span></button>
   </nav>
@@ -267,7 +269,7 @@
   <div class="crumbs"><span id="crumb-group">Developer</span><span class="sep">/</span><span id="crumb-title">Workspaces</span></div>
   <div class="top-right">
     <span id="version-badge" class="pill pill-neutral mono" title="che-microk8s-extensions release">__CONSOLE_VERSION__</span>
-    <span class="pill pill-purple"><span class="ic" data-ic="sparkle"></span><span><span class="lg">GitHub </span>Copilot Enterprise</span></span>
+    <span id="copilot-pill" class="pill pill-purple"><span class="ic" data-ic="sparkle"></span><span id="copilot-pill-label"><span class="lg">GitHub </span>Copilot Enterprise</span></span>
     <span id="role-badge" class="pill pill-blue">Developer</span>
     <div class="user">
       <div class="avatar" id="user-avatar">U</div>
@@ -332,7 +334,7 @@
     <div class="page-head">
       <div><h1>Templates &amp; Curated Presets</h1><div class="sub">Immutable DevWorkspaceTemplate versions, Entra ID group ACLs and PowerStore prebuild presets</div></div>
     </div>
-    <div id="admin-publish-panel" class="panel admin-only">
+    <div id="admin-publish-panel" class="panel tpl-admin-or-admin-only">
       <h2>Publish Template Version</h2>
       <div class="form-row">
         <div><label for="tpl-name">Template name</label><input id="tpl-name" value="local-dev-copilot"/></div>
@@ -354,7 +356,7 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <h2>Registered Templates <span class="sub" style="margin:0;font-weight:400">Active versions</span></h2>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Template</th><th>Active Version</th><th>Copilot Policy</th><th>Allowed Entra Groups</th><th>Presets</th></tr></thead>
+          <thead><tr><th>Template</th><th>Active Version</th><th>Copilot Policy</th><th>Allowed Entra Groups</th><th>Presets</th><th class="right">Action</th></tr></thead>
           <tbody id="templates-table"></tbody>
         </table>
       </div>
@@ -422,7 +424,7 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <div class="form-actions"><button id="btn-save-quota" class="btn btn-primary" onclick="saveQuota()">Save Group Quota</button></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Entra Group</th><th>Max Workspaces / PVCs</th><th>Max vCPU</th><th>Max RAM</th><th>Max Dedicated PVC Storage</th></tr></thead>
+          <thead><tr><th>Entra Group</th><th>Max Workspaces / PVCs</th><th>Max vCPU</th><th>Max RAM</th><th>Max Dedicated PVC Storage</th><th class="right">Action</th></tr></thead>
           <tbody id="quotas-table"></tbody>
         </table>
       </div>
@@ -611,7 +613,7 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       </div>
       <div class="check-grid">
         <label class="check"><input type="checkbox" id="ds-scim"/> SCIM 2.0 provisioning</label>
-        <label class="check"><input type="checkbox" id="ds-relay"/> Wildcard SSH relay by default</label>
+        <label class="check"><input type="checkbox" id="ds-relay"/> Wildcard SSH relay by default (relay-first mode)</label>
         <label class="check"><input type="checkbox" id="ds-dormsnap"/> Pre-delete PowerStore snapshot</label>
         <label class="check"><input type="checkbox" id="ds-blockai"/> Block third-party AI &amp; personal GitHub</label>
       </div>
@@ -660,13 +662,14 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
           <input id="rl-perms" placeholder="audit:read,connections:read" aria-label="Permissions"/>
           <button class="btn btn-primary" onclick="createRole()"><span class="ic" data-ic="plus"></span>Add Role</button>
         </div>
-        <div class="table-wrap"><table><thead><tr><th>Role</th><th>Description</th><th>Permissions</th></tr></thead><tbody id="roles-table"></tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>Role</th><th>Description</th><th>Permissions</th><th class="right">Action</th></tr></thead><tbody id="roles-table"></tbody></table></div>
       </div>
       <div class="panel">
         <h2>PowerStore Prebuild Snapshots</h2>
         <div class="inline-form">
           <input id="pb-tpl" value="java-21-spring" placeholder="template" aria-label="Template"/>
           <input id="pb-snap" value="snap-java21-golden" placeholder="PowerStore VolumeSnapshot" aria-label="Snapshot"/>
+          <input id="pb-handle" placeholder="CSI snapshot handle (optional)" aria-label="Snapshot content handle"/>
           <button class="btn btn-primary" onclick="registerPrebuild()"><span class="ic" data-ic="plus"></span>Register Prebuild</button>
         </div>
         <div id="prebuilds-list" class="table-wrap"></div>
@@ -705,7 +708,7 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
         <div><label for="s-id">Share ID</label><input id="s-id" value="console-share"/></div>
       </div>
       <div style="display:grid;grid-template-columns:140px minmax(0,1fr);gap:12px">
-        <div><label for="s-port">Target port</label><input id="s-port" type="number" value="13333"/></div>
+        <div><label for="s-port">Target port</label><input id="s-port" type="number" value="13100"/></div>
         <div><label for="s-vis">Visibility ACL</label><select id="s-vis"><option value="group">Entra ID group</option><option value="owner">Owner only</option><option value="authenticated">Authenticated Entra users</option></select></div>
       </div>
       <div><label for="s-groups">Allowed Entra groups</label><input id="s-groups" value="local-devs"/></div>
@@ -853,6 +856,7 @@ let auditCache = [];
 let templatesCache = [];
 let wsIndex = new Map();
 let depSettingsCache = {};
+let sshRelayDefault = true;
 let currentUser = { email: '', groups: [], role: 'user' };
 let routed = false;
 
@@ -942,14 +946,22 @@ let groupsActiveSubtab = 'groups';
 let detailPickerSelected = new Set();
 let groupModalMembersMap = new Map(); // lower(email) -> { email, role }
 
+const BUILTIN_ROLES = new Set(['platform-admin', 'template-admin', 'auditor']);
+let buildLogStream = null;
+
 function canAccessGroupsTab() {
   return currentUser.role === 'admin' || (Array.isArray(currentUser.leader_groups) && currentUser.leader_groups.length > 0);
+}
+
+function canAccessAuditTab() {
+  return currentUser.role === 'admin' || currentUser.effective_role === 'auditor';
 }
 
 function showTab(name) {
   if (!TABS[name]) name = 'workspaces';
   if (name === 'groups' && !canAccessGroupsTab()) name = 'workspaces';
-  if (ADMIN_TABS.has(name) && currentUser.role !== 'admin') name = 'workspaces';
+  if (name === 'audit' && !canAccessAuditTab()) name = 'workspaces';
+  if (ADMIN_TABS.has(name) && name !== 'audit' && currentUser.role !== 'admin') name = 'workspaces';
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.querySelectorAll('.side-nav .nav-item').forEach(b => b.classList.remove('active'));
   document.getElementById('view-' + name).classList.add('active');
@@ -985,6 +997,7 @@ function mergeWorkspaces(heartbeats, managed) {
     if (!m || !m.name) continue;
     byName.set(m.name, {
       name: m.name, namespace: m.namespace || '', owner: m.owner_upn || '',
+      uid: Number(m.uid || 0),
       status: m.status === 'stopped' ? 'stopped' : 'running',
       template: m.template_name || '', version: m.template_version || '', preset: m.preset || '',
       copilot: m.copilot_policy || '', cpu: m.cpu, mem: m.memory_gib, storage: m.storage_gib,
@@ -1036,20 +1049,27 @@ function renderWorkspaceRow(w) {
         : `<button class="btn btn-sm btn-icon" title="Start workspace" aria-label="Start" onclick="wsAction(${jsArg(w.name)},'start')">${icon('play')}</button>`)
       + (isOwnerOrAdmin ? `<button class="btn btn-sm btn-icon btn-danger" title="Delete workspace" aria-label="Delete" onclick="deleteWS(${jsArg(w.name)})">${icon('trash')}</button>` : '')
     : '';
+  const uidPill = Number(w.uid) > 0 ? ` <span class="pill pill-neutral mono" style="height:19px;padding:0 7px;font-size:10.5px">uid:${esc(String(w.uid))}</span>` : '';
+  const sshModePill = sshRelayDefault
+    ? ` <span class="pill pill-blue" style="height:18px;padding:0 6px;font-size:10px" title="Cluster default routes SSH via che-ssh-relay first">relay-first</span>`
+    : ` <span class="pill pill-neutral" style="height:18px;padding:0 6px;font-size:10px" title="Cluster default tries direct pod SSH first with relay fallback">direct-first</span>`;
+  const vscodeTitle = sshRelayDefault
+    ? 'Open in VS Code Remote-SSH (relay-first via che-ssh-relay)'
+    : 'Open in VS Code Remote-SSH (direct-first with relay fallback)';
   return `
     <tr>
       <td class="chk-col"><input type="checkbox" class="ws-chk" value="${esc(w.name)}" aria-label="Select ${esc(w.name)}"/></td>
       <td>
-        <div class="ws-name">${esc(w.name)}${w.managed ? '' : ' <span class="tag">external</span>'}${!isOwnerOrAdmin ? ' <span class="tag">team</span>' : ''}</div>
+        <div class="ws-name">${esc(w.name)}${uidPill}${w.managed ? '' : ' <span class="tag">external</span>'}${!isOwnerOrAdmin ? ' <span class="tag">team</span>' : ''}</div>
         <div class="meta">${esc(w.namespace || '—')} · ${esc(w.owner || '—')}</div>
-        <div class="meta">${tplLabel}${w.preset ? ' · ' + esc(w.preset) : ''}${res}${pvcBadge} · <code>ssh che.${esc(w.name)}</code></div>
+        <div class="meta">${tplLabel}${w.preset ? ' · ' + esc(w.preset) : ''}${res}${pvcBadge} · <code>ssh che.${esc(w.name)}</code>${sshModePill}</div>
       </td>
       <td>
         <span class="status"><span class="dot ${running ? 'dot-green' : 'dot-amber'}"></span>${running ? 'Running' : 'Stopped'}</span>
         <div class="meta">${activity}</div>
       </td>
       <td class="right"><div class="actions">
-        <a class="btn btn-sm btn-primary" href="vscode://vscode-remote/ssh-remote+che.${encodeURIComponent(w.name)}${esc(w.workDir)}">${icon('code')}<span><span class="lbl-long">Open in </span>VS Code</span></a>
+        <a class="btn btn-sm btn-primary" href="vscode://vscode-remote/ssh-remote+che.${encodeURIComponent(w.name)}${esc(w.workDir)}" title="${esc(vscodeTitle)}">${icon('code')}<span><span class="lbl-long">Open in </span>VS Code</span></a>
         <a class="btn btn-sm" href="${esc(webOrigin)}?folder=${encodeURIComponent(w.workDir)}" target="_blank" rel="noopener" title="Open Browser IDE" aria-label="Browser IDE">${icon('globe')}<span class="lbl-narrow-hide">Browser IDE</span></a>
         <button class="btn btn-sm btn-icon" title="Build &amp; startup logs" aria-label="Logs" onclick="openLogsFor(${jsArg(w.name)})">${icon('terminal')}</button>
         <button class="btn btn-sm btn-icon" title="Share a port" aria-label="Port Share" onclick="openShareModal(${jsArg(w.name)})">${icon('share')}</button>
@@ -1062,11 +1082,23 @@ async function refreshAll() {
   const me = await getJSON('/auth/me', { email: 'ubuntu@corp.internal', groups: [], leader_groups: [], role: 'user' });
   currentUser = me || currentUser;
   const isAdmin = !!me && me.role === 'admin';
+  const effRole = String(me?.effective_role || '').toLowerCase();
+  const isAuditor = isAdmin || effRole === 'auditor';
+  const isTemplateAdmin = isAdmin || effRole === 'template-admin';
   const isTeamLeader = Array.isArray(me?.leader_groups) && me.leader_groups.length > 0;
   const canViewGroups = isAdmin || isTeamLeader;
   const myGroups = new Set((me.groups || []).map(g => g.trim()));
   document.body.classList.toggle('is-admin', isAdmin);
+  document.body.classList.toggle('is-auditor', isAuditor);
+  document.body.classList.toggle('is-template-admin', isTemplateAdmin);
   document.body.classList.toggle('is-team-leader', isTeamLeader);
+  const copilotAllowed = isAdmin || (me && me.copilot_enabled !== false);
+  const cpPill = document.getElementById('copilot-pill');
+  const cpLbl = document.getElementById('copilot-pill-label');
+  if (cpPill && cpLbl) {
+    cpPill.className = copilotAllowed ? 'pill pill-purple' : 'pill pill-neutral';
+    cpLbl.innerHTML = copilotAllowed ? '<span class="lg">GitHub </span>Copilot Enterprise' : 'Copilot Restricted';
+  }
   if (me && me.email) {
     document.getElementById('user-avatar').textContent = me.email[0].toUpperCase();
     const ul = document.getElementById('user-label');
@@ -1074,8 +1106,11 @@ async function refreshAll() {
     ul.title = me.email + ((me.groups || []).length ? ' — ' + me.groups.join(', ') : '');
     document.getElementById('user-avatar').title = ul.title;
     const rb = document.getElementById('role-badge');
-    rb.textContent = isAdmin ? 'Platform Admin' : (isTeamLeader ? 'Team Leader' : 'Developer');
-    rb.className = isAdmin ? 'pill pill-amber' : (isTeamLeader ? 'pill pill-purple' : 'pill pill-blue');
+    const roleLabel = isAdmin
+      ? 'Platform Admin'
+      : (isTeamLeader ? 'Team Leader' : (effRole === 'template-admin' ? 'Template Admin' : (effRole === 'auditor' ? 'Auditor' : 'Developer')));
+    rb.textContent = roleLabel;
+    rb.className = isAdmin ? 'pill pill-amber' : ((isTeamLeader || effRole === 'template-admin' || effRole === 'auditor') ? 'pill pill-purple' : 'pill pill-blue');
   }
   if (me && me.version) document.getElementById('version-badge').textContent = me.version;
   if (!routed) { routed = true; showTab((location.hash || '').replace(/^#\/?/, '') || 'workspaces'); }
@@ -1091,26 +1126,35 @@ async function refreshAll() {
     getJSON('/api/lifecycle/v1/appearance', { org_name: 'Eclipse Che Enterprise', banner_text: '' }),
     boot && boot.quota_usage ? Promise.resolve(boot.quota_usage) : getJSON('/api/lifecycle/v1/quotas/usage', null),
     isAdmin ? getJSON('/api/lifecycle/v1/insights/summary', {}) : Promise.resolve({}),
-    isAdmin ? getJSON('/api/lifecycle/v1/audit?limit=50', { events: [] }) : Promise.resolve({ events: [] }),
+    isAuditor ? getJSON('/api/lifecycle/v1/audit?limit=50', { events: [] }) : Promise.resolve({ events: [] }),
     isAdmin ? (boot && Array.isArray(boot.quotas) ? Promise.resolve(boot.quotas) : getJSON('/api/lifecycle/v1/quotas', [])) : Promise.resolve([]),
     isAdmin ? (boot && Array.isArray(boot.user_quotas) ? Promise.resolve(boot.user_quotas) : getJSON('/api/lifecycle/v1/quotas/users', [])) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/scim/v2/Users', { Resources: [] }) : Promise.resolve({ Resources: [] }),
     isAdmin ? getJSON('/api/lifecycle/scim/v2/Groups', { Resources: [] }) : Promise.resolve({ Resources: [] }),
-    isAdmin ? getJSON('/api/lifecycle/v1/roles', []) : Promise.resolve([]),
+    isAdmin ? (boot && Array.isArray(boot.roles) ? Promise.resolve(boot.roles) : getJSON('/api/lifecycle/v1/roles', [])) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/service-accounts', []) : Promise.resolve([]),
-    isAdmin ? getJSON('/api/lifecycle/v1/connections', []) : Promise.resolve([]),
+    isAuditor ? getJSON('/api/lifecycle/v1/connections', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/deployment-settings', {}) : Promise.resolve({}),
     canViewGroups ? getJSON('/api/directory/users', []) : Promise.resolve([]),
     isAdmin ? (boot && Array.isArray(boot.prebuilds) ? Promise.resolve(boot.prebuilds) : getJSON('/api/lifecycle/v1/prebuilds', [])) : Promise.resolve([]),
     isAdmin ? getJSON('/admin/oidc', {}) : Promise.resolve({}),
     isAdmin ? getJSON('/admin/saml', {}) : Promise.resolve({}),
     canViewGroups ? (boot && Array.isArray(boot.groups) ? Promise.resolve(boot.groups) : getJSON('/api/lifecycle/v1/groups', [])) : Promise.resolve([]),
-    isAdmin ? (boot && boot.relay_stats ? Promise.resolve(boot.relay_stats) : getJSON('/api/lifecycle/v1/ssh-relay/stats', {})) : Promise.resolve({}),
+    isAuditor ? (boot && boot.relay_stats ? Promise.resolve(boot.relay_stats) : getJSON('/api/lifecycle/v1/ssh-relay/stats', {})) : Promise.resolve({}),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     }).then(r => r.json()).catch(() => ({ result: { tools: [] } }))
   ]);
+
+  // --- SSH Relay default mode from /v1/bootstrap (or /v1/deployment-settings) ---
+  if (boot && typeof boot.ssh_relay_default === 'boolean') {
+    sshRelayDefault = boot.ssh_relay_default;
+  } else if (boot && boot.deployment_settings && typeof boot.deployment_settings.ssh_relay_default === 'boolean') {
+    sshRelayDefault = boot.deployment_settings.ssh_relay_default;
+  } else if (depSettings && typeof depSettings.ssh_relay_default === 'boolean') {
+    sshRelayDefault = depSettings.ssh_relay_default;
+  }
 
   // --- Personal dedicated PVC & storage quota meter ---
   if (boot && boot.ha) {
@@ -1176,7 +1220,7 @@ async function refreshAll() {
   }
 
   // --- SSH Relay Transport Performance telemetry ---
-  if (isAdmin && relayStats && relayStats.buffer_size_kib) {
+  if (isAuditor && relayStats && relayStats.buffer_size_kib) {
     const rb = document.getElementById('relay-perf-badge');
     const rs = document.getElementById('relay-perf-summary');
     if (rb) rb.textContent = `TCP_NODELAY · ${relayStats.buffer_size_kib} KiB Pool · ${relayStats.active_sessions || 0} active`;
@@ -1232,7 +1276,7 @@ async function refreshAll() {
 
   // --- Templates (non-admins only see templates authorized for their Entra groups) ---
   const allTemplates = Array.isArray(rawTemplates) ? rawTemplates : [];
-  const templates = isAdmin ? allTemplates : allTemplates.filter(t =>
+  const templates = (isAdmin || isTemplateAdmin) ? allTemplates : allTemplates.filter(t =>
     !(t.allowed_entra_groups && t.allowed_entra_groups.length) ||
     t.allowed_entra_groups.some(g => myGroups.has(g))
   );
@@ -1269,10 +1313,31 @@ async function refreshAll() {
   }
 
   const tools = (mcpRes && mcpRes.result && mcpRes.result.tools) || [];
+  const hasHostTel = isAdmin && Number(sys.num_cpu) > 0 && Number(sys.mem_total_mib) > 0;
+  const eqQuota = (myUsage && myUsage.effective_quota) || {};
+  const usedCPU = (myUsage && myUsage.cpu != null)
+    ? Number(myUsage.cpu)
+    : allWS.filter(w => w.status !== 'stopped').reduce((acc, w) => acc + (Number(w.cpu) || 0), 0);
+  const maxCPU = Number(eqQuota.max_cpu) || 32;
+  const usedMem = (myUsage && myUsage.memory_gib != null)
+    ? Number(myUsage.memory_gib)
+    : allWS.filter(w => w.status !== 'stopped').reduce((acc, w) => acc + (Number(w.mem) || 0), 0);
+  const maxMem = Number(eqQuota.max_memory_gib) || 64;
+  const usedStor = (myUsage && myUsage.storage_gib != null) ? Number(myUsage.storage_gib) : 0;
+  const maxStor = Number(eqQuota.max_storage_gib) || 200;
+  const computeKpi = hasHostTel
+    ? kpi('Host Compute', `${sys.num_cpu}<small> vCPU</small>`, `Load 1m: ${(sys.load_1m || 0).toFixed(2)}`, 'cpu', '#3b82f6')
+    : kpi('Allocated Compute', `${usedCPU}<small> / ${maxCPU} vCPU</small>`, `vCPU Allocated · policy ${(myUsage && myUsage.matched_group) || '_default'}`, 'cpu', '#3b82f6');
+  const memoryKpi = hasHostTel
+    ? kpi('Memory Available', `${sys.mem_avail_mib}<small> MiB</small>`, `of ${sys.mem_total_mib} MiB total`, 'memory', '#06b6d4')
+    : kpi('RAM Quota', `${usedMem}<small> / ${maxMem} GiB</small>`, `GiB RAM Quota · ${usedStor} / ${maxStor} GiB PVC`, 'memory', '#06b6d4');
+  const sshModeKpiDesc = sshRelayDefault
+    ? 'Relay-first SSH (che-ssh-relay) · PowerStore CSI'
+    : 'Direct-first SSH (relay fallback) · PowerStore CSI';
   document.getElementById('ws-kpis').innerHTML =
-    kpi('Active Workspaces', `${runningCount}<small> / ${allWS.length}</small>`, 'Wildcard SSH relay · PowerStore CSI', 'monitor', '#22c55e') +
-    kpi('Host Compute', `${sys.num_cpu || 0}<small> vCPU</small>`, `Load 1m: ${(sys.load_1m || 0).toFixed(2)}`, 'cpu', '#3b82f6') +
-    kpi('Memory Available', `${sys.mem_avail_mib || 0}<small> MiB</small>`, `of ${sys.mem_total_mib || 0} MiB total`, 'memory', '#06b6d4') +
+    kpi('Active Workspaces', `${runningCount}<small> / ${allWS.length}</small>`, sshModeKpiDesc, 'monitor', '#22c55e') +
+    computeKpi +
+    memoryKpi +
     kpi('MCP Agent Tools', `${tools.length}`, 'Copilot Enterprise Agent Mode', 'sparkle', '#a855f7');
 
   document.getElementById('ws-table').innerHTML = allWS.map(renderWorkspaceRow).join('') ||
@@ -1288,14 +1353,15 @@ async function refreshAll() {
   document.getElementById('shares-table').innerHTML = (Array.isArray(shares) ? shares : []).map(s => `
     <tr><td><code>${esc(s.id)}</code></td><td>${esc(s.workspace)}</td><td><code>${esc(s.target_ip)}:${esc(s.target_port)}</code></td>
     <td><span class="pill pill-blue">${esc(s.visibility)}</span></td><td><code>${esc((s.allowed_entra_groups || []).join(', ') || '—')}</code></td>
-    <td><code>/share/${esc(s.id)}/</code></td><td class="right"><button class="btn btn-sm btn-danger" onclick="deleteShare(${jsArg(s.id)})">Revoke</button></td></tr>`).join('') ||
+    <td><a href="/share/${encodeURIComponent(s.id)}/" target="_blank" rel="noopener"><code>/share/${esc(s.id)}/</code></a></td><td class="right"><button class="btn btn-sm btn-danger" onclick="deleteShare(${jsArg(s.id)})">Revoke</button></td></tr>`).join('') ||
     emptyRow(7, 'No active port shares', 'Use Share Port to expose a workspace port behind Entra ID ACLs.');
 
   document.getElementById('templates-table').innerHTML = templates.map(t => `
     <tr><td><strong>${esc(t.template_name)}</strong></td><td><span class="pill pill-green">${esc(t.version)}</span></td>
     <td><span class="pill pill-purple">${esc(t.copilot_policy)}</span></td><td><code>${esc((t.allowed_entra_groups || []).join(', ') || '—')}</code></td>
-    <td><div class="btn-row" style="gap:4px">${(t.presets || []).map(p => `<span class="pill pill-blue">${esc(p.name)}</span>`).join('') || '<span class="sub">default</span>'}</div></td></tr>`).join('') ||
-    emptyRow(5, 'No templates available', isAdmin ? 'Publish a template version above.' : 'Ask a platform admin to grant your Entra group access to a template.');
+    <td><div class="btn-row" style="gap:4px">${(t.presets || []).map(p => `<span class="pill pill-blue">${esc(p.name)}</span>`).join('') || '<span class="sub">default</span>'}</div></td>
+    <td class="right">${(isAdmin || isTemplateAdmin) ? `<button class="btn btn-sm btn-danger" onclick="deleteTemplate(${jsArg(t.template_name)})">Delete</button>` : '<span class="sub">—</span>'}</td></tr>`).join('') ||
+    emptyRow(6, 'No templates available', (isAdmin || isTemplateAdmin) ? 'Publish a template version above.' : 'Ask a platform admin to grant your Entra group access to a template.');
 
   // --- Insights ---
   document.getElementById('insights-kpis').innerHTML =
@@ -1313,8 +1379,15 @@ async function refreshAll() {
   document.getElementById('insights-bars').innerHTML = bars.map(([lbl, val]) => `
     <div class="bar-row"><div class="bar-label"><span>${esc(lbl)}</span><strong>${val} / ${tot}</strong></div>
     <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, Math.round((val / tot) * 100))}%"></div></div></div>`).join('');
+  const publicMcpUrl = (window.location && window.location.origin ? window.location.origin : '') + '/api/lifecycle/mcp';
   document.getElementById('mcp-config-pre').textContent = JSON.stringify({
-    servers: { "che-microk8s": { type: "http", url: MCP_URL } }
+    servers: {
+      "che-microk8s": {
+        type: "http",
+        url: publicMcpUrl,
+        headers: { "Authorization": "Bearer <che_sa_token>" }
+      }
+    }
   }, null, 2);
   document.getElementById('mcp-tools-list').innerHTML = '<strong style="color:var(--text)">Exposed MCP tools:</strong> ' +
     (tools.map(t => `<code>${esc(t.name)}</code>`).join(' · ') || '<span>none</span>');
@@ -1329,8 +1402,8 @@ async function refreshAll() {
 
   // --- Quotas & SCIM ---
   document.getElementById('quotas-table').innerHTML = (Array.isArray(quotas) ? quotas : []).map(q => `
-    <tr><td><code>${esc(q.entra_group)}</code></td><td>${esc(q.max_workspaces)}</td><td>${esc(q.max_cpu)}</td><td>${esc(q.max_memory_gib)} GiB</td><td>${esc(q.max_storage_gib)} GiB</td></tr>`).join('') ||
-    emptyRow(5, 'No group quotas defined', 'Workspaces are only limited by cluster capacity.');
+    <tr><td><code>${esc(q.entra_group)}</code></td><td>${esc(q.max_workspaces)}</td><td>${esc(q.max_cpu)}</td><td>${esc(q.max_memory_gib)} GiB</td><td>${esc(q.max_storage_gib)} GiB</td><td class="right"><button class="btn btn-sm btn-danger" onclick="deleteGroupQuota(${jsArg(q.entra_group)})">Delete</button></td></tr>`).join('') ||
+    emptyRow(6, 'No group quotas defined', 'Workspaces are only limited by cluster capacity.');
   document.getElementById('scim-users-table').innerHTML = ((scimUsers && scimUsers.Resources) || []).map(u => `
     <tr><td><code>${esc(u.userName)}</code></td><td>${esc(u.displayName || '')}</td><td><span class="status"><span class="dot ${u.active ? 'dot-green' : 'dot-red'}"></span>${u.active ? 'Active' : 'Inactive'}</span></td></tr>`).join('') ||
     emptyRow(3, 'No provisioned users', 'Users appear once Entra ID SCIM provisioning runs.');
@@ -1338,19 +1411,33 @@ async function refreshAll() {
     <tr><td><strong>${esc(g.displayName)}</strong></td><td><code>${esc(g.id)}</code></td><td>${(g.members || []).length}</td></tr>`).join('') ||
     emptyRow(3, 'No synced groups');
 
-  // --- Deployment settings tables ---
-  document.getElementById('roles-table').innerHTML = (Array.isArray(roles) ? roles : []).map(r => `
-    <tr><td><strong>${esc(r.name)}</strong></td><td class="sub" style="margin:0">${esc(r.description || '')}</td><td><code>${esc((r.permissions || []).join(', '))}</code></td></tr>`).join('') ||
-    emptyRow(3, 'No custom roles', 'Built-in roles apply until you add one.');
+  // --- Deployment settings tables & dynamic #sa-role select ---
+  const saRoleSel = document.getElementById('sa-role');
+  if (saRoleSel) {
+    const prevSA = saRoleSel.value;
+    const saRoles = ['platform-admin', 'template-admin', 'auditor'];
+    for (const r of (Array.isArray(roles) ? roles : [])) {
+      if (r && r.name && !saRoles.includes(r.name)) saRoles.push(r.name);
+    }
+    saRoleSel.innerHTML = saRoles.map(rn => `<option value="${esc(rn)}">${esc(rn)}</option>`).join('');
+    if (prevSA && saRoles.includes(prevSA)) saRoleSel.value = prevSA;
+  }
+  document.getElementById('roles-table').innerHTML = (Array.isArray(roles) ? roles : []).map(r => {
+    const isBuiltIn = BUILTIN_ROLES.has(String(r.name || '').toLowerCase());
+    return `
+    <tr><td><strong>${esc(r.name)}</strong></td><td class="sub" style="margin:0">${esc(r.description || '')}</td><td><code>${esc((r.permissions || []).join(', '))}</code></td>
+    <td class="right">${isBuiltIn ? '<span class="pill pill-neutral">Built-in</span>' : `<button class="btn btn-sm btn-danger" onclick="deleteRole(${jsArg(r.name)})">Delete</button>`}</td></tr>`;
+  }).join('') ||
+    emptyRow(4, 'No custom roles', 'Built-in roles apply until you add one.');
   document.getElementById('sa-table').innerHTML = (Array.isArray(sas) ? sas : []).map(a => `
     <tr><td><strong>${esc(a.name)}</strong></td><td><code>${esc(a.role)}</code></td><td><code>${esc(a.token_prefix)}</code></td>
     <td><span class="status"><span class="dot ${a.revoked ? 'dot-red' : 'dot-green'}"></span>${a.revoked ? 'Revoked' : 'Active'}</span></td>
     <td class="right">${a.revoked ? '<span class="sub">—</span>' : `<button class="btn btn-sm btn-danger" onclick="revokeSA(${jsArg(a.id)})">Revoke</button>`}</td></tr>`).join('') ||
     emptyRow(5, 'No service accounts yet', 'Mint a token for CI/CD or automation.');
   const pbs = Array.isArray(prebuilds) ? prebuilds : [];
-  document.getElementById('prebuilds-list').innerHTML = `<table><thead><tr><th>Template</th><th>Snapshot</th><th>Storage Class</th><th>Size</th></tr></thead><tbody>${
-    pbs.map(p => `<tr><td><strong>${esc(p.template_name)}</strong></td><td><code>${esc(p.snapshot_name)}</code></td><td><code>${esc(p.storage_class || '—')}</code></td><td>${esc(p.size || '—')}</td></tr>`).join('') ||
-    emptyRow(4, 'No warm prebuild snapshots', 'Register a PowerStore VolumeSnapshot to enable instant thin-clones.')
+  document.getElementById('prebuilds-list').innerHTML = `<table><thead><tr><th>Template</th><th>Snapshot</th><th>Storage Class</th><th>Size</th><th class="right">Action</th></tr></thead><tbody>${
+    pbs.map(p => `<tr><td><strong>${esc(p.template_name)}</strong></td><td><code>${esc(p.snapshot_name)}</code>${p.snapshot_content_handle ? `<div class="meta"><code>${esc(p.snapshot_content_handle)}</code></div>` : ''}</td><td><code>${esc(p.storage_class || '—')}</code></td><td>${esc(p.size || '—')}</td><td class="right"><button class="btn btn-sm btn-danger" onclick="deletePrebuild(${jsArg(p.id)})">Delete</button></td></tr>`).join('') ||
+    emptyRow(5, 'No warm prebuild snapshots', 'Register a PowerStore VolumeSnapshot to enable instant thin-clones.')
   }</tbody></table>`;
 }
 
@@ -1836,6 +1923,7 @@ async function submitGroupModal() {
     has_templates: true,
     replace_members: true,
     members: Array.from(groupModalMembersMap.values()),
+    delete_quota: !quotaOn,
     quota: quotaOn ? {
       max_workspaces: Number(document.getElementById('gm-q-ws').value) || 5,
       max_cpu: Number(document.getElementById('gm-q-cpu').value) || 16,
@@ -1850,6 +1938,12 @@ async function submitGroupModal() {
     return setMsg('gm-msg', await r.text(), false);
   }
   const saved = await r.json();
+  if (!quotaOn) {
+    const targets = new Set([saved.id, saved.name, editId, name].map(v => String(v || '').trim()).filter(Boolean));
+    for (const grp of targets) {
+      await fetch('/api/lifecycle/v1/quotas?group=' + encodeURIComponent(grp), { method: 'DELETE' }).catch(() => {});
+    }
+  }
   selectedGroupId = saved.id || editId || name.toLowerCase().replace(/\s+/g, '-');
   closeGroupModal();
   await refreshAll();
@@ -2030,8 +2124,39 @@ async function createRole() {
   await fetch('/api/lifecycle/v1/roles', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, description: 'Custom admin role', permissions: perms }) });
   await refreshAll();
 }
+async function deleteRole(name) {
+  if (!name || BUILTIN_ROLES.has(String(name).toLowerCase())) return;
+  await fetch('/api/lifecycle/v1/roles?name=' + encodeURIComponent(name), { method: 'DELETE' });
+  await refreshAll();
+}
 async function registerPrebuild() {
-  await fetch('/api/lifecycle/v1/prebuilds', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ template_name: document.getElementById('pb-tpl').value, snapshot_name: document.getElementById('pb-snap').value, storage_class: 'powerstore-ext4', snapshot_class: 'powerstore-snapclass', size: '30Gi' }) });
+  const handle = (document.getElementById('pb-handle')?.value || '').trim();
+  const payload = {
+    template_name: document.getElementById('pb-tpl').value.trim(),
+    snapshot_name: document.getElementById('pb-snap').value.trim(),
+    storage_class: (document.getElementById('ds-sc')?.value || '').trim() || 'powerstore-ext4',
+    snapshot_class: (document.getElementById('ds-snap')?.value || '').trim() || 'powerstore-snapclass',
+    size: '30Gi'
+  };
+  if (handle) payload.snapshot_content_handle = handle;
+  await fetch('/api/lifecycle/v1/prebuilds', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  if (document.getElementById('pb-handle')) document.getElementById('pb-handle').value = '';
+  await refreshAll();
+}
+async function deletePrebuild(id) {
+  if (!id) return;
+  await fetch('/api/lifecycle/v1/prebuilds?id=' + encodeURIComponent(id), { method: 'DELETE' });
+  await refreshAll();
+}
+async function deleteTemplate(name) {
+  if (!name) return;
+  const r = await fetch('/api/lifecycle/v1/templates?name=' + encodeURIComponent(name), { method: 'DELETE' });
+  setMsg('tpl-msg', r.ok ? `Deleted template "${name}".` : await r.text(), r.ok);
+  await refreshAll();
+}
+async function deleteGroupQuota(group) {
+  if (!group) return;
+  await fetch('/api/lifecycle/v1/quotas?group=' + encodeURIComponent(group), { method: 'DELETE' });
   await refreshAll();
 }
 async function revokeSA(id) {
@@ -2271,7 +2396,20 @@ async function saveQuota() {
 
 async function testNotify() {
   const r = await fetch('/api/lifecycle/v1/notifications/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Console Test', message: 'Triggered from Eclipse Che Enterprise Console' }) });
-  setMsg('notify-msg', r.ok ? 'Notification delivered via che-lifecycle-controller (/v1/notifications/test).' : 'Notification failed', r.ok);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || d.error) {
+    setMsg('notify-msg', d.error ? `Notification failed: ${d.error}` : `Notification failed (HTTP ${r.status})`, false);
+    return;
+  }
+  if (d.delivered === false || d.mode === 'dry_run') {
+    const el = document.getElementById('notify-msg');
+    if (el) {
+      el.style.color = '#fbbf24';
+      el.textContent = d.message || 'No NOTIFY_WEBHOOK_URL configured (dry-run audit only)';
+    }
+    return;
+  }
+  setMsg('notify-msg', d.message || 'Notification delivered via che-lifecycle-controller (/v1/notifications/test).', true);
 }
 
 function openShareModal(wsName) {
@@ -2289,13 +2427,18 @@ async function submitShare() {
   const ws = wsIndex.get(wsName) || {};
   const body = {
     id: document.getElementById('s-id').value, workspace: wsName, namespace: ws.namespace || 'local-che', owner_upn: ws.owner || currentUser.email || 'user@localhost',
-    target_ip: '127.0.0.1', target_port: Number(document.getElementById('s-port').value),
+    target_ip: '127.0.0.1', target_port: Number(document.getElementById('s-port').value) || 13100,
     visibility: document.getElementById('s-vis').value,
     allowed_entra_groups: document.getElementById('s-groups').value.split(',').map(s => s.trim()).filter(Boolean)
   };
   const r = await fetch('/api/lifecycle/v1/shares', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  if (r.ok) { setMsg('share-msg', `Share "${body.id}" live at /share/${body.id}/`, true); await refreshAll(); }
-  else setMsg('share-msg', await r.text(), false);
+  if (r.ok) {
+    setMsg('share-msg', `Share "${body.id}" live at /share/${body.id}/`, true);
+    closeShareModal();
+    await refreshAll();
+  } else {
+    setMsg('share-msg', await r.text(), false);
+  }
 }
 
 function openCreateWS() { document.getElementById('create-ws-modal').classList.add('open'); setMsg('cws-msg', ''); }
@@ -2309,6 +2452,7 @@ async function submitCreateWS() {
   const r = await fetch('/api/lifecycle/v1/ws', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (r.ok) {
     setMsg('cws-msg', `Workspace "${body.name}" provisioned — SSH relay ready (che.${body.name})`, true);
+    closeCreateWS();
     await refreshAll();
   } else {
     setMsg('cws-msg', await r.text(), false);
@@ -2323,19 +2467,48 @@ async function deleteWS(name) {
   await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}`, { method: 'DELETE' });
   await refreshAll();
 }
+function formatBuildLogEntry(e) {
+  return `${e.timestamp} [${e.stage}/${e.level}] ${e.message}`;
+}
 async function openLogsFor(ws) {
+  if (buildLogStream) { try { buildLogStream.close(); } catch {} buildLogStream = null; }
   document.getElementById('log-ws').textContent = ws;
   document.getElementById('log-src').textContent = '/v1/builds/logs?workspace=' + ws;
-  document.getElementById('logs-pre').textContent = 'Loading…';
+  const preEl = document.getElementById('logs-pre');
+  preEl.textContent = 'Loading…';
   document.getElementById('log-drawer').classList.add('open');
+  const seenSeq = new Set();
+  const lines = [];
   const logs = await getJSON('/api/lifecycle/v1/builds/logs?workspace=' + encodeURIComponent(ws), []);
-  document.getElementById('logs-pre').textContent = (Array.isArray(logs) ? logs : []).map(e => `${e.timestamp} [${e.stage}/${e.level}] ${e.message}`).join('\n') || 'No build logs yet.';
+  for (const e of (Array.isArray(logs) ? logs : [])) {
+    if (e && e.seq) seenSeq.add(e.seq);
+    if (e) lines.push(formatBuildLogEntry(e));
+  }
+  preEl.textContent = lines.join('\n') || 'No build logs yet.';
+  if (typeof EventSource !== 'undefined' && document.getElementById('log-drawer').classList.contains('open')) {
+    try {
+      const es = new EventSource('/api/lifecycle/v1/builds/stream?workspace=' + encodeURIComponent(ws));
+      es.onmessage = ev => {
+        try {
+          const e = JSON.parse(ev.data);
+          if (!e || (e.seq && seenSeq.has(e.seq))) return;
+          if (e.seq) seenSeq.add(e.seq);
+          lines.push(formatBuildLogEntry(e));
+          preEl.textContent = lines.join('\n');
+        } catch {}
+      };
+      buildLogStream = es;
+    } catch {}
+  }
 }
 async function openLogs() { return openLogsFor('local-dev'); }
-function closeLogs() { document.getElementById('log-drawer').classList.remove('open'); }
+function closeLogs() {
+  if (buildLogStream) { try { buildLogStream.close(); } catch {} buildLogStream = null; }
+  document.getElementById('log-drawer').classList.remove('open');
+}
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { closeCreateWS(); closeShareModal(); closeLogs(); }
+  if (e.key === 'Escape') { closeCreateWS(); closeShareModal(); closeLogs(); closeGroupModal(); closeUserModal(); }
 });
 window.addEventListener('hashchange', () => showTab((location.hash || '').replace(/^#\/?/, '')));
 

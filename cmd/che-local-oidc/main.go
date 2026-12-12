@@ -16,6 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -27,31 +29,56 @@ import (
 	"time"
 )
 
+type oidcConfig struct {
+	Addr             string
+	AllowNonLoopback bool
+	TokenSecret      string
+	Issuer           string
+	Audience         string
+	LocalUser        string
+	Groups           string
+}
+
 func main() {
-	var (
-		addr             = flag.String("addr", "127.0.0.1:18080", "HTTP listen address (must be loopback unless --allow-non-loopback)")
-		allowNonLoopback = flag.Bool("allow-non-loopback", false, "Explicitly permit binding che-local-oidc outside 127.0.0.0/8 or ::1")
-		tokenSecret      = flag.String("token-secret", os.Getenv("CHE_LOCAL_OIDC_TOKEN_SECRET"), "Optional bearer secret required on /token when non-empty")
-		issuer           = flag.String("issuer", "http://127.0.0.1:18080/local-tenant/v2.0", "OIDC issuer URL")
-		audience         = flag.String("audience", "che-local-client", "OIDC audience / client ID")
-		localUser        = flag.String("user", defaultLocalUser(), "Default local user UPN")
-		groups           = flag.String("groups", "local-devs,local-copilot", "Comma-separated default local group OIDs")
-	)
-	flag.Parse()
-
-	if !*allowNonLoopback && !isLoopbackListenAddr(*addr) {
-		log.Fatalf("che-local-oidc: refusing to bind non-loopback address %q without --allow-non-loopback", *addr)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], nil); err != nil {
+		log.Fatalf("che-local-oidc: %v", err)
 	}
+}
 
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		log.Fatalf("generate RSA key: %v", err)
+func parseConfig(args []string) (oidcConfig, error) {
+	fs := flag.NewFlagSet("che-local-oidc", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var cfg oidcConfig
+	fs.StringVar(&cfg.Addr, "addr", "127.0.0.1:18080", "HTTP listen address (must be loopback unless --allow-non-loopback)")
+	fs.BoolVar(&cfg.AllowNonLoopback, "allow-non-loopback", false, "Explicitly permit binding che-local-oidc outside 127.0.0.0/8 or ::1")
+	fs.StringVar(&cfg.TokenSecret, "token-secret", os.Getenv("CHE_LOCAL_OIDC_TOKEN_SECRET"), "Optional bearer secret required on /token when non-empty")
+	fs.StringVar(&cfg.Issuer, "issuer", "http://127.0.0.1:18080/local-tenant/v2.0", "OIDC issuer URL")
+	fs.StringVar(&cfg.Audience, "audience", "che-local-client", "OIDC audience / client ID")
+	fs.StringVar(&cfg.LocalUser, "user", defaultLocalUser(), "Default local user UPN")
+	fs.StringVar(&cfg.Groups, "groups", "local-devs,local-copilot", "Comma-separated default local group OIDs")
+
+	if err := fs.Parse(args); err != nil {
+		return oidcConfig{}, err
+	}
+	return cfg, nil
+}
+
+func buildHandler(cfg oidcConfig, priv *rsa.PrivateKey) (http.Handler, error) {
+	if priv == nil {
+		var err error
+		priv, err = rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			return nil, fmt.Errorf("generate RSA key: %w", err)
+		}
 	}
 	const kid = "local-dev-rsa-1"
 
 	nB64 := base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes())
 	eB64 := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.PublicKey.E)).Bytes())
-	expectedSecret := strings.TrimSpace(*tokenSecret)
+	expectedSecret := strings.TrimSpace(cfg.TokenSecret)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -81,11 +108,11 @@ func main() {
 		}
 		u := strings.TrimSpace(r.URL.Query().Get("user"))
 		if u == "" {
-			u = *localUser
+			u = cfg.LocalUser
 		}
 		gRaw := strings.TrimSpace(r.URL.Query().Get("groups"))
 		if gRaw == "" {
-			gRaw = *groups
+			gRaw = cfg.Groups
 		}
 		var gList []string
 		for _, g := range strings.Split(gRaw, ",") {
@@ -97,8 +124,8 @@ func main() {
 		hdr, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": kid})
 		now := time.Now().UTC()
 		claimMap := map[string]any{
-			"iss":                *issuer,
-			"aud":                *audience,
+			"iss":                cfg.Issuer,
+			"aud":                cfg.Audience,
 			"sub":                "local-" + u,
 			"oid":                "local-" + u,
 			"preferred_username": u,
@@ -127,9 +154,35 @@ func main() {
 		})
 	})
 
+	return mux, nil
+}
+
+func run(ctx context.Context, args []string, ready chan<- string) error {
+	cfg, err := parseConfig(args)
+	if err != nil {
+		return err
+	}
+	return runServer(ctx, cfg, ready)
+}
+
+func runServer(ctx context.Context, cfg oidcConfig, ready chan<- string) error {
+	if !cfg.AllowNonLoopback && !isLoopbackListenAddr(cfg.Addr) {
+		return fmt.Errorf("refusing to bind non-loopback address %q without --allow-non-loopback", cfg.Addr)
+	}
+
+	handler, err := buildHandler(cfg, nil)
+	if err != nil {
+		return err
+	}
+
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.Addr, err)
+	}
+
 	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           mux,
+		Addr:              ln.Addr().String(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -137,19 +190,25 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("che-local-oidc listening on %s (issuer=%s user=%s)", *addr, *issuer, *localUser)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("listen: %v", err)
+	if ready != nil {
+		ready <- ln.Addr().String()
 	}
+
+	log.Printf("che-local-oidc listening on %s (issuer=%s user=%s)", ln.Addr().String(), cfg.Issuer, cfg.LocalUser)
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve: %w", err)
+	}
+	<-done
+	return nil
 }
 
 func isLoopbackListenAddr(addr string) bool {

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: EPL-2.0
 #
 # Automated 8-Check Live Security, HA PostgreSQL & RWO PVC Verifier for:
-#   terraform/aws-private-vpn-lab (Eclipse Che Enterprise Extensions v2.0.1)
+#   terraform/aws-private-vpn-lab (Eclipse Che Enterprise Extensions v2.0.2)
 #
 # Checks verified over the AWS Client VPN Mutual-TLS tunnel:
-#   [1/8] Console /healthz (version == "v2.0.1" + CSP, X-Frame-Options, nosniff headers)
+#   [1/8] Console /healthz (version == "v2.0.2" + CSP, X-Frame-Options, nosniff headers)
 #   [2/8] Untrusted X-Forwarded-Email spoofing rejection (HTTP 401)
 #   [3/8] Cross-site CSRF (Sec-Fetch-Site: cross-site) rejection (HTTP 403)
 #   [4/8] Direct internal control-plane port :18090 closed over VPC/VPN
@@ -158,8 +158,10 @@ fail() {
   printf '  [FAIL] %s\n' "$*" >&2
 }
 
+EXPECTED_VERSION="${CHE_EXPECTED_VERSION:-v2.0.2}"
+
 echo "==============================================================================="
-echo " Verifying Eclipse Che Enterprise AWS Private VPN + MicroK8s Lab (v2.0.1)"
+echo " Verifying Eclipse Che Enterprise AWS Private VPN + MicroK8s Lab (${EXPECTED_VERSION})"
 echo " Console:   ${CONSOLE_URL}"
 echo " SSH Relay: ${SSH_RELAY_URL}"
 echo "==============================================================================="
@@ -179,7 +181,7 @@ while true; do
 done
 
 # ---------------------------------------------------------------------------
-# [1/8] Console /healthz (v2.0.1 + CSP / X-Frame-Options / nosniff headers)
+# [1/8] Console /healthz (${EXPECTED_VERSION} + CSP / X-Frame-Options / nosniff headers)
 # ---------------------------------------------------------------------------
 echo "[1/8] Checking Console /healthz version & browser hardening headers..."
 HDR_1="${WORK_TMP}/h1.txt"
@@ -195,7 +197,7 @@ grep -qi '^content-security-policy:.*default-src' "${HDR_1}" && HAS_CSP=1 || tru
 grep -qi '^x-frame-options:.*SAMEORIGIN' "${HDR_1}" && HAS_XFO=1 || true
 grep -qi '^x-content-type-options:.*nosniff' "${HDR_1}" && HAS_NOSNIFF=1 || true
 
-if [ "${CODE_1}" = "200" ] && [ "${STATUS_1}" = "ok" ] && [ "${VER_1}" = "v2.0.1" ] && \
+if [ "${CODE_1}" = "200" ] && [ "${STATUS_1}" = "ok" ] && [ "${VER_1}" = "${EXPECTED_VERSION}" ] && \
    [ "${HAS_CSP}" -eq 1 ] && [ "${HAS_XFO}" -eq 1 ] && [ "${HAS_NOSNIFF}" -eq 1 ]; then
   pass "Console /healthz HTTP 200 (version=${VER_1}, CSP + X-Frame-Options=SAMEORIGIN + nosniff verified)"
 else

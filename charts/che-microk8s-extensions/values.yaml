@@ -4,7 +4,7 @@ templatesNamespace: che-templates
 
 image:
   registry: ghcr.io/elazzi
-  tag: "v2.0.1"
+  tag: "v2.0.2"
   pullPolicy: IfNotPresent
 
 entraID:

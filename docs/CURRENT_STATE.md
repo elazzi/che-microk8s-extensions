@@ -1,16 +1,16 @@
 <!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Current-State Contract — Eclipse Che Enterprise Extensions (`v2.0.1`)
+# Current-State Contract — Eclipse Che Enterprise Extensions (`v2.0.2`)
 
-**Baseline:** `v2.0.1` (`main`), reviewed `2026-12-12`.  
+**Baseline:** `v2.0.2` (`main`), reviewed `2026-12-12`.  
 **License:** 100% clean-room `EPL-2.0` (zero AGPL code copied from external AGPL repositories).  
-**Automated Gate:** `GOPROXY=off make check` — `29/29` Go packages PASS under `-race` (`0` OSV CVEs on `go 1.26.12` + `x/crypto v0.59.0`, including `pkg/netguard`, `pkg/store` PostgreSQL/SSE HA, and `pkg/scalebench` 300-concurrent-developer × 50M-LOC scale benchmark), `28` YAML/JSON files (`79` documents) PASS `scripts/validate-manifests.py`, and `terraform/aws-private-vpn-lab/` PASSES `tofu fmt -check && tofu validate` + `8/8` live checks (`scripts/verify-lab.sh`).
+**Automated Gate:** `GOPROXY=off make check` & `make coverage-gate` — all `37` Go packages (`10` `cmd/*` + `27` `pkg/*`, `>= 85.0%` direct statement coverage, `0` data races, `0` OSV CVEs on `go 1.26.12` + `x/crypto v0.59.0`, including `pkg/netguard`, `pkg/store` PostgreSQL/SSE HA across all 16 control-plane domains, and `pkg/scalebench` 300-concurrent-developer × 50M-LOC scale benchmark), `28` YAML/JSON files (`79` documents) PASS `scripts/validate-manifests.py`, and `terraform/aws-private-vpn-lab/` PASSES `tofu fmt -check && tofu validate` + `8/8` live checks (`scripts/verify-lab.sh`) + `6/6` multi-replica Chrome CDP HA regression (`e2e/cdp_ha_regression.mjs`).
 
-This one-page contract separates capabilities **verified live in code and on Ubuntu 24.04 + MicroK8s (AWS `eu-west-1` Private VPC + Mutual-TLS Client VPN lab)** from **open physical hardware and corporate owner gates** that require customer infrastructure to complete final site acceptance.
+This one-page contract separates capabilities **verified live in code and on Ubuntu 24.04 + MicroK8s (AWS `eu-west-1` Private VPC + Mutual-TLS Client VPN multi-replica HA lab)** from **open physical hardware and corporate owner gates** that require customer infrastructure to complete final site acceptance.
 
 ---
 
-## 1. Accepted & Live-Verified Capabilities (`v2.0.1`)
+## 1. Accepted & Live-Verified Capabilities (`v2.0.2`)
 
 | Domain | Accepted Scope | Verification Basis |
 | :--- | :--- | :--- |

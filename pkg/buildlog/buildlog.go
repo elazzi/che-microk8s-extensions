@@ -37,6 +37,22 @@ type Entry struct {
 // WorkspaceAuthorizer checks whether callerUPN (with callerRole) is allowed to inspect workspace logs.
 type WorkspaceAuthorizer func(workspace, callerUPN, callerRole string) bool
 
+// KeyValuePersister abstracts pluggable HA state persistence (FileStore or PostgresStore).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
+
+type buildLogSnapshot struct {
+	Seq  uint64             `json:"seq"`
+	Logs map[string][]Entry `json:"logs"`
+}
+
 // Store retains bounded per-workspace build log history and fans out live SSE events.
 type Store struct {
 	mu         sync.RWMutex
@@ -47,7 +63,18 @@ type Store struct {
 	totalSubs  int
 	clock      func() time.Time
 	stateFile  string
+	persister  KeyValuePersister
+	lastRev    uint64
+	lastSync   time.Time
+	onChange   func()
 	authorizer WorkspaceAuthorizer
+}
+
+// SetOnChange registers an optional callback invoked after build log mutations.
+func (s *Store) SetOnChange(fn func()) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
 }
 
 // SetAuthorizer configures workspace-level access checks on GET /v1/builds/logs and /v1/builds/stream.
@@ -57,11 +84,87 @@ func (s *Store) SetAuthorizer(fn WorkspaceAuthorizer) {
 	s.mu.Unlock()
 }
 
+func (s *Store) applySnapshotLocked(snap buildLogSnapshot) {
+	if snap.Logs != nil {
+		s.logs = snap.Logs
+	} else {
+		s.logs = make(map[string][]Entry)
+	}
+	if snap.Seq > s.seq {
+		s.seq = snap.Seq
+	}
+	for _, entries := range s.logs {
+		for _, e := range entries {
+			if e.Seq > s.seq {
+				s.seq = e.Seq
+			}
+		}
+	}
+}
+
+// SetPersister attaches an HA Store (e.g. PostgresStore) using key "buildlogs".
+func (s *Store) SetPersister(p KeyValuePersister) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.persister = p
+	s.lastRev = 0
+	s.lastSync = time.Time{}
+	if p == nil {
+		return nil
+	}
+	var snap buildLogSnapshot
+	if vp, isVP := p.(versionedKeyValuePersister); isVP {
+		rev, ok, err := vp.LoadVersionedJSON("buildlogs", &snap)
+		if err != nil {
+			return err
+		}
+		if ok {
+			s.applySnapshotLocked(snap)
+			s.lastRev = rev
+			s.lastSync = time.Now()
+			return nil
+		}
+	} else {
+		ok, err := p.LoadJSON("buildlogs", &snap)
+		if err != nil {
+			return err
+		}
+		if ok {
+			s.applySnapshotLocked(snap)
+			s.lastSync = time.Now()
+			return nil
+		}
+	}
+	if len(s.logs) > 0 {
+		_ = p.SaveJSON("buildlogs", buildLogSnapshot{Seq: s.seq, Logs: s.logs})
+		if vp, isVP := p.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("buildlogs"); err == nil && found {
+				s.lastRev = rev
+				s.lastSync = time.Now()
+			}
+		}
+	}
+	return nil
+}
+
 // SetStateFile loads persisted build logs and writes future Append calls atomically to disk.
+// When an HA Persister is attached and already holds "buildlogs", PostgreSQL remains authoritative.
 func (s *Store) SetStateFile(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stateFile = strings.TrimSpace(path)
+	if s.persister != nil {
+		if vp, isVP := s.persister.(versionedKeyValuePersister); isVP {
+			if _, found, err := vp.PeekRevision("buildlogs"); err == nil && found {
+				return nil
+			}
+		} else {
+			var existing buildLogSnapshot
+			if ok, err := s.persister.LoadJSON("buildlogs", &existing); err == nil && ok {
+				return nil
+			}
+		}
+	}
 	if s.stateFile == "" {
 		return nil
 	}
@@ -72,33 +175,44 @@ func (s *Store) SetStateFile(path string) error {
 		}
 		return err
 	}
-	var snap struct {
-		Seq  uint64             `json:"seq"`
-		Logs map[string][]Entry `json:"logs"`
-	}
+	var snap buildLogSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return err
 	}
-	if snap.Logs != nil {
-		s.logs = snap.Logs
-	}
-	if snap.Seq > s.seq {
-		s.seq = snap.Seq
+	s.applySnapshotLocked(snap)
+	if s.persister != nil {
+		_ = s.persister.SaveJSON("buildlogs", buildLogSnapshot{Seq: s.seq, Logs: s.logs})
+		if vp, isVP := s.persister.(versionedKeyValuePersister); isVP {
+			if rev, found, err := vp.PeekRevision("buildlogs"); err == nil && found {
+				s.lastRev = rev
+				s.lastSync = time.Now()
+			}
+		}
 	}
 	return nil
 }
 
 func (s *Store) persistLocked() {
+	snapshot := buildLogSnapshot{Seq: s.seq, Logs: s.logs}
+	if s.persister != nil {
+		_ = s.persister.SaveJSON("buildlogs", snapshot)
+		if vp, ok := s.persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.PeekRevision("buildlogs"); err == nil && found {
+				s.lastRev = rev
+				s.lastSync = time.Now()
+			}
+		}
+	}
+	if s.onChange != nil {
+		go s.onChange()
+	}
 	if s.stateFile == "" {
 		return
 	}
 	if dir := filepath.Dir(s.stateFile); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o700)
 	}
-	raw, err := json.Marshal(struct {
-		Seq  uint64             `json:"seq"`
-		Logs map[string][]Entry `json:"logs"`
-	}{Seq: s.seq, Logs: s.logs})
+	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		return
 	}
@@ -106,6 +220,45 @@ func (s *Store) persistLocked() {
 	if os.WriteFile(tmp, raw, 0o600) == nil {
 		_ = os.Rename(tmp, s.stateFile)
 	}
+}
+
+func (s *Store) syncFromPersister(force bool) {
+	s.mu.RLock()
+	p := s.persister
+	lastRev := s.lastRev
+	recent := !force && !s.lastSync.IsZero() && time.Since(s.lastSync) < 120*time.Millisecond
+	s.mu.RUnlock()
+	if p == nil || recent {
+		return
+	}
+	vp, ok := p.(versionedKeyValuePersister)
+	if !ok {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.lastSync = time.Now()
+		var snap buildLogSnapshot
+		if okLoad, err := p.LoadJSON("buildlogs", &snap); err == nil && okLoad {
+			s.applySnapshotLocked(snap)
+		}
+		return
+	}
+	rev, found, err := vp.PeekRevision("buildlogs")
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastSync = time.Now()
+	if !found || (rev == s.lastRev && rev == lastRev) {
+		return
+	}
+	var snap buildLogSnapshot
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON("buildlogs", &snap)
+	if lerr != nil || !okLoad {
+		return
+	}
+	s.applySnapshotLocked(snap)
+	s.lastRev = loadedRev
 }
 
 // NewStore creates a Store retaining up to maxLines per workspace (default 500).
@@ -126,6 +279,7 @@ func NewStore(maxLines int, clock func() time.Time) *Store {
 
 // Append records a log line for e.Workspace and broadcasts it to active SSE subscribers.
 func (s *Store) Append(e Entry) (Entry, error) {
+	s.syncFromPersister(true)
 	e.Workspace = strings.TrimSpace(e.Workspace)
 	if e.Workspace == "" || strings.TrimSpace(e.Message) == "" {
 		return Entry{}, fmt.Errorf("workspace and message are required")
@@ -161,6 +315,7 @@ func (s *Store) Append(e Entry) (Entry, error) {
 
 // List returns recorded log lines for workspace (optionally filtered to seq > sinceSeq).
 func (s *Store) List(workspace string, sinceSeq uint64) []Entry {
+	s.syncFromPersister(false)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	src := s.logs[strings.TrimSpace(workspace)]
@@ -309,12 +464,16 @@ func (s *Store) HTTPHandler() http.Handler {
 		w.Header().Set("Connection", "keep-alive")
 
 		var lastSeq uint64
+		s.syncFromPersister(true)
 		for _, hist := range s.List(ws, 0) {
 			raw, _ := json.Marshal(hist)
 			fmt.Fprintf(w, "id: %d\ndata: %s\n\n", hist.Seq, raw)
 			lastSeq = hist.Seq
 		}
 		flusher.Flush()
+
+		haTicker := time.NewTicker(250 * time.Millisecond)
+		defer haTicker.Stop()
 
 		for {
 			select {
@@ -329,7 +488,19 @@ func (s *Store) HTTPHandler() http.Handler {
 				}
 				raw, _ := json.Marshal(entry)
 				fmt.Fprintf(w, "id: %d\ndata: %s\n\n", entry.Seq, raw)
+				lastSeq = entry.Seq
 				flusher.Flush()
+			case <-haTicker.C:
+				s.syncFromPersister(false)
+				for _, entry := range s.List(ws, lastSeq) {
+					if entry.Seq <= lastSeq {
+						continue
+					}
+					raw, _ := json.Marshal(entry)
+					fmt.Fprintf(w, "id: %d\ndata: %s\n\n", entry.Seq, raw)
+					lastSeq = entry.Seq
+					flusher.Flush()
+				}
 			}
 		}
 	})

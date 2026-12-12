@@ -5,12 +5,14 @@ package audit
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -205,5 +207,180 @@ func TestLoggerHTTPHandlersAndRemoteForward(t *testing.T) {
 	sinkLogger.HTTPHandler().ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for missing action, got %d", badRec.Code)
+	}
+}
+
+type mockAuditBackingStore struct {
+	mu      sync.Mutex
+	rows    [][]byte
+	failApp bool
+	failQry bool
+}
+
+func (m *mockAuditBackingStore) AppendAudit(_, _, _, _, _ string, rawJSON []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failApp {
+		return fmt.Errorf("mock append error")
+	}
+	m.rows = append(m.rows, append([]byte(nil), rawJSON...))
+	return nil
+}
+
+func (m *mockAuditBackingStore) QueryAudit(_ context.Context, limit int) ([]json.RawMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failQry {
+		return nil, fmt.Errorf("mock query error")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	out := make([]json.RawMessage, 0, limit)
+	for i := len(m.rows) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, json.RawMessage(append([]byte(nil), m.rows[i]...)))
+	}
+	return out, nil
+}
+
+func TestLogger_StartupRehydrationAuditStoreSyncAndHTTPBounds(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "nested", "audit.jsonl")
+
+	// Seed JSONL file with 4 valid events plus blank/malformed lines, then open with RingCapacity=3
+	seedLines := []string{
+		"",
+		"not-json",
+		`{"timestamp":"2026-12-12T01:00:00Z","action":"auth.login.success","actor":"u1@corp","outcome":"allowed"}`,
+		`{"timestamp":"2026-12-12T02:00:00Z","action":"auth.login.success","actor":"u2@corp","outcome":"allowed"}`,
+		`{"timestamp":"2026-12-12T03:00:00Z","action":"workspace.created","actor":"u3@corp","workspace":"ws-3","outcome":"allowed"}`,
+		`{"timestamp":"2026-12-12T04:00:00Z","action":"ssh.session.opened","actor":"u4@corp","workspace":"ws-4","namespace":"u4-che","outcome":"allowed"}`,
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(logPath, []byte(strings.Join(seedLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatalf("write seed audit.jsonl: %v", err)
+	}
+
+	rep1, err := NewLogger(Config{FilePath: logPath, RingCapacity: 3, InternalAPIToken: "tok-secret"})
+	if err != nil {
+		t.Fatalf("NewLogger rep1: %v", err)
+	}
+	defer rep1.Close()
+
+	// Verify startup rehydration kept tail 3 events [u2, u3, u4] in chronological order
+	rehydrated := rep1.Recent(0, Filter{})
+	if len(rehydrated) != 3 || rehydrated[0].Actor != "u2@corp" || rehydrated[2].Actor != "u4@corp" {
+		t.Fatalf("expected rehydrated tail [u2, u3, u4], got %+v", rehydrated)
+	}
+
+	// Attach shared HA AuditBackingStore to rep1 (backfills rehydrated events) and rep2 (empty local ring)
+	sharedStore := &mockAuditBackingStore{}
+	rep1.SetAuditStore(sharedStore)
+
+	rep2, err := NewLogger(Config{RingCapacity: 16})
+	if err != nil {
+		t.Fatalf("NewLogger rep2: %v", err)
+	}
+	defer rep2.Close()
+	rep2.SetAuditStore(sharedStore)
+
+	// POST an auth audit event to rep1 via HTTPHandler with X-Forwarded-For
+	postReq := httptest.NewRequest(http.MethodPost, "/v1/audit", bytes.NewBufferString(`{"action":"auth.login.failed","actor":"mallory@corp","outcome":"denied"}`))
+	postReq.Header.Set("X-Forwarded-For", "10.50.10.22, 127.0.0.1")
+	postRec := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted on POST /v1/audit, got %d: %s", postRec.Code, postRec.Body.String())
+	}
+
+	// Query from rep2 (simulating load-balanced GET /v1/audit on sibling replica!)
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/audit?limit=2", nil)
+	getRec := httptest.NewRecorder()
+	rep2.HTTPHandler().ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on rep2 GET /v1/audit, got %d", getRec.Code)
+	}
+	var respDoc struct {
+		Count  int     `json:"count"`
+		Events []Event `json:"events"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &respDoc); err != nil {
+		t.Fatalf("decode rep2 audit response: %v", err)
+	}
+	if respDoc.Count != 2 || respDoc.Events[0].Actor != "u4@corp" || respDoc.Events[1].Actor != "mallory@corp" || respDoc.Events[1].SourceIP != "10.50.10.22" {
+		t.Fatalf("unexpected cross-replica audit events: %+v", respDoc)
+	}
+
+	// Filter query across namespace & workspace via sharedStore
+	nsFiltered := rep2.Recent(5, Filter{Namespace: "u4-che", Workspace: "ws-4"})
+	if len(nsFiltered) != 1 || nsFiltered[0].Actor != "u4@corp" {
+		t.Fatalf("unexpected namespace filter result: %+v", nsFiltered)
+	}
+
+	// Fallback to local ring when sharedStore.QueryAudit errors
+	sharedStore.mu.Lock()
+	sharedStore.failQry = true
+	sharedStore.mu.Unlock()
+	fallbackEvts := rep1.Recent(2, Filter{})
+	if len(fallbackEvts) != 2 || fallbackEvts[1].Actor != "mallory@corp" {
+		t.Fatalf("expected fallback to local ring on store query error, got %+v", fallbackEvts)
+	}
+
+	// AppendAudit error propagates from Record
+	sharedStore.mu.Lock()
+	sharedStore.failApp = true
+	sharedStore.mu.Unlock()
+	if err := rep2.Record(Event{Action: "test.fail"}); err == nil {
+		t.Fatal("expected Record error when backing store AppendAudit fails")
+	}
+
+	// HTTP edge cases: >256KiB 413, invalid JSON 400, invalid limit 400, 405 method not allowed, IPv6 RemoteAddr
+	huge := bytes.Repeat([]byte("a"), DefaultMaxBodyBytes+1024)
+	hugeReq := httptest.NewRequest(http.MethodPost, "/v1/audit", bytes.NewReader(huge))
+	hugeRec := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(hugeRec, hugeReq)
+	if hugeRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >256KiB body, got %d", hugeRec.Code)
+	}
+
+	badJSONRec := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(badJSONRec, httptest.NewRequest(http.MethodPost, "/v1/audit", bytes.NewBufferString("{bad")))
+	if badJSONRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid JSON, got %d", badJSONRec.Code)
+	}
+
+	badLimRec := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(badLimRec, httptest.NewRequest(http.MethodGet, "/v1/audit?limit=-1", nil))
+	if badLimRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative limit, got %d", badLimRec.Code)
+	}
+
+	putRec := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "/v1/audit", nil))
+	if putRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for PUT /v1/audit, got %d", putRec.Code)
+	}
+
+	rep1.SetAuditStore(nil)
+	ipv6Req := httptest.NewRequest(http.MethodPost, "/v1/audit", bytes.NewBufferString(`{"action":"ssh.connect"}`))
+	ipv6Req.RemoteAddr = "[::1]:54321"
+	ipv6Rec := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(ipv6Rec, ipv6Req)
+	if ipv6Rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for IPv6 request, got %d", ipv6Rec.Code)
+	}
+
+	// Empty action error and closed logger error
+	if err := rep1.Record(Event{Action: "   "}); err == nil {
+		t.Fatal("expected error for empty action")
+	}
+	_ = rep1.Close()
+	_ = rep1.Close() // idempotent second close
+	if err := rep1.Record(Event{Action: "after.close"}); err == nil {
+		t.Fatal("expected error recording to closed logger")
 	}
 }

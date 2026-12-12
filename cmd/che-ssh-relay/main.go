@@ -4,7 +4,8 @@
 // HTTP 101 Upgrade SSH relay gateway for off-VPN / NAT-traversed workspace access,
 // dynamically resolving <workspace> -> <PodIP>:<SSHPort> from che-lifecycle-controller
 // (/v1/ws/<ws>) with a short-lived cache so high-bandwidth VS Code Remote-SSH traffic
-// never bottlenecks control-plane pods at 300-user scale.
+// never bottlenecks control-plane pods at 300-user scale, while reporting live
+// per-instance transport metrics and completed session records back to the control plane.
 package main
 
 import (
@@ -14,8 +15,10 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,9 +37,33 @@ type cachedEndpoint struct {
 	expiresAt time.Time
 }
 
+type relayConfig struct {
+	Addr              string
+	LifecycleURL      string
+	RelayToken        string
+	RelayTokenFile    string
+	InternalToken     string
+	InternalTokenFile string
+	InstanceID        string
+	ReportInterval    time.Duration
+	SyncInterval      time.Duration
+	DevAllowUnauth    bool
+	TLSCert           string
+	TLSKey            string
+}
+
 func envOr(k, fb string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 		return v
+	}
+	return fb
+}
+
+func envDurationOr(k string, fb time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
 	}
 	return fb
 }
@@ -55,23 +82,59 @@ func readSecretValue(rawFlag, fileFlag, fileEnv string) string {
 	return strings.TrimSpace(rawFlag)
 }
 
+func defaultRelayInstanceID(listenAddr string) string {
+	host, _ := os.Hostname()
+	host = strings.TrimSpace(host)
+	addr := strings.TrimSpace(listenAddr)
+	if host != "" && addr != "" {
+		return host + "@" + addr
+	}
+	if host != "" {
+		return host
+	}
+	if addr != "" {
+		return "che-ssh-relay@" + addr
+	}
+	return "che-ssh-relay"
+}
+
 func main() {
-	var (
-		addr                  = flag.String("addr", envOr("CHE_SSH_RELAY_ADDR", ":8092"), "HTTP listen address for stateless SSH relay gateway")
-		lifecycleURL          = flag.String("lifecycle-url", envOr("CHE_LIFECYCLE_URL", "http://127.0.0.1:8090"), "che-lifecycle-controller base URL for dynamic workspace PodIP resolution")
-		relayToken            = flag.String("relay-token", os.Getenv("CHE_SSH_RELAY_TOKEN"), "Bearer token required at /v1/ssh-relay/<ws> HTTP Upgrade edge (prefer CHE_SSH_RELAY_TOKEN or --relay-token-file)")
-		relayTokenFile        = flag.String("relay-token-file", os.Getenv("CHE_SSH_RELAY_TOKEN_FILE"), "Path to 0600 file containing CHE_SSH_RELAY_TOKEN")
-		internalTokenFile     = flag.String("internal-api-token-file", os.Getenv("CHE_INTERNAL_API_TOKEN_FILE"), "Optional path to 0600 file containing CHE_INTERNAL_API_TOKEN")
-		devAllowUnauth        = flag.Bool("dev-allow-unauthenticated", false, "Allow unauthenticated relay requests ONLY in isolated local dev tests")
-		tlsCert               = flag.String("tls-cert", os.Getenv("CHE_SSH_RELAY_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
-		tlsKey                = flag.String("tls-key", os.Getenv("CHE_SSH_RELAY_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
-	)
-	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], nil); err != nil {
+		log.Fatalf("che-ssh-relay error: %v", err)
+	}
+}
 
-	resolvedRelayToken := readSecretValue(*relayToken, *relayTokenFile, "CHE_SSH_RELAY_TOKEN_FILE")
-	internalToken := readSecretValue(os.Getenv("CHE_INTERNAL_API_TOKEN"), *internalTokenFile, "CHE_INTERNAL_API_TOKEN_FILE")
+func parseConfig(args []string) (relayConfig, error) {
+	fs := flag.NewFlagSet("che-ssh-relay", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 
-	lcBase := strings.TrimRight(strings.TrimSpace(*lifecycleURL), "/")
+	var cfg relayConfig
+	fs.StringVar(&cfg.Addr, "addr", envOr("CHE_SSH_RELAY_ADDR", ":8092"), "HTTP listen address for stateless SSH relay gateway")
+	fs.StringVar(&cfg.LifecycleURL, "lifecycle-url", envOr("CHE_LIFECYCLE_URL", "http://127.0.0.1:8090"), "che-lifecycle-controller base URL for dynamic workspace PodIP resolution and telemetry reporting")
+	fs.StringVar(&cfg.RelayToken, "relay-token", os.Getenv("CHE_SSH_RELAY_TOKEN"), "Bearer token required at /v1/ssh-relay/<ws> HTTP Upgrade edge (prefer CHE_SSH_RELAY_TOKEN or --relay-token-file)")
+	fs.StringVar(&cfg.RelayTokenFile, "relay-token-file", os.Getenv("CHE_SSH_RELAY_TOKEN_FILE"), "Path to 0600 file containing CHE_SSH_RELAY_TOKEN")
+	fs.StringVar(&cfg.InternalToken, "internal-api-token", os.Getenv("CHE_INTERNAL_API_TOKEN"), "Internal control-plane token sent as X-Che-Internal-Token to che-lifecycle-controller")
+	fs.StringVar(&cfg.InternalTokenFile, "internal-api-token-file", os.Getenv("CHE_INTERNAL_API_TOKEN_FILE"), "Optional path to 0600 file containing CHE_INTERNAL_API_TOKEN")
+	fs.StringVar(&cfg.InstanceID, "instance-id", os.Getenv("CHE_SSH_RELAY_INSTANCE_ID"), "Unique relay replica identifier reported to /v1/ssh-relay/report (defaults to hostname@addr)")
+	fs.DurationVar(&cfg.ReportInterval, "report-interval", envDurationOr("CHE_SSH_RELAY_REPORT_INTERVAL", 10*time.Second), "Telemetry reporting interval to che-lifecycle-controller")
+	fs.DurationVar(&cfg.SyncInterval, "sync-interval", envDurationOr("CHE_SSH_RELAY_SYNC_INTERVAL", 15*time.Second), "Control-plane runtime-policy hot-sync interval when --lifecycle-url is set")
+	fs.BoolVar(&cfg.DevAllowUnauth, "dev-allow-unauthenticated", false, "Allow unauthenticated relay requests ONLY in isolated local dev tests")
+	fs.StringVar(&cfg.TLSCert, "tls-cert", os.Getenv("CHE_SSH_RELAY_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
+	fs.StringVar(&cfg.TLSKey, "tls-key", os.Getenv("CHE_SSH_RELAY_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
+
+	if err := fs.Parse(args); err != nil {
+		return relayConfig{}, err
+	}
+	return cfg, nil
+}
+
+func buildHandler(cfg relayConfig) (*sshrelay.Relay, http.Handler, string, string) {
+	resolvedRelayToken := readSecretValue(cfg.RelayToken, cfg.RelayTokenFile, "CHE_SSH_RELAY_TOKEN_FILE")
+	internalToken := readSecretValue(cfg.InternalToken, cfg.InternalTokenFile, "CHE_INTERNAL_API_TOKEN_FILE")
+
+	lcBase := strings.TrimRight(strings.TrimSpace(cfg.LifecycleURL), "/")
 	httpClient := &http.Client{Timeout: 2 * time.Second}
 	var cache sync.Map
 
@@ -92,7 +155,7 @@ func main() {
 		relay.SetTokenValidator(func(candidate string) bool {
 			return subtle.ConstantTimeCompare([]byte(candidate), []byte(resolvedRelayToken)) == 1
 		})
-	} else if !*devAllowUnauth {
+	} else if !cfg.DevAllowUnauth {
 		log.Printf("WARNING: CHE_SSH_RELAY_TOKEN is empty; che-ssh-relay will fail closed (401) until configured")
 		relay.SetTokenValidator(func(string) bool { return false })
 	}
@@ -170,8 +233,40 @@ func main() {
 	})
 	mux.Handle("/", relay.HTTPHandler())
 
+	return relay, mux, lcBase, internalToken
+}
+
+func run(ctx context.Context, args []string, ready chan<- string) error {
+	cfg, err := parseConfig(args)
+	if err != nil {
+		return err
+	}
+	return runServer(ctx, cfg, ready)
+}
+
+func runServer(ctx context.Context, cfg relayConfig, ready chan<- string) error {
+	relay, mux, lcBase, internalToken := buildHandler(cfg)
+
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.Addr, err)
+	}
+
+	instanceID := strings.TrimSpace(cfg.InstanceID)
+	if instanceID == "" {
+		instanceID = defaultRelayInstanceID(ln.Addr().String())
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	if lcBase != "" {
+		relay.StartTelemetryReporter(runCtx, lcBase, internalToken, instanceID, cfg.ReportInterval)
+		startRuntimePolicySync(runCtx, lcBase, internalToken, cfg.SyncInterval, relay)
+	}
+
 	srv := &http.Server{
-		Addr:              *addr,
+		Addr:              ln.Addr().String(),
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -180,23 +275,97 @@ func main() {
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	done := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+		defer close(done)
+		<-runCtx.Done()
+		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer scancel()
 		_ = srv.Shutdown(sctx)
 	}()
 
-	log.Printf("che-ssh-relay stateless gateway listening on %s (lifecycle=%s tls=%v)", *addr, lcBase, *tlsCert != "")
-	var err error
-	if *tlsCert != "" && *tlsKey != "" {
-		err = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+	if ready != nil {
+		ready <- ln.Addr().String()
+	}
+
+	log.Printf("che-ssh-relay stateless gateway listening on %s (instance=%s lifecycle=%s tls=%v)", ln.Addr().String(), instanceID, lcBase, cfg.TLSCert != "")
+	if cfg.TLSCert != "" && cfg.TLSKey != "" {
+		err = srv.ServeTLS(ln, cfg.TLSCert, cfg.TLSKey)
 	} else {
-		err = srv.ListenAndServe()
+		err = srv.Serve(ln)
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("che-ssh-relay error: %v", err)
+		return err
 	}
+	<-done
+	return nil
+}
+
+func syncRuntimePolicyOnce(ctx context.Context, client *http.Client, lifecycleURL, internalToken string, relay *sshrelay.Relay) error {
+	base := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
+	if base == "" || relay == nil {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/v1/internal/runtime-policy", nil)
+	if err != nil {
+		return err
+	}
+	if tok := strings.TrimSpace(internalToken); tok != "" {
+		req.Header.Set("X-Che-Internal-Token", tok)
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET /v1/internal/runtime-policy returned HTTP %d", resp.StatusCode)
+	}
+	var snap struct {
+		RoutableIPv4CIDR   string `json:"routable_ipv4_cidr"`
+		DeploymentSettings *struct {
+			RoutableIPv4CIDR string `json:"routable_ipv4_cidr"`
+		} `json:"deployment_settings"`
+	}
+	if err := json.Unmarshal(body, &snap); err != nil {
+		return err
+	}
+	cidr := strings.TrimSpace(snap.RoutableIPv4CIDR)
+	if cidr == "" && snap.DeploymentSettings != nil {
+		cidr = strings.TrimSpace(snap.DeploymentSettings.RoutableIPv4CIDR)
+	}
+	return relay.SetAllowedTargetCIDR(cidr)
+}
+
+func startRuntimePolicySync(ctx context.Context, lifecycleURL, internalToken string, interval time.Duration, relay *sshrelay.Relay) {
+	base := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
+	if base == "" || relay == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	go func() {
+		_ = syncRuntimePolicyOnce(ctx, client, base, internalToken, relay)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = syncRuntimePolicyOnce(ctx, client, base, internalToken, relay)
+			}
+		}
+	}()
 }

@@ -48,10 +48,10 @@ jobs:
       - name: Run go vet
         run: make vet
 
-      - name: Run unit & cross-service E2E tests with -race
-        run: make test
+      - name: Run unit & cross-service E2E tests with -race and 85.0% coverage gate
+        run: make coverage-gate
 
-      - name: Build all 9 Linux binaries
+      - name: Build all 10 Linux binaries
         run: make build
 
       - name: Cross-compile Windows che-ssh-auth.exe

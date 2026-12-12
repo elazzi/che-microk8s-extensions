@@ -22,7 +22,7 @@ import (
 // Notification represents a platform event sent to operators or developers.
 type Notification struct {
 	ID        string            `json:"id"`
-	Event     string            `json:"event"` // workspace.autostop, workspace.dormant, quota.exceeded, copilot.egress.denied
+	Event     string            `json:"event"`    // workspace.autostop, workspace.dormant, quota.exceeded, copilot.egress.denied
 	Severity  string            `json:"severity"` // info, warning, critical
 	Recipient string            `json:"recipient,omitempty"`
 	Workspace string            `json:"workspace,omitempty"`
@@ -31,6 +31,7 @@ type Notification struct {
 	Metadata  map[string]string `json:"metadata,omitempty"`
 	Timestamp time.Time         `json:"timestamp"`
 	Delivered bool              `json:"delivered"`
+	Mode      string            `json:"mode,omitempty"`
 	Error     string            `json:"error,omitempty"`
 }
 
@@ -76,6 +77,7 @@ func (d *Dispatcher) Send(ctx context.Context, n Notification) Notification {
 	d.mu.Unlock()
 
 	if webhookURL != "" {
+		n.Mode = "webhook"
 		payload, _ := json.Marshal(map[string]any{
 			"text":         fmt.Sprintf("[%s] %s — %s", strings.ToUpper(n.Severity), n.Title, n.Message),
 			"notification": n,
@@ -99,7 +101,8 @@ func (d *Dispatcher) Send(ctx context.Context, n Notification) Notification {
 			}
 		}
 	} else {
-		n.Delivered = true
+		n.Delivered = false
+		n.Mode = "dry_run"
 	}
 
 	d.mu.Lock()
@@ -150,6 +153,22 @@ func (d *Dispatcher) HTTPHandler() http.Handler {
 		}
 		sent := d.Send(r.Context(), n)
 		w.Header().Set("Content-Type", "application/json")
+		if sent.Mode == "dry_run" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"delivered": false,
+				"mode":      "dry_run",
+				"message":   "No NOTIFY_WEBHOOK_URL configured (dry-run audit only)",
+			})
+			return
+		}
+		if !sent.Delivered {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"delivered": false,
+				"error":     sent.Error,
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(sent)
 	})
 	return mux

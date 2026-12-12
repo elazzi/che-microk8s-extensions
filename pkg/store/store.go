@@ -9,6 +9,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -34,15 +35,22 @@ type LeaseInspector interface {
 	PeekRevision(key string) (uint64, bool, error)
 }
 
+// KeyDeleter is optionally implemented by Store backends supporting key removal.
+type KeyDeleter interface {
+	DeleteKey(key string) error
+}
+
 // Store defines the HA control-plane persistence and leader-lease contract.
 type Store interface {
 	Mode() string
+	PeekRevision(key string) (uint64, bool, error)
 	LoadJSON(key string, dst any) (bool, error)
 	SaveJSON(key string, val any) error
 	LoadVersionedJSON(key string, dst any) (rev uint64, found bool, err error)
 	CompareAndSwapJSON(key string, expectedRev uint64, val any) (newRev uint64, err error)
 	TryAcquireLease(ctx context.Context, leaseName, holderID string, ttl time.Duration) (bool, error)
 	AppendAudit(actor, action, workspace, outcome, reason string, rawJSON []byte) error
+	QueryAudit(ctx context.Context, limit int) ([]json.RawMessage, error)
 	Close() error
 }
 

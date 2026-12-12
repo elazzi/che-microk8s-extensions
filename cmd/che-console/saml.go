@@ -22,6 +22,7 @@ import (
 const maxSAMLACSFormBytes = 2 << 20 // 2 MiB
 
 func (a *authConfig) getSAML() samlsp.Config {
+	a.syncSAMLStateFromLifecycle(false)
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	cfg := a.SAML
@@ -35,6 +36,7 @@ func (a *authConfig) getSAML() samlsp.Config {
 }
 
 func (a *authConfig) setSAML(in samlsp.Config) error {
+	a.syncSAMLStateFromLifecycle(true)
 	a.mu.Lock()
 	if strings.TrimSpace(in.IDPCertificate) == "" {
 		in.IDPCertificate = a.SAML.IDPCertificate
@@ -48,42 +50,51 @@ func (a *authConfig) setSAML(in samlsp.Config) error {
 	a.SAML = in
 	err := a.persistSAMLLocked()
 	a.mu.Unlock()
+	if err == nil {
+		a.pushSAMLStateToLifecycle()
+	}
 	return err
 }
 
 func (a *authConfig) loadSAMLFile() error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if strings.TrimSpace(a.SAMLFile) == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(a.SAMLFile)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	if strings.TrimSpace(a.SAMLFile) != "" {
+		raw, err := os.ReadFile(a.SAMLFile)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				a.mu.Unlock()
+				return err
+			}
+		} else {
+			blk, err := aes.NewCipher(a.oidcEncKey())
+			if err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			gcm, err := cipher.NewGCM(blk)
+			if err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			if len(raw) < gcm.NonceSize() {
+				a.mu.Unlock()
+				return errors.New("corrupt encrypted saml file")
+			}
+			pt, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
+			if err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			var cfg samlsp.Config
+			if err := json.Unmarshal(pt, &cfg); err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			a.SAML = cfg
 		}
-		return err
 	}
-	blk, err := aes.NewCipher(a.oidcEncKey())
-	if err != nil {
-		return err
-	}
-	gcm, err := cipher.NewGCM(blk)
-	if err != nil {
-		return err
-	}
-	if len(raw) < gcm.NonceSize() {
-		return errors.New("corrupt encrypted saml file")
-	}
-	pt, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
-	if err != nil {
-		return err
-	}
-	var cfg samlsp.Config
-	if err := json.Unmarshal(pt, &cfg); err != nil {
-		return err
-	}
-	a.SAML = cfg
+	a.mu.Unlock()
+	a.syncSAMLStateFromLifecycle(true)
 	return nil
 }
 
@@ -165,6 +176,7 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodGet:
+			a.syncSAMLStateFromLifecycle(true)
 			cfg := a.getSAML()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"enabled":             cfg.Enabled,
@@ -255,6 +267,7 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 			http.Error(w, fmt.Sprintf("SAML AuthnRequest failed: %v", err), http.StatusBadRequest)
 			return
 		}
+		a.recordSAMLRequestIDState()
 		http.Redirect(w, r, redirURL, http.StatusFound)
 	})
 
@@ -264,6 +277,7 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 			http.Error(w, "POST required for SAML ACS", http.StatusMethodNotAllowed)
 			return
 		}
+		a.syncSAMLStateFromLifecycle(true)
 		cfg := a.getSAML()
 		if !cfg.Enabled {
 			http.Error(w, "SAML 2.0 SSO is not enabled", http.StatusForbidden)
@@ -292,31 +306,47 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 			http.Error(w, "missing SAMLResponse", http.StatusBadRequest)
 			return
 		}
+		a.syncSAMLStateBeforeACS()
 		res, err := a.SAMLService.Authenticate(samlResp, cfg)
 		if err != nil {
+			a.emitAuditEvent(r, "auth.login.failed", "", nil, "denied", "saml_acs_failed")
 			http.Error(w, fmt.Sprintf("SAML authentication failed: %v", err), http.StatusUnauthorized)
 			return
 		}
+		a.pushSAMLStateAfterACS(res.InResponseTo)
 		if a.isUserRevoked(res.Username) {
+			a.emitAuditEvent(r, "auth.login.failed", res.Username, res.Groups, "denied", "account_revoked")
 			http.Error(w, "user account is deactivated or revoked", http.StatusForbidden)
 			return
 		}
 
 		// JIT auto-create local account if enabled
-		key := strings.ToLower(res.Username)
-		a.mu.Lock()
-		if _, exists := a.Accounts[key]; !exists && cfg.AutoCreateUsers {
-			a.Accounts[key] = localAccount{
-				Email:  res.Username,
-				Groups: res.Groups,
-				Active: true,
+		if cfg.AutoCreateUsers {
+			a.syncUsersStateFromLifecycle(true)
+			key := strings.ToLower(res.Username)
+			created := false
+			a.mu.Lock()
+			if a.Accounts == nil {
+				a.Accounts = make(map[string]localAccount)
 			}
-			a.persistUsersLocked()
+			if _, exists := a.Accounts[key]; !exists {
+				a.Accounts[key] = localAccount{
+					Email:  res.Username,
+					Groups: res.Groups,
+					Active: true,
+				}
+				a.persistUsersFileOnlyLocked()
+				created = true
+			}
+			a.mu.Unlock()
+			if created {
+				a.pushUsersStateToLifecycle()
+			}
 		}
-		a.mu.Unlock()
 
 		// Auto-sync SAML groups -> Enterprise Groups & Teams in che-lifecycle-controller
 		a.syncGroupsWithLifecycle(res.Username, "saml", res.Groups)
+		a.emitAuditEvent(r, "auth.saml.login", res.Username, res.Groups, "allowed", "saml2_acs")
 
 		role := a.roleForGroups(res.Groups)
 		if cfg.AdminGroup != "" {

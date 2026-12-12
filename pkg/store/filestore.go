@@ -3,6 +3,8 @@
 package store
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,7 +17,7 @@ import (
 	"time"
 )
 
-var validStoreKeyRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+var validStoreKeyRe = regexp.MustCompile(`^[a-zA-Z0-9.:_-]+$`)
 
 type versionedEnvelope struct {
 	Revision  uint64          `json:"revision"`
@@ -30,10 +32,11 @@ type leaseRecord struct {
 
 // FileStore implements Store using atomic local filesystem renames and in-memory/file locks.
 type FileStore struct {
-	mu     sync.RWMutex
-	dir    string
-	mem    map[string]versionedEnvelope
-	leases map[string]leaseRecord
+	mu       sync.RWMutex
+	dir      string
+	mem      map[string]versionedEnvelope
+	leases   map[string]leaseRecord
+	auditMem []json.RawMessage
 }
 
 // NewFileStore constructs a FileStore rooted at stateDir (or purely in-memory if stateDir is empty).
@@ -100,13 +103,14 @@ func (f *FileStore) GetLease(_ context.Context, leaseName string) (LeaseInfo, bo
 func validateStoreKey(key string) (string, error) {
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" || trimmed == "." || trimmed == ".." || !validStoreKeyRe.MatchString(trimmed) {
-		return "", fmt.Errorf("invalid store key %q (must match ^[a-zA-Z0-9._-]+$)", key)
+		return "", fmt.Errorf("invalid store key %q (must match ^[a-zA-Z0-9.:_-]+$)", key)
 	}
 	return trimmed, nil
 }
 
 func (f *FileStore) kvPath(cleanKey string) string {
-	return filepath.Join(f.dir, "kv", cleanKey+".json")
+	safeFile := strings.ReplaceAll(cleanKey, ":", "__")
+	return filepath.Join(f.dir, "kv", safeFile+".json")
 }
 
 func (f *FileStore) LoadVersionedJSON(key string, dst any) (uint64, bool, error) {
@@ -237,9 +241,98 @@ func (f *FileStore) TryAcquireLease(_ context.Context, leaseName, holderID strin
 	return true, nil
 }
 
-func (f *FileStore) AppendAudit(_, _, _, _, _ string, _ []byte) error {
-	// File-backed audit JSONL is already appended directly by pkg/audit.Logger.
+func (f *FileStore) DeleteKey(key string) error {
+	cleanKey, err := validateStoreKey(key)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.mem, cleanKey)
+	if f.dir != "" {
+		if err := os.Remove(f.kvPath(cleanKey)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
+}
+
+func (f *FileStore) AppendAudit(actor, action, workspace, outcome, reason string, rawJSON []byte) error {
+	payload := bytes.TrimSpace(rawJSON)
+	if len(payload) == 0 {
+		fallback, err := json.Marshal(map[string]string{
+			"actor":     actor,
+			"action":    action,
+			"workspace": workspace,
+			"outcome":   outcome,
+			"reason":    reason,
+		})
+		if err != nil {
+			return err
+		}
+		payload = fallback
+	}
+	cp := json.RawMessage(append([]byte(nil), payload...))
+	f.mu.Lock()
+	f.auditMem = append(f.auditMem, cp)
+	if len(f.auditMem) > 2048 {
+		f.auditMem = f.auditMem[len(f.auditMem)-2048:]
+	}
+	f.mu.Unlock()
+	return nil
+}
+
+// QueryAudit reads newest-first up to limit JSONL audit records from audit.jsonl
+// (falling back to in-memory AppendAudit records when audit.jsonl is not present).
+func (f *FileStore) QueryAudit(ctx context.Context, limit int) ([]json.RawMessage, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if f.dir != "" {
+		auditPath := filepath.Join(f.dir, "audit.jsonl")
+		file, err := os.Open(auditPath)
+		if err == nil {
+			defer file.Close()
+			var lines []json.RawMessage
+			sc := bufio.NewScanner(file)
+			sc.Buffer(make([]byte, 64<<10), 1<<20)
+			for sc.Scan() {
+				trimmed := bytes.TrimSpace(sc.Bytes())
+				if len(trimmed) == 0 {
+					continue
+				}
+				lines = append(lines, json.RawMessage(append([]byte(nil), trimmed...)))
+			}
+			if err := sc.Err(); err != nil {
+				return nil, err
+			}
+			out := make([]json.RawMessage, 0, minInt(limit, len(lines)))
+			for i := len(lines) - 1; i >= 0 && len(out) < limit; i-- {
+				out = append(out, lines[i])
+			}
+			return out, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	out := make([]json.RawMessage, 0, minInt(limit, len(f.auditMem)))
+	for i := len(f.auditMem) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, json.RawMessage(append([]byte(nil), f.auditMem[i]...)))
+	}
+	return out, nil
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func (f *FileStore) Close() error { return nil }

@@ -117,13 +117,87 @@ type Config struct {
 
 // Manager orchestrates workspace Create/Start/Stop/Delete operations.
 type Manager struct {
-	cfg       Config
-	mu        sync.RWMutex
-	items     map[string]*Workspace
-	procs     map[string]*exec.Cmd
-	stateFile string
-	lastRev   uint64
-	lastSync  time.Time
+	cfg              Config
+	mu               sync.RWMutex
+	items            map[string]*Workspace
+	procs            map[string]*exec.Cmd
+	stateFile        string
+	lastRev          uint64
+	lastSync         time.Time
+	dynamicStorageFn func() (storageClass, snapshotClass string)
+	onActivity       func(owner, workspace, template, ideType string, copilot, prebuild bool, activeMinutes float64)
+}
+
+// SetDynamicStorageConfig registers a callback returning live Deployment Settings storage/snapshot
+// classes so non-empty runtime classes dynamically govern new workspace PVCs and VolumeSnapshot clones.
+func (m *Manager) SetDynamicStorageConfig(fn func() (storageClass, snapshotClass string)) {
+	m.mu.Lock()
+	m.dynamicStorageFn = fn
+	m.mu.Unlock()
+}
+
+// SetOnActivity registers a callback invoked on workspace Create and Start so deployment insights
+// record live workspace usage samples automatically.
+func (m *Manager) SetOnActivity(fn func(owner, workspace, template, ideType string, copilot, prebuild bool, activeMinutes float64)) {
+	m.mu.Lock()
+	m.onActivity = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) effectiveStorageConfig() (storageClass, snapshotClass string) {
+	sc := strings.TrimSpace(m.cfg.StorageClass)
+	snap := ""
+	m.mu.RLock()
+	fn := m.dynamicStorageFn
+	m.mu.RUnlock()
+	if fn != nil {
+		dynSC, dynSnap := fn()
+		if trimmedSC := strings.TrimSpace(dynSC); trimmedSC != "" {
+			sc = trimmedSC
+		}
+		if trimmedSnap := strings.TrimSpace(dynSnap); trimmedSnap != "" {
+			snap = trimmedSnap
+		}
+	}
+	return sc, snap
+}
+
+func (m *Manager) fireActivity(ws *Workspace) {
+	if ws == nil {
+		return
+	}
+	m.mu.RLock()
+	fn := m.onActivity
+	m.mu.RUnlock()
+	if fn != nil {
+		copilot := !strings.EqualFold(strings.TrimSpace(ws.CopilotPolicy), "denied")
+		prebuildUsed := strings.TrimSpace(ws.ThinCloneSnapshot) != ""
+		fn(ws.OwnerUPN, ws.Name, ws.TemplateName, "windows-vscode-ssh", copilot, prebuildUsed, 1.0)
+	}
+}
+
+// SyncUserResourceQuota looks up the owner's effective quota and immediately reconciles
+// ResourceQuota/user-storage-quota in <user>-<hash8>-che when K8s storage is configured
+// (returning nil in local-process mode when K8s client is nil or if the namespace does not exist yet).
+func (m *Manager) SyncUserResourceQuota(ctx context.Context, owner string) error {
+	owner = strings.TrimSpace(owner)
+	if owner == "" || m.cfg.K8sStorage == nil {
+		return nil
+	}
+	syncer, ok := m.cfg.K8sStorage.(K8sQuotaSynchronizer)
+	if !ok {
+		return nil
+	}
+	effQuota := quotas.GroupQuota{MaxWorkspaces: 3, MaxCPU: 16, MaxMemoryGiB: 32, MaxStorageGiB: 100}
+	if m.cfg.Quotas != nil {
+		effQuota = m.cfg.Quotas.EffectiveQuotaForUser(owner, nil)
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+	}
+	return syncer.SyncNamespaceResourceQuota(ctx, UserNamespaceForUPN(owner), owner, effQuota)
 }
 
 // isConfinedWorkDir verifies that workDir resolves strictly inside root (with no symlink traversal).
@@ -671,6 +745,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 
 	volBackend := "local-dir"
 	var podIP string
+	storageClass, snapshotClass := m.effectiveStorageConfig()
 	effQuota := quotas.GroupQuota{MaxWorkspaces: 3, MaxCPU: 16, MaxMemoryGiB: 32, MaxStorageGiB: 100}
 	if m.cfg.Quotas != nil {
 		effQuota = m.cfg.Quotas.EffectiveQuotaForUser(actor, groups)
@@ -681,7 +756,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			OwnerUPN:       actor,
 			Workspace:      name,
 			PVCName:        pvcName,
-			StorageClass:   m.cfg.StorageClass,
+			StorageClass:   storageClass,
 			StorageGiB:     stor,
 			CPU:            cpu,
 			MemoryGiB:      mem,
@@ -691,9 +766,12 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			ContainerImage: m.cfg.WorkspaceImage,
 			EffectiveQuota: effQuota,
 		}
-		if claimedSnap != nil && !strings.EqualFold(m.cfg.StorageClass, "microk8s-hostpath") {
+		if claimedSnap != nil && !strings.EqualFold(storageClass, "microk8s-hostpath") {
 			volSpec.SnapshotName = claimedSnap.SnapshotName
 			volSpec.SnapshotClass = claimedSnap.SnapshotClass
+			if snapshotClass != "" {
+				volSpec.SnapshotClass = snapshotClass
+			}
 			volSpec.SnapshotContentHandle = claimedSnap.SnapshotContentHandle
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -774,7 +852,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		StorageGiB:        stor,
 		UID:               uid,
 		PVCName:           pvcName,
-		StorageClass:      m.cfg.StorageClass,
+		StorageClass:      storageClass,
 		VolumeBackend:     volBackend,
 		ThinCloneSnapshot: thinCloneID,
 		AgentMode:         agentMode,
@@ -821,6 +899,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		}(), sshPort, actor)})
 	}
 	m.recordAudit("workspace.created", actor, name, "allowed", fmt.Sprintf("template=%s@%s cpu=%d mem=%dGi storage=%dGi pvc=%s/%s uid=%d snap=%s", tplName, tplVer, cpu, mem, stor, userNS, pvcName, uid, thinCloneID))
+	m.fireActivity(ws)
 	m.notifyChange("workspace.created", ws)
 	return ws, nil
 }
@@ -919,13 +998,17 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 		if uid == 0 {
 			uid = WorkspaceUID(cp.OwnerUPN, cp.Name)
 		}
+		sc := strings.TrimSpace(cp.StorageClass)
+		if sc == "" {
+			sc, _ = m.effectiveStorageConfig()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, K8sVolumeSpec{
 			Namespace:      ns,
 			OwnerUPN:       cp.OwnerUPN,
 			Workspace:      cp.Name,
 			PVCName:        pvc,
-			StorageClass:   m.cfg.StorageClass,
+			StorageClass:   sc,
 			StorageGiB:     cp.StorageGiB,
 			CPU:            cp.CPU,
 			MemoryGiB:      cp.MemoryGiB,
@@ -971,6 +1054,7 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 	out := *ws
 	m.mu.Unlock()
 	m.recordAudit("workspace.started", actor, name, "allowed", "started via Console UI")
+	m.fireActivity(&out)
 	m.notifyChange("workspace.started", &out)
 	return &out, nil
 }

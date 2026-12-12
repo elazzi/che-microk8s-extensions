@@ -52,12 +52,14 @@ func init() {
 }
 
 type sessionUser struct {
-	Email        string   `json:"email"`
-	Groups       []string `json:"groups"`
-	LeaderGroups []string `json:"leader_groups,omitempty"`
-	Role         string   `json:"role"` // admin | user
-	Exp          int64    `json:"exp"`
-	JTI          string   `json:"jti,omitempty"`
+	Email          string   `json:"email"`
+	Groups         []string `json:"groups"`
+	LeaderGroups   []string `json:"leader_groups,omitempty"`
+	Role           string   `json:"role"` // admin | user
+	EffectiveRole  string   `json:"effective_role,omitempty"`
+	CopilotEnabled *bool    `json:"copilot_enabled,omitempty"`
+	Exp            int64    `json:"exp"`
+	JTI            string   `json:"jti,omitempty"`
 }
 
 type localAccount struct {
@@ -164,12 +166,64 @@ type authConfig struct {
 	TrustedProxyCIDRs     []*net.IPNet
 	// LifecycleURL is the che-lifecycle-controller base URL used to fetch the
 	// live white-label Appearance (org title + banner) and SCIM revocation list.
-	LifecycleURL string
-	revokedUsers map[string]bool
-	revokedSync  time.Time
-	revokedJTIs  map[string]int64
-	limiterOnce  sync.Once
-	limiter      *loginRateLimiter
+	LifecycleURL        string
+	revokedUsers        map[string]bool
+	revokedSync         time.Time
+	revokedJTIs         map[string]int64
+	usersStateSync      time.Time
+	usersStateSeeded    bool
+	oidcStateSync       time.Time
+	oidcStateSeeded     bool
+	samlCfgStateSync    time.Time
+	samlCfgStateSeeded  bool
+	revokedJTIStateSync time.Time
+	limiterOnce         sync.Once
+	limiter             *loginRateLimiter
+}
+
+func extractServiceAccountBearer(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(raw) < 7 || !strings.EqualFold(raw[:7], "Bearer ") {
+		return ""
+	}
+	tok := strings.TrimSpace(raw[7:])
+	if strings.HasPrefix(tok, "che_sa_") && len(tok) > len("che_sa_") {
+		return tok
+	}
+	return ""
+}
+
+func hasSessionCookie(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	c, err := r.Cookie(sessionCookieName)
+	return err == nil && strings.TrimSpace(c.Value) != ""
+}
+
+func isServiceAccountPassthroughRequest(r *http.Request) bool {
+	if r == nil || hasSessionCookie(r) {
+		return false
+	}
+	p := r.URL.Path
+	if !strings.HasPrefix(p, "/api/lifecycle/") || strings.HasPrefix(p, "/api/lifecycle/v1/internal/") {
+		return false
+	}
+	return extractServiceAccountBearer(r) != ""
+}
+
+func stripAllClientIdentityHeaders(h http.Header) {
+	for k := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-forwarded-") {
+			h.Del(k)
+		}
+	}
+	h.Del("X-Che-Role")
+	h.Del("X-Che-Internal-Token")
 }
 
 func (a *authConfig) rateLimiter() *loginRateLimiter {
@@ -284,6 +338,8 @@ func (a *authConfig) isUserRevoked(email string) bool {
 	if key == "" {
 		return true
 	}
+	a.syncUsersStateFromLifecycle(false)
+	a.syncRevocationsFromLifecycle(false)
 	a.mu.RLock()
 	if acc, exists := a.Accounts[key]; exists && !acc.Active {
 		a.mu.RUnlock()
@@ -345,6 +401,7 @@ func (a *authConfig) revokeUserNow(email string) {
 	}
 	a.revokedUsers[key] = true
 	a.mu.Unlock()
+	a.pushRevocationsToLifecycle()
 }
 
 func (a *authConfig) revokeJTI(jti string, exp int64) {
@@ -367,12 +424,14 @@ func (a *authConfig) revokeJTI(jti string, exp int64) {
 	}
 	a.revokedJTIs[jti] = exp
 	a.mu.Unlock()
+	a.pushRevocationsToLifecycle()
 }
 
 func (a *authConfig) isJTIRevoked(jti string) bool {
 	if jti == "" {
 		return false
 	}
+	a.syncRevocationsFromLifecycle(false)
 	now := time.Now().Unix()
 	a.mu.RLock()
 	exp, exists := a.revokedJTIs[jti]
@@ -418,6 +477,8 @@ func (a *authConfig) loginBranding() (orgTitle, banner string) {
 
 // renderLoginPage renders the white-labelled /login card.
 func (a *authConfig) renderLoginPage(errMsg string) string {
+	a.syncOIDCStateFromLifecycle(false)
+	a.syncSAMLStateFromLifecycle(false)
 	org, banner := a.loginBranding()
 	ssoBlock := ""
 	var ssoBtns []string
@@ -572,39 +633,42 @@ func (a *authConfig) ensureBootstrapAdmin(explicitSecretFile string) (string, er
 		Groups:       append([]string(nil), admGroups...),
 		Active:       true,
 	}
-	a.persistUsersLocked()
+	a.persistUsersFileOnlyLocked()
 	a.mu.Unlock()
+	a.pushUsersStateToLifecycle()
 	return secretPath, nil
 }
 
 func (a *authConfig) loadUsersFile() error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if strings.TrimSpace(a.UsersFile) == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(a.UsersFile)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	if strings.TrimSpace(a.UsersFile) != "" {
+		raw, err := os.ReadFile(a.UsersFile)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				a.mu.Unlock()
+				return err
+			}
+		} else {
+			var loaded map[string]localAccount
+			if err := json.Unmarshal(raw, &loaded); err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			if len(loaded) > 0 {
+				normalized, upgraded := normalizeAccountHashes(loaded)
+				a.Accounts = normalized
+				if upgraded {
+					a.persistUsersFileOnlyLocked()
+				}
+			}
 		}
-		return err
 	}
-	var loaded map[string]localAccount
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return err
-	}
-	if len(loaded) > 0 {
-		normalized, upgraded := normalizeAccountHashes(loaded)
-		a.Accounts = normalized
-		if upgraded {
-			a.persistUsersLocked()
-		}
-	}
+	a.mu.Unlock()
+	a.syncUsersStateFromLifecycle(true)
 	return nil
 }
 
-func (a *authConfig) persistUsersLocked() {
+func (a *authConfig) persistUsersFileOnlyLocked() {
 	if strings.TrimSpace(a.UsersFile) == "" {
 		return
 	}
@@ -638,10 +702,30 @@ func (a *authConfig) roleForGroups(groups []string) string {
 }
 
 // isDeveloperAllowedAPIRequest implements a strict default-deny allowlist of /api/* routes
-// accessible to standard non-admin developers. Every unapproved route (including
-// /api/lifecycle/v1/ssh-endpoints*, /api/lifecycle/v1/schedules*, /api/lifecycle/v1/activity,
-// /api/agent/*, /api/lifecycle/v1/audit*, /api/lifecycle/scim/*, etc.) requires admin role.
-func isDeveloperAllowedAPIRequest(method, path string) bool {
+// accessible to standard non-admin developers (plus fine-grained auditor & template-admin
+// group role scopes). Every unapproved route requires platform admin role.
+func isDeveloperAllowedAPIRequest(method, path string, effectiveRole ...string) bool {
+	effRole := ""
+	if len(effectiveRole) > 0 {
+		effRole = strings.ToLower(strings.TrimSpace(effectiveRole[0]))
+	}
+	if effRole == "auditor" && method == http.MethodGet {
+		switch path {
+		case "/api/lifecycle/v1/audit",
+			"/api/lifecycle/v1/connections",
+			"/api/lifecycle/v1/ssh-relay/stats":
+			return true
+		}
+	}
+	if effRole == "template-admin" {
+		if method == http.MethodPost && path == "/api/lifecycle/v1/templates/publish" {
+			return true
+		}
+		if method == http.MethodDelete && path == "/api/lifecycle/v1/templates" {
+			return true
+		}
+	}
+
 	switch method {
 	case http.MethodGet:
 		switch path {
@@ -697,12 +781,12 @@ func isDeveloperAllowedAPIRequest(method, path string) bool {
 	return false
 }
 
-func isAdminAPIRequest(method, path string) bool {
+func isAdminAPIRequest(method, path string, effectiveRole ...string) bool {
 	if strings.HasPrefix(path, "/admin/") {
 		return true
 	}
 	if strings.HasPrefix(path, "/api/") {
-		return !isDeveloperAllowedAPIRequest(method, path)
+		return !isDeveloperAllowedAPIRequest(method, path, effectiveRole...)
 	}
 	return false
 }
@@ -806,13 +890,7 @@ func (a *authConfig) verifySession(cookieVal string) (sessionUser, bool) {
 	return u, true
 }
 
-func (a *authConfig) resolveAccount(input string) (localAccount, bool) {
-	key := strings.ToLower(strings.TrimSpace(input))
-	if key == "" {
-		return localAccount{}, false
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+func (a *authConfig) resolveAccountLocked(key string) (localAccount, bool) {
 	if acc, ok := a.Accounts[key]; ok {
 		return acc, true
 	}
@@ -833,6 +911,27 @@ func (a *authConfig) resolveAccount(input string) (localAccount, bool) {
 	return localAccount{}, false
 }
 
+func (a *authConfig) resolveAccount(input string) (localAccount, bool) {
+	key := strings.ToLower(strings.TrimSpace(input))
+	if key == "" {
+		return localAccount{}, false
+	}
+	a.syncUsersStateFromLifecycle(false)
+	a.mu.RLock()
+	acc, ok := a.resolveAccountLocked(key)
+	a.mu.RUnlock()
+	if ok {
+		return acc, true
+	}
+	// On cache miss, force a sync from che-lifecycle-controller so newly created
+	// accounts on sibling che-console replicas resolve immediately without 400ms lag.
+	a.syncUsersStateFromLifecycle(true)
+	a.mu.RLock()
+	acc, ok = a.resolveAccountLocked(key)
+	a.mu.RUnlock()
+	return acc, ok
+}
+
 func (a *authConfig) currentUser(r *http.Request) (sessionUser, bool) {
 	// 1. Trust oauth2-proxy / Entra ID ingress headers ONLY when explicitly enabled AND remote IP is in TrustedProxyCIDRs!
 	if a.TrustForwardedHeaders && a.isTrustedProxy(r) {
@@ -846,12 +945,17 @@ func (a *authConfig) currentUser(r *http.Request) (sessionUser, bool) {
 					groups = append(groups, t)
 				}
 			}
-			return sessionUser{
+			u := sessionUser{
 				Email:  email,
 				Groups: groups,
 				Role:   a.roleForGroups(groups),
 				Exp:    time.Now().Add(time.Hour).Unix(),
-			}, true
+			}
+			a.enrichSessionUser(&u)
+			if u.Role == "" {
+				u.Role = a.roleForGroups(u.Groups)
+			}
+			return u, true
 		}
 	}
 	// 2. Signed HttpOnly session cookie only (no ?_cs= query token or X-Che-Session header).
@@ -874,6 +978,11 @@ func (a *authConfig) checkCSRFAndCSWSH(r *http.Request) error {
 	// SAML 2.0 HTTP-POST ACS receives cross-origin POSTs from the corporate IdP and
 	// enforces XMLDSig + InResponseTo + Recipient + Assertion ID replay protection.
 	if r.Method == http.MethodPost && r.URL.Path == "/auth/saml/acs" {
+		return nil
+	}
+	// Cookie-less Service Account Bearer requests (Authorization: Bearer che_sa_...) are
+	// never sent ambiently by browsers, so Sec-Fetch-Site/Origin CSRF checks do not apply.
+	if isServiceAccountPassthroughRequest(r) {
 		return nil
 	}
 	isWS := strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
@@ -934,7 +1043,7 @@ func (a *authConfig) setSecurityHeaders(w http.ResponseWriter, r *http.Request) 
 	if a.isHTTPS(r) {
 		h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 	}
-	if !strings.HasPrefix(r.URL.Path, "/ide/") && !isOpenVSCodeAssetOrUpgrade(r) {
+	if !strings.HasPrefix(r.URL.Path, "/ide/") && !strings.HasPrefix(r.URL.Path, "/share/") && !isOpenVSCodeAssetOrUpgrade(r) {
 		h.Set("Content-Security-Policy", consoleCSPHeader)
 	}
 }
@@ -974,6 +1083,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			acctKey := strings.ToLower(strings.TrimSpace(emailInput))
 			now := time.Now()
 			if !a.rateLimiter().allow(ipKey, acctKey, now) {
+				a.emitAuditEvent(r, "auth.login.failed", acctKey, nil, "denied", "rate_limited")
 				w.Header().Set("Retry-After", "60")
 				if strings.Contains(r.Header.Get("Accept"), "application/json") {
 					w.Header().Set("Content-Type", "application/json")
@@ -991,14 +1101,28 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			if ok {
 				acctKey = strings.ToLower(strings.TrimSpace(acc.Email))
 				if !a.rateLimiter().allow("", acctKey, now) {
+					a.emitAuditEvent(r, "auth.login.failed", acctKey, nil, "denied", "rate_limited")
 					w.Header().Set("Retry-After", "60")
 					http.Error(w, `{"error":"Too many failed sign-in attempts. Please wait 60 seconds."}`, http.StatusTooManyRequests)
 					return
 				}
 			}
 			passMatch := verifyAccountPassword(acc, ok, pass)
+			if ok && !passMatch {
+				// Force refresh once in case password was just rotated on a sibling che-console replica.
+				a.syncUsersStateFromLifecycle(true)
+				a.mu.RLock()
+				refreshed, stillOK := a.resolveAccountLocked(acctKey)
+				a.mu.RUnlock()
+				if stillOK && refreshed.PasswordHash != acc.PasswordHash {
+					acc = refreshed
+					ok = true
+					passMatch = verifyAccountPassword(acc, ok, pass)
+				}
+			}
 			if !ok || !acc.Active || !passMatch || a.isUserRevoked(acc.Email) {
 				a.rateLimiter().recordFailure(ipKey, acctKey, now)
+				a.emitAuditEvent(r, "auth.login.failed", strings.TrimSpace(emailInput), nil, "denied", "invalid_credentials")
 				log.Printf("che-console: login denied input=%q resolved_ok=%v remote=%s", strings.TrimSpace(emailInput), ok, r.RemoteAddr)
 				if strings.Contains(r.Header.Get("Accept"), "application/json") {
 					w.Header().Set("Content-Type", "application/json")
@@ -1013,6 +1137,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			}
 			a.rateLimiter().resetAccount(acctKey)
 			role := a.roleForGroups(acc.Groups)
+			a.emitAuditEvent(r, "auth.login.success", acc.Email, acc.Groups, "allowed", "local_bcrypt")
 			log.Printf("che-console: login ok email=%q role=%s remote=%s", acc.Email, role, r.RemoteAddr)
 			tok := a.signSession(sessionUser{
 				Email:  acc.Email,
@@ -1081,11 +1206,18 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			http.Error(w, "POST required for /logout", http.StatusMethodNotAllowed)
 			return
 		}
+		var logoutEmail string
+		var logoutGroups []string
 		if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
-			if u, ok := a.verifySession(c.Value); ok && u.JTI != "" {
-				a.revokeJTI(u.JTI, u.Exp)
+			if u, ok := a.verifySession(c.Value); ok {
+				logoutEmail = u.Email
+				logoutGroups = u.Groups
+				if u.JTI != "" {
+					a.revokeJTI(u.JTI, u.Exp)
+				}
 			}
 		}
+		a.emitAuditEvent(r, "auth.logout", logoutEmail, logoutGroups, "recorded", "session_logout")
 		http.SetCookie(w, &http.Cookie{
 			Name:     sessionCookieName,
 			Value:    "",
@@ -1111,6 +1243,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodGet:
+			a.syncUsersStateFromLifecycle(true)
 			a.mu.RLock()
 			list := make([]map[string]any, 0, len(a.Accounts))
 			for _, acc := range a.Accounts {
@@ -1153,6 +1286,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 					return
 				}
 			}
+			a.syncUsersStateFromLifecycle(true)
 			key := strings.ToLower(strings.TrimSpace(req.Email))
 			a.mu.Lock()
 			existing, exists := a.Accounts[key]
@@ -1171,14 +1305,18 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			if req.Active != nil {
 				active = *req.Active
 			}
+			if a.Accounts == nil {
+				a.Accounts = make(map[string]localAccount)
+			}
 			a.Accounts[key] = localAccount{
 				Email:        strings.TrimSpace(req.Email),
 				PasswordHash: passwordHash,
 				Groups:       req.Groups,
 				Active:       active,
 			}
-			a.persistUsersLocked()
+			a.persistUsersFileOnlyLocked()
 			a.mu.Unlock()
+			a.pushUsersStateToLifecycle()
 			a.pushUserMembershipsToLifecycle(strings.TrimSpace(req.Email), req.Groups, req.Memberships)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{"email": strings.TrimSpace(req.Email), "groups": req.Groups, "role": a.roleForGroups(req.Groups), "active": active})
@@ -1188,10 +1326,12 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 				http.Error(w, "cannot delete empty or currently signed-in admin", http.StatusBadRequest)
 				return
 			}
+			a.syncUsersStateFromLifecycle(true)
 			a.mu.Lock()
 			delete(a.Accounts, email)
-			a.persistUsersLocked()
+			a.persistUsersFileOnlyLocked()
 			a.mu.Unlock()
+			a.pushUsersStateToLifecycle()
 			a.pushUserMembershipsToLifecycle(email, nil, nil)
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "email": email})
 		default:
@@ -1200,6 +1340,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 	})
 
 	mux.HandleFunc("/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		a.syncRevocationsFromLifecycle(true)
 		u, ok := a.currentUser(r)
 		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -1220,12 +1361,45 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			r2 := r.Clone(r.Context())
 			r2.Header.Del("X-Che-Internal-Token")
 			r2.Header.Del("X-Che-Role")
+			if tok := a.internalToken(); tok != "" && extractServiceAccountBearer(r2) == "" {
+				r2.Header.Set("X-Che-Internal-Token", tok)
+			}
+			next.ServeHTTP(w, r2)
+			return
+		}
+
+		// Public / ACL-enforced Port Share proxy (/share/<id>/...):
+		// If the caller holds a valid session cookie, inject verified caller headers;
+		// if unauthenticated, still proxy with X-Che-Internal-Token and empty caller headers
+		// so public shares succeed while authenticated/group/owner shares enforce ACLs in portshare.
+		if strings.HasPrefix(r.URL.Path, "/share/") {
+			u, ok := a.currentUser(r)
+			r2 := r.Clone(r.Context())
+			stripAllClientIdentityHeaders(r2.Header)
+			r2.Header.Del("Authorization")
+			if ok {
+				r2.Header.Set("X-Forwarded-Email", u.Email)
+				r2.Header.Set("X-Forwarded-Groups", strings.Join(u.Groups, ","))
+				r2.Header.Set("X-Che-Role", u.Role)
+			}
 			if tok := a.internalToken(); tok != "" {
 				r2.Header.Set("X-Che-Internal-Token", tok)
 			}
 			next.ServeHTTP(w, r2)
 			return
 		}
+
+		// External Service Account Bearer Auth (Authorization: Bearer che_sa_<token>) without session cookie:
+		// strip all client-supplied identity/internal headers, do NOT inject X-Che-Internal-Token,
+		// and pass Authorization straight through to che-lifecycle-controller.
+		if isServiceAccountPassthroughRequest(r) {
+			r2 := r.Clone(r.Context())
+			stripAllClientIdentityHeaders(r2.Header)
+			r2.Header.Del("Cookie")
+			next.ServeHTTP(w, r2)
+			return
+		}
+
 		u, ok := a.currentUser(r)
 		if !ok {
 			if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -1235,7 +1409,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			http.Redirect(w, r, "/login", http.StatusFound)
 			return
 		}
-		if u.Role != "admin" && isAdminAPIRequest(r.Method, r.URL.Path) {
+		if u.Role != "admin" && isAdminAPIRequest(r.Method, r.URL.Path, u.EffectiveRole) {
 			http.Error(w, `{"error":"forbidden: platform admin role (che-admins) required"}`, http.StatusForbidden)
 			return
 		}
@@ -1245,7 +1419,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 		r2.Header.Set("X-Forwarded-Email", u.Email)
 		r2.Header.Set("X-Forwarded-Groups", strings.Join(u.Groups, ","))
 		r2.Header.Set("X-Che-Role", u.Role)
-		if tok := a.internalToken(); tok != "" {
+		if tok := a.internalToken(); tok != "" && extractServiceAccountBearer(r2) == "" {
 			r2.Header.Set("X-Che-Internal-Token", tok)
 		} else {
 			r2.Header.Del("X-Che-Internal-Token")
@@ -1265,7 +1439,10 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			return
 		}
 		// Never allow untrusted callers to smuggle internal control-plane headers into console routes.
-		if !(a.TrustForwardedHeaders && a.isTrustedProxy(r)) {
+		if isServiceAccountPassthroughRequest(r) {
+			r = r.Clone(r.Context())
+			stripAllClientIdentityHeaders(r.Header)
+		} else if !(a.TrustForwardedHeaders && a.isTrustedProxy(r)) {
 			r = r.Clone(r.Context())
 			r.Header.Del("X-Forwarded-Email")
 			r.Header.Del("X-Forwarded-User")

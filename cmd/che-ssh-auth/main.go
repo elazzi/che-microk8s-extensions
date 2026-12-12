@@ -103,6 +103,10 @@ func validateSSHFilePath(p string) error {
 }
 
 func readTokenFromFileOrStdin(path string) (string, error) {
+	return readTokenFromReaderOrFile(path, os.Stdin)
+}
+
+func readTokenFromReaderOrFile(path string, stdin io.Reader) (string, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
 		return "", nil
@@ -110,7 +114,10 @@ func readTokenFromFileOrStdin(path string) (string, error) {
 	var raw []byte
 	var err error
 	if p == "-" {
-		raw, err = io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
+		if stdin == nil {
+			stdin = os.Stdin
+		}
+		raw, err = io.ReadAll(io.LimitReader(stdin, 64<<10))
 	} else {
 		expanded, expErr := expandHomePath(p)
 		if expErr != nil {
@@ -132,6 +139,10 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) error {
+	return runWithStdin(args, os.Stdin, stdout, stderr)
+}
+
+func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return errors.New("subcommand required (login, config-ssh, uri)")
@@ -163,7 +174,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case "insights":
 		return runInsights(args[1:], stdout, stderr)
 	case "stdio":
-		return runStdio(args[1:], os.Stdin, stdout, stderr)
+		return runStdio(args[1:], stdin, stdout, stderr)
 	case "ssh":
 		return runSSH(args[1:], stdout, stderr)
 	case "-h", "--help", "help":

@@ -51,7 +51,11 @@ CREATE INDEX IF NOT EXISTS idx_che_audit_action ON che_audit_events (action);
 // NewPostgresStore connects to PostgreSQL, configures connection pooling for 300-user scale,
 // and executes idempotent schema migrations. Fails closed if unreachable.
 func NewPostgresStore(dsn string) (*PostgresStore, error) {
-	db, err := sql.Open("postgres", dsn)
+	return openPostgresStore("postgres", dsn)
+}
+
+func openPostgresStore(driverName, dsn string) (*PostgresStore, error) {
+	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres connection: %w", err)
 	}
@@ -214,6 +218,13 @@ func (p *PostgresStore) TryAcquireLease(ctx context.Context, leaseName, holderID
 	return acquiredHolder == holderID, nil
 }
 
+func (p *PostgresStore) DeleteKey(key string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := p.db.ExecContext(ctx, `DELETE FROM che_kv_state WHERE state_key = $1`, key)
+	return err
+}
+
 func (p *PostgresStore) AppendAudit(actor, action, workspace, outcome, reason string, rawJSON []byte) error {
 	if len(rawJSON) == 0 {
 		rawJSON = []byte(`{}`)
@@ -225,6 +236,36 @@ func (p *PostgresStore) AppendAudit(actor, action, workspace, outcome, reason st
 		VALUES ($1, $2, $3, $4, $5, $6::jsonb)
 	`, actor, action, workspace, outcome, reason, string(rawJSON))
 	return err
+}
+
+// QueryAudit returns up to limit audit event JSON payloads ordered newest-first.
+func (p *PostgresStore) QueryAudit(ctx context.Context, limit int) ([]json.RawMessage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rows, err := p.db.QueryContext(qctx, `SELECT payload FROM che_audit_events ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]json.RawMessage, 0, limit)
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		out = append(out, json.RawMessage(append([]byte(nil), raw...)))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (p *PostgresStore) Close() error {

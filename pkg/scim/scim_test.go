@@ -10,6 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/elazzi/che-microk8s-extensions/pkg/store"
 )
 
 func TestSCIM_EntraUserGroupSyncAndDeprovisionHook(t *testing.T) {
@@ -94,5 +97,207 @@ func TestSCIM_EntraUserGroupSyncAndDeprovisionHook(t *testing.T) {
 	rev := st2.DeactivatedUsers()
 	if len(rev) != 1 || rev[0] != "terminated@corp.example" {
 		t.Fatalf("expected deleted SCIM user persisted across restart, got %v", rev)
+	}
+}
+
+func TestSCIM_MultiReplicaHASyncEnabledCheckGroupCallbacksAndRevokedHandler(t *testing.T) {
+	haStore, err := store.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	// Seed local scim.json and auto-migrate into HA store
+	localFile := filepath.Join(t.TempDir(), "scim-seed.json")
+	seed := NewStore("", nil)
+	seed.SetAllowUnauthenticatedDev(true)
+	_ = seed.SetStateFile(localFile)
+	seedRec := httptest.NewRecorder()
+	seed.HTTPHandler().ServeHTTP(seedRec, httptest.NewRequest(http.MethodPost, "/scim/v2/Users", bytes.NewBufferString(`{"id":"usr-seed","userName":"seed@corp.internal","active":true}`)))
+	if seedRec.Code != http.StatusCreated {
+		t.Fatalf("seed user create: %d", seedRec.Code)
+	}
+
+	var deprovList []string
+	rep1 := NewStore("scim-ha-tok", func(u string) { deprovList = append(deprovList, u) })
+	rep2 := NewStore("scim-ha-tok", nil)
+	if err := rep1.SetPersister(haStore); err != nil {
+		t.Fatalf("rep1 SetPersister: %v", err)
+	}
+	if err := rep1.SetStateFile(localFile); err != nil {
+		t.Fatalf("rep1 SetStateFile auto-migrate: %v", err)
+	}
+	if err := rep2.SetPersister(haStore); err != nil {
+		t.Fatalf("rep2 SetPersister: %v", err)
+	}
+	if len(rep2.ListUsers()) != 1 {
+		t.Fatalf("expected rep2 to load migrated SCIM user, got %+v", rep2.ListUsers())
+	}
+
+	// 1. SetEnabledCheck -> HTTP 503 when disabled, 200 when re-enabled
+	enabled := false
+	rep1.SetEnabledCheck(func() bool { return enabled })
+	req503 := httptest.NewRequest(http.MethodGet, "/scim/v2/Users", nil)
+	req503.Header.Set("Authorization", "Bearer scim-ha-tok")
+	rec503 := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(rec503, req503)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when SCIMEnabled=false, got %d", rec503.Code)
+	}
+	enabled = true
+
+	// Invalid bearer token -> 401
+	badTokReq := httptest.NewRequest(http.MethodGet, "/scim/v2/Users", nil)
+	badTokReq.Header.Set("Authorization", "Bearer wrong-tok")
+	badTokRec := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(badTokRec, badTokReq)
+	if badTokRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong SCIM bearer token, got %d", badTokRec.Code)
+	}
+
+	doSCIM := func(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		r.Header.Set("Authorization", "Bearer scim-ha-tok")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	h1 := rep1.HTTPHandler()
+	h2 := rep2.HTTPHandler()
+
+	// 2. Users GET/PUT/PATCH/DELETE + cross-replica /v1/scim/revoked sync!
+	uCreate := doSCIM(h1, http.MethodPost, "/scim/v2/Users", `{"userName":"contractor@corp.internal","displayName":"Contractor","active":true}`)
+	if uCreate.Code != http.StatusCreated {
+		t.Fatalf("create contractor: %d %s", uCreate.Code, uCreate.Body.String())
+	}
+	var contractor User
+	_ = json.Unmarshal(uCreate.Body.Bytes(), &contractor)
+
+	// GET user by ID on rep2 after sync
+	time.Sleep(130 * time.Millisecond)
+	if gRec := doSCIM(h2, http.MethodGet, "/scim/v2/Users/"+contractor.ID, ""); gRec.Code != http.StatusOK {
+		t.Fatalf("rep2 GET user by ID: %d", gRec.Code)
+	}
+
+	// PUT user active=false on rep1 -> immediately appears in rep2 /v1/scim/revoked (0ms delay!)
+	putDeact := doSCIM(h1, http.MethodPut, "/scim/v2/Users/"+contractor.ID, `{"userName":"contractor@corp.internal","displayName":"Contractor Off","active":false}`)
+	if putDeact.Code != http.StatusOK {
+		t.Fatalf("PUT user deactivate: %d", putDeact.Code)
+	}
+	revRec := httptest.NewRecorder()
+	rep2.RevokedHTTPHandler().ServeHTTP(revRec, httptest.NewRequest(http.MethodGet, "/v1/scim/revoked", nil))
+	if revRec.Code != http.StatusOK || !bytes.Contains(revRec.Body.Bytes(), []byte("contractor@corp.internal")) {
+		t.Fatalf("expected instant cross-replica revocation on rep2 /v1/scim/revoked, got %d %s", revRec.Code, revRec.Body.String())
+	}
+	rev405 := httptest.NewRecorder()
+	rep2.RevokedHTTPHandler().ServeHTTP(rev405, httptest.NewRequest(http.MethodPost, "/v1/scim/revoked", nil))
+	if rev405.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /v1/scim/revoked, got %d", rev405.Code)
+	}
+
+	// Reactivate via PATCH map value -> clears revocation across replicas!
+	patchReact := doSCIM(h2, http.MethodPatch, "/scim/v2/Users/"+contractor.ID, `{"Operations":[{"op":"replace","value":{"active":true,"displayName":"Contractor Back"}}]}`)
+	if patchReact.Code != http.StatusOK {
+		t.Fatalf("PATCH user reactivate: %d", patchReact.Code)
+	}
+	if revs := rep1.DeactivatedUsers(); len(revs) != 0 {
+		t.Fatalf("expected 0 revoked users after reactivation, got %v", revs)
+	}
+
+	// 3. SCIM Groups create / GET / PUT / PATCH (add, replace, filter-remove, clear) / DELETE + SetOnGroupChange callback!
+	type grpEvent struct {
+		name, display string
+		members       []string
+	}
+	var grpEvents []grpEvent
+	rep1.SetOnGroupChange(func(name, displayName string, members []string) {
+		grpEvents = append(grpEvents, grpEvent{name: name, display: displayName, members: append([]string(nil), members...)})
+	})
+	rep2.SetOnGroupChange(func(name, displayName string, members []string) {
+		grpEvents = append(grpEvents, grpEvent{name: name, display: displayName, members: append([]string(nil), members...)})
+	})
+
+	gCreate := doSCIM(h1, http.MethodPost, "/scim/v2/Groups", `{"displayName":"payments-scim","members":[{"value":"usr-seed"},{"value":"ext-id","display":"carol@corp.internal"}]}`)
+	if gCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /scim/v2/Groups: %d %s", gCreate.Code, gCreate.Body.String())
+	}
+	var grp Group
+	_ = json.Unmarshal(gCreate.Body.Bytes(), &grp)
+	if len(grpEvents) != 1 || len(grpEvents[0].members) != 2 || grpEvents[0].members[0] != "seed@corp.internal" || grpEvents[0].members[1] != "carol@corp.internal" {
+		t.Fatalf("unexpected onGroupChange on create: %+v", grpEvents)
+	}
+
+	// List & Get on rep2
+	time.Sleep(130 * time.Millisecond)
+	if listG := doSCIM(h2, http.MethodGet, "/scim/v2/Groups", ""); listG.Code != http.StatusOK {
+		t.Fatalf("GET /scim/v2/Groups on rep2: %d", listG.Code)
+	}
+	if getG := doSCIM(h2, http.MethodGet, "/scim/v2/Groups/"+grp.ID, ""); getG.Code != http.StatusOK {
+		t.Fatalf("GET /scim/v2/Groups/<id> on rep2: %d", getG.Code)
+	}
+
+	// PUT replace group on rep2
+	putG := doSCIM(h2, http.MethodPut, "/scim/v2/Groups/"+grp.ID, `{"displayName":"payments-scim","members":[{"value":"usr-seed"}]}`)
+	if putG.Code != http.StatusOK {
+		t.Fatalf("PUT /scim/v2/Groups/<id>: %d %s", putG.Code, putG.Body.String())
+	}
+
+	// PATCH add + filter-remove + displayName update on rep1
+	patchG1 := doSCIM(h1, http.MethodPatch, "/scim/v2/Groups/"+grp.ID,
+		`{"Operations":[{"op":"add","path":"members","value":[{"value":"dave@corp.internal"}]},{"op":"remove","path":"members[value eq \"usr-seed\"]"},{"op":"replace","path":"displayName","value":"payments-scim-v2"}]}`)
+	if patchG1.Code != http.StatusOK {
+		t.Fatalf("PATCH /scim/v2/Groups/<id>: %d %s", patchG1.Code, patchG1.Body.String())
+	}
+	lastEv := grpEvents[len(grpEvents)-1]
+	if lastEv.display != "payments-scim-v2" || len(lastEv.members) != 1 || lastEv.members[0] != "dave@corp.internal" {
+		t.Fatalf("unexpected group state after PATCH: %+v", lastEv)
+	}
+
+	// PATCH remove all members + map replace
+	_ = doSCIM(h1, http.MethodPatch, "/scim/v2/Groups/"+grp.ID, `{"Operations":[{"op":"remove","path":"members"},{"op":"replace","value":{"displayName":"payments-scim-v3","members":[{"value":"eve@corp.internal"}]}}]}`)
+
+	// DELETE group on rep2 -> fires onGroupChange with empty displayName & nil members
+	delG := doSCIM(h2, http.MethodDelete, "/scim/v2/Groups/"+grp.ID, "")
+	if delG.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /scim/v2/Groups/<id>: %d", delG.Code)
+	}
+	delEv := grpEvents[len(grpEvents)-1]
+	if delEv.name != "payments-scim-v3" || delEv.display != "" || delEv.members != nil {
+		t.Fatalf("unexpected onGroupChange on delete: %+v", delEv)
+	}
+
+	// Error & 404/405 branches
+	for _, tc := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{http.MethodPost, "/scim/v2/Users", `{bad`, http.StatusBadRequest},
+		{http.MethodPut, "/scim/v2/Users", ``, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/scim/v2/Users/missing", ``, http.StatusNotFound},
+		{http.MethodPut, "/scim/v2/Users/missing", `{"userName":"a@b"}`, http.StatusNotFound},
+		{http.MethodPut, "/scim/v2/Users/" + contractor.ID, `{bad`, http.StatusBadRequest},
+		{http.MethodPatch, "/scim/v2/Users/missing", `{"Operations":[]}`, http.StatusNotFound},
+		{http.MethodPatch, "/scim/v2/Users/" + contractor.ID, `{bad`, http.StatusBadRequest},
+		{http.MethodPost, "/scim/v2/Users/" + contractor.ID, ``, http.StatusMethodNotAllowed},
+		{http.MethodPost, "/scim/v2/Groups", `{bad`, http.StatusBadRequest},
+		{http.MethodPut, "/scim/v2/Groups", ``, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/scim/v2/Groups/missing", ``, http.StatusNotFound},
+		{http.MethodPut, "/scim/v2/Groups/missing", `{"displayName":"g"}`, http.StatusNotFound},
+		{http.MethodPut, "/scim/v2/Groups/missing", `{bad`, http.StatusBadRequest},
+		{http.MethodPatch, "/scim/v2/Groups/missing", `{"Operations":[]}`, http.StatusNotFound},
+		{http.MethodPatch, "/scim/v2/Groups/missing", `{bad`, http.StatusBadRequest},
+		{http.MethodPost, "/scim/v2/Groups/missing", ``, http.StatusMethodNotAllowed},
+	} {
+		w := doSCIM(h1, tc.method, tc.path, tc.body)
+		if w.Code != tc.want {
+			t.Fatalf("%s %s: expected %d, got %d (%s)", tc.method, tc.path, tc.want, w.Code, w.Body.String())
+		}
+	}
+
+	_ = rep1.SetPersister(nil)
+	corrupt := filepath.Join(t.TempDir(), "corrupt-scim.json")
+	_ = os.WriteFile(corrupt, []byte("{bad"), 0o600)
+	if err := NewStore("t", nil).SetStateFile(corrupt); err == nil {
+		t.Fatal("expected corrupt scim.json error")
 	}
 }

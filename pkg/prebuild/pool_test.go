@@ -3,12 +3,19 @@
 package prebuild
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/store"
 )
 
 func TestPool_AtomicClaimAndPowerStorePVCManifest(t *testing.T) {
@@ -134,5 +141,120 @@ func TestPool_300ConcurrentThinClonesAcrossBoundedLineages(t *testing.T) {
 	}
 	if count != 300 {
 		t.Fatalf("expected 300 thin-clone claims, got %d", count)
+	}
+}
+
+func TestPool_MultiReplicaHASyncDeleteAndHTTPHandler(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	haStore, _ := store.NewFileStore("")
+
+	// Auto-migrate local prebuilds.json into HA store
+	stateFile := filepath.Join(t.TempDir(), "prebuilds.json")
+	seed := NewPool(nil, clock)
+	_ = seed.SetStateFile(stateFile)
+	_ = seed.Register(GoldenSnapshot{
+		ID:                    "pb-seed-1",
+		TemplateName:          "go-microservices-cdp",
+		SnapshotName:          "snap-go-v1",
+		SnapshotContentHandle: "vol-123/snap-456",
+		MaxClones:             4,
+	})
+
+	rep1 := NewPool(nil, clock)
+	rep1.SetOnChange(func() {})
+	if err := rep1.SetPersister(haStore); err != nil {
+		t.Fatalf("rep1 SetPersister: %v", err)
+	}
+	if err := rep1.SetStateFile(stateFile); err != nil {
+		t.Fatalf("rep1 SetStateFile: %v", err)
+	}
+
+	rep2 := NewPool(nil, clock)
+	if err := rep2.SetPersister(haStore); err != nil {
+		t.Fatalf("rep2 SetPersister: %v", err)
+	}
+	avail := rep2.Available()
+	if len(avail) != 1 || avail[0].SnapshotContentHandle != "vol-123/snap-456" {
+		t.Fatalf("expected rep2 to see migrated prebuild with SnapshotContentHandle, got %+v", avail)
+	}
+
+	// Register via HTTP POST on rep1
+	h1 := rep1.HTTPHandler()
+	h2 := rep2.HTTPHandler()
+
+	postBody := `{"id":"pb-http-2","template_name":"python-data-ml","snapshot_name":"snap-py-v1","snapshot_content_handle":"ps-handle-99"}`
+	postRec := httptest.NewRecorder()
+	h1.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/v1/prebuilds", bytes.NewBufferString(postBody)))
+	if postRec.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/prebuilds failed: %d %s", postRec.Code, postRec.Body.String())
+	}
+
+	// Claim via HTTP POST on rep2!
+	claimBody := `{"template_name":"python-data-ml","target_namespace":"alice-che","target_pvc_name":"ws-ml-pvc","actor":"alice@corp"}`
+	claimRec := httptest.NewRecorder()
+	h2.ServeHTTP(claimRec, httptest.NewRequest(http.MethodPost, "/v1/prebuilds/claim", bytes.NewBufferString(claimBody)))
+	if claimRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/prebuilds/claim on rep2 failed: %d %s", claimRec.Code, claimRec.Body.String())
+	}
+	// Release single-clone snapshot & verify available again
+	rep1.ReleaseClone("pb-http-2")
+	rep1.ReleaseClone("")
+
+	// Delete via HTTP DELETE ?id=pb-http-2 on rep2 -> vanishes on rep1
+	delRec := httptest.NewRecorder()
+	h2.ServeHTTP(delRec, httptest.NewRequest(http.MethodDelete, "/v1/prebuilds?id=pb-http-2", nil))
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/prebuilds?id=pb-http-2 failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	time.Sleep(130 * time.Millisecond)
+	getRec := httptest.NewRecorder()
+	h1.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/v1/prebuilds", nil))
+	var list []GoldenSnapshot
+	_ = json.Unmarshal(getRec.Body.Bytes(), &list)
+	if len(list) != 1 || list[0].ID != "pb-seed-1" {
+		t.Fatalf("expected only pb-seed-1 remaining across HA replicas, got %+v", list)
+	}
+
+	// Delete via path /v1/prebuilds/pb-seed-1 + error branches (400, 404, 405)
+	pathDel := httptest.NewRecorder()
+	h1.ServeHTTP(pathDel, httptest.NewRequest(http.MethodDelete, "/v1/prebuilds/pb-seed-1", nil))
+	if pathDel.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/prebuilds/pb-seed-1 failed: %d", pathDel.Code)
+	}
+
+	for _, tc := range []struct {
+		method string
+		target string
+		body   string
+		want   int
+	}{
+		{http.MethodPost, "/v1/prebuilds", `{bad`, http.StatusBadRequest},
+		{http.MethodPost, "/v1/prebuilds", `{"template_name":""}`, http.StatusBadRequest},
+		{http.MethodDelete, "/v1/prebuilds", ``, http.StatusBadRequest},
+		{http.MethodDelete, "/v1/prebuilds?id=missing", ``, http.StatusNotFound},
+		{http.MethodPut, "/v1/prebuilds", ``, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/prebuilds/claim", ``, http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/prebuilds/claim", `{bad`, http.StatusBadRequest},
+		{http.MethodPost, "/v1/prebuilds/claim", `{"template_name":"none","target_namespace":"n","target_pvc_name":"p"}`, http.StatusNotFound},
+		{http.MethodGet, "/v1/prebuilds/other", ``, http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		h1.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, bytes.NewBufferString(tc.body)))
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s: expected %d, got %d (%s)", tc.method, tc.target, tc.want, rec.Code, rec.Body.String())
+		}
+	}
+
+	if err := rep1.Delete(""); err == nil {
+		t.Fatal("expected empty Delete error")
+	}
+	if _, err := rep1.Claim(context.Background(), ClaimRequest{}); err == nil {
+		t.Fatal("expected empty ClaimRequest error")
+	}
+	corrupt := filepath.Join(t.TempDir(), "bad.json")
+	_ = os.WriteFile(corrupt, []byte("{bad"), 0o600)
+	if err := NewPool(nil, nil).SetStateFile(corrupt); err == nil {
+		t.Fatal("expected corrupt stateFile error")
 	}
 }

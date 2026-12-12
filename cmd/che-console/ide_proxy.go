@@ -37,12 +37,14 @@ func isOpenVSCodeAssetOrUpgrade(r *http.Request) bool {
 }
 
 type cachedWSRoute struct {
-	ownerUPN  string
-	podIP     string
-	idePort   int
-	agentMode string
-	found     bool
-	expiresAt time.Time
+	ownerUPN      string
+	podIP         string
+	idePort       int
+	agentMode     string
+	templateName  string
+	copilotPolicy string
+	found         bool
+	expiresAt     time.Time
 }
 
 // newAuthenticatedIDEProxy creates an HTTP + WebSocket reverse proxy mounted at /ide/
@@ -60,7 +62,54 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 
 	lcBase := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
 	httpClient := &http.Client{Timeout: 2 * time.Second}
-	var routeCache sync.Map // lower(wsName) -> cachedWSRoute
+	insightClient := &http.Client{Timeout: 600 * time.Millisecond}
+	var routeCache sync.Map    // lower(wsName) -> cachedWSRoute
+	var insightsDedup sync.Map // lower(actor)+"|"+lower(wsName) -> nextRecordAt (time.Time)
+
+	recordIDEInsight := func(actor, wsName string, route cachedWSRoute, internalTok string) {
+		if lcBase == "" || actor == "" || wsName == "" {
+			return
+		}
+		dedupKey := strings.ToLower(strings.TrimSpace(actor)) + "|" + strings.ToLower(strings.TrimSpace(wsName))
+		now := time.Now()
+		if v, ok := insightsDedup.Load(dedupKey); ok {
+			if nextAt, valid := v.(time.Time); valid && now.Before(nextAt) {
+				return
+			}
+		}
+		insightsDedup.Store(dedupKey, now.Add(5*time.Minute))
+
+		if internalTok == "" {
+			internalTok = strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN"))
+		}
+		hdrs := map[string]string{
+			"Content-Type":      "application/json",
+			"X-Che-Role":        "admin",
+			"X-Forwarded-Email": "system:che-console",
+		}
+		if internalTok != "" {
+			hdrs["X-Che-Internal-Token"] = internalTok
+		}
+		tpl := route.templateName
+		if tpl == "" {
+			tpl = "local-dev-copilot"
+		}
+		payload, err := json.Marshal(map[string]any{
+			"user_upn":        actor,
+			"workspace":       wsName,
+			"template_name":   tpl,
+			"ide":             "browser-che-code",
+			"ide_type":        "che-code",
+			"copilot_enabled": !strings.EqualFold(route.copilotPolicy, "denied"),
+			"active_minutes":  5.0,
+		})
+		if err != nil {
+			return
+		}
+		if resp, err := doLifecycleRequest(insightClient, lcBase, http.MethodPost, "/v1/insights/record", payload, hdrs); err == nil {
+			_ = resp.Body.Close()
+		}
+	}
 
 	doInternalLifecycleGet := func(relPath, internalTok string) (*http.Response, error) {
 		if internalTok == "" {
@@ -94,20 +143,24 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 		if resp, err := doInternalLifecycleGet("/v1/ws/"+url.PathEscape(key), internalTok); err == nil {
 			if resp.StatusCode == http.StatusOK {
 				var doc struct {
-					Name      string `json:"name"`
-					OwnerUPN  string `json:"owner_upn"`
-					PodIP     string `json:"pod_ip"`
-					IDEPort   int    `json:"ide_port"`
-					AgentMode string `json:"agent_mode"`
+					Name          string `json:"name"`
+					OwnerUPN      string `json:"owner_upn"`
+					PodIP         string `json:"pod_ip"`
+					IDEPort       int    `json:"ide_port"`
+					AgentMode     string `json:"agent_mode"`
+					TemplateName  string `json:"template_name"`
+					CopilotPolicy string `json:"copilot_policy"`
 				}
 				if json.NewDecoder(resp.Body).Decode(&doc) == nil && doc.Name != "" {
 					entry = cachedWSRoute{
-						ownerUPN:  strings.TrimSpace(doc.OwnerUPN),
-						podIP:     strings.TrimSpace(doc.PodIP),
-						idePort:   doc.IDEPort,
-						agentMode: strings.TrimSpace(doc.AgentMode),
-						found:     true,
-						expiresAt: now.Add(5 * time.Second),
+						ownerUPN:      strings.TrimSpace(doc.OwnerUPN),
+						podIP:         strings.TrimSpace(doc.PodIP),
+						idePort:       doc.IDEPort,
+						agentMode:     strings.TrimSpace(doc.AgentMode),
+						templateName:  strings.TrimSpace(doc.TemplateName),
+						copilotPolicy: strings.TrimSpace(doc.CopilotPolicy),
+						found:         true,
+						expiresAt:     now.Add(5 * time.Second),
 					}
 					_ = resp.Body.Close()
 					routeCache.Store(key, entry)
@@ -121,22 +174,26 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 		if resp, err := doInternalLifecycleGet("/v1/ws", internalTok); err == nil {
 			if resp.StatusCode == http.StatusOK {
 				var list []struct {
-					Name      string `json:"name"`
-					OwnerUPN  string `json:"owner_upn"`
-					PodIP     string `json:"pod_ip"`
-					IDEPort   int    `json:"ide_port"`
-					AgentMode string `json:"agent_mode"`
+					Name          string `json:"name"`
+					OwnerUPN      string `json:"owner_upn"`
+					PodIP         string `json:"pod_ip"`
+					IDEPort       int    `json:"ide_port"`
+					AgentMode     string `json:"agent_mode"`
+					TemplateName  string `json:"template_name"`
+					CopilotPolicy string `json:"copilot_policy"`
 				}
 				_ = json.NewDecoder(resp.Body).Decode(&list)
 				for _, item := range list {
 					if strings.EqualFold(item.Name, key) {
 						entry = cachedWSRoute{
-							ownerUPN:  strings.TrimSpace(item.OwnerUPN),
-							podIP:     strings.TrimSpace(item.PodIP),
-							idePort:   item.IDEPort,
-							agentMode: strings.TrimSpace(item.AgentMode),
-							found:     true,
-							expiresAt: now.Add(5 * time.Second),
+							ownerUPN:      strings.TrimSpace(item.OwnerUPN),
+							podIP:         strings.TrimSpace(item.PodIP),
+							idePort:       item.IDEPort,
+							agentMode:     strings.TrimSpace(item.AgentMode),
+							templateName:  strings.TrimSpace(item.TemplateName),
+							copilotPolicy: strings.TrimSpace(item.CopilotPolicy),
+							found:         true,
+							expiresAt:     now.Add(5 * time.Second),
 						}
 						_ = resp.Body.Close()
 						routeCache.Store(key, entry)
@@ -210,6 +267,7 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 				http.Error(w, fmt.Sprintf("forbidden: workspace %q is owned by %q", wsName, route.ownerUPN), http.StatusForbidden)
 				return
 			}
+			recordIDEInsight(actor, wsName, route, internalTok)
 			http.SetCookie(w, &http.Cookie{
 				Name:     ideWorkspaceCookieName,
 				Value:    wsName,

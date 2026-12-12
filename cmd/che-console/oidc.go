@@ -52,6 +52,7 @@ type oidcDiscoveryDoc struct {
 }
 
 func (a *authConfig) getOIDC() OIDCConfig {
+	a.syncOIDCStateFromLifecycle(false)
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	cfg := a.OIDC
@@ -71,6 +72,7 @@ func (a *authConfig) getOIDC() OIDCConfig {
 }
 
 func (a *authConfig) setOIDC(in OIDCConfig) error {
+	a.syncOIDCStateFromLifecycle(true)
 	a.mu.Lock()
 	if strings.TrimSpace(in.ClientSecret) == "" {
 		in.ClientSecret = a.OIDC.ClientSecret
@@ -93,6 +95,9 @@ func (a *authConfig) setOIDC(in OIDCConfig) error {
 	}
 	err := a.persistOIDCLocked()
 	a.mu.Unlock()
+	if err == nil {
+		a.pushOIDCStateToLifecycle()
+	}
 	return err
 }
 
@@ -104,37 +109,43 @@ func (a *authConfig) oidcEncKey() []byte {
 
 func (a *authConfig) loadOIDCFile() error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if strings.TrimSpace(a.OIDCFile) == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(a.OIDCFile)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	if strings.TrimSpace(a.OIDCFile) != "" {
+		raw, err := os.ReadFile(a.OIDCFile)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				a.mu.Unlock()
+				return err
+			}
+		} else {
+			blk, err := aes.NewCipher(a.oidcEncKey())
+			if err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			gcm, err := cipher.NewGCM(blk)
+			if err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			if len(raw) < gcm.NonceSize() {
+				a.mu.Unlock()
+				return errors.New("corrupt encrypted oidc config")
+			}
+			plain, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
+			if err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			var cfg OIDCConfig
+			if err := json.Unmarshal(plain, &cfg); err != nil {
+				a.mu.Unlock()
+				return err
+			}
+			a.OIDC = cfg
 		}
-		return err
 	}
-	blk, err := aes.NewCipher(a.oidcEncKey())
-	if err != nil {
-		return err
-	}
-	gcm, err := cipher.NewGCM(blk)
-	if err != nil {
-		return err
-	}
-	if len(raw) < gcm.NonceSize() {
-		return errors.New("corrupt encrypted oidc config")
-	}
-	plain, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
-	if err != nil {
-		return err
-	}
-	var cfg OIDCConfig
-	if err := json.Unmarshal(plain, &cfg); err != nil {
-		return err
-	}
-	a.OIDC = cfg
+	a.mu.Unlock()
+	a.syncOIDCStateFromLifecycle(true)
 	return nil
 }
 
@@ -181,6 +192,85 @@ func validateOIDCEndpointScheme(rawURL string, allowHTTP bool) error {
 	return fmt.Errorf("OIDC URL %q must use https://", rawURL)
 }
 
+func isMultiTenantEntraBase(base string) (string, bool) {
+	trimmed := strings.TrimRight(strings.TrimSpace(base), "/")
+	lower := strings.ToLower(trimmed)
+	for _, suffix := range []string{"/common/v2.0", "/organizations/v2.0"} {
+		if strings.HasSuffix(lower, suffix) {
+			return trimmed[:len(trimmed)-len(suffix)], true
+		}
+	}
+	return "", false
+}
+
+func isCanonicalUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveExpectedOIDCIssuer(cfg OIDCConfig, discoveredIssuer, rawIDToken string) (string, error) {
+	prefix, multi := isMultiTenantEntraBase(cfg.IssuerURL)
+	if !multi {
+		return discoveredIssuer, nil
+	}
+	discClean := strings.TrimRight(strings.TrimSpace(discoveredIssuer), "/")
+	if !strings.EqualFold(discClean, prefix+"/{tenantid}/v2.0") {
+		return discoveredIssuer, nil
+	}
+	parts := strings.Split(strings.TrimSpace(rawIDToken), ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return "", errors.New("malformed OIDC id_token")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", errors.New("invalid OIDC id_token payload encoding")
+	}
+	var unverified struct {
+		Issuer   string `json:"iss"`
+		TenantID string `json:"tid"`
+	}
+	if err := json.Unmarshal(payload, &unverified); err != nil {
+		return "", errors.New("invalid OIDC id_token payload JSON")
+	}
+	issTrimmed := strings.TrimRight(strings.TrimSpace(unverified.Issuer), "/")
+	wantPrefix := prefix + "/"
+	const wantSuffix = "/v2.0"
+	if len(issTrimmed) <= len(wantPrefix)+len(wantSuffix) ||
+		!strings.EqualFold(issTrimmed[:len(wantPrefix)], wantPrefix) ||
+		!strings.EqualFold(issTrimmed[len(issTrimmed)-len(wantSuffix):], wantSuffix) {
+		return "", fmt.Errorf("OIDC id_token issuer %q does not match multi-tenant authority %q", unverified.Issuer, prefix)
+	}
+	tenantUUID := issTrimmed[len(wantPrefix) : len(issTrimmed)-len(wantSuffix)]
+	if !isCanonicalUUID(tenantUUID) {
+		return "", fmt.Errorf("OIDC id_token issuer tenant %q is not a valid UUID", tenantUUID)
+	}
+	if tid := strings.TrimSpace(unverified.TenantID); tid != "" && !strings.EqualFold(tid, tenantUUID) {
+		return "", errors.New("OIDC id_token tid claim does not match issuer tenant UUID")
+	}
+	if cfgTenant := strings.TrimSpace(cfg.TenantID); cfgTenant != "" &&
+		!strings.EqualFold(cfgTenant, "common") &&
+		!strings.EqualFold(cfgTenant, "organizations") &&
+		!strings.EqualFold(cfgTenant, tenantUUID) {
+		return "", fmt.Errorf("OIDC id_token tenant %q does not match configured tenant_id %q", tenantUUID, cfgTenant)
+	}
+	return strings.TrimSpace(unverified.Issuer), nil
+}
+
 func fetchOIDCDiscovery(client *http.Client, issuerURL string, allowHTTP bool) (*oidcDiscoveryDoc, error) {
 	base := strings.TrimRight(strings.TrimSpace(issuerURL), "/")
 	if base == "" {
@@ -203,7 +293,14 @@ func fetchOIDCDiscovery(client *http.Client, issuerURL string, allowHTTP bool) (
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOIDCRespBytes)).Decode(&doc); err != nil {
 		return nil, errors.New("invalid OIDC discovery JSON document")
 	}
-	if strings.TrimRight(strings.TrimSpace(doc.Issuer), "/") != base {
+	gotIssuer := strings.TrimRight(strings.TrimSpace(doc.Issuer), "/")
+	issuerMatches := gotIssuer == base
+	if !issuerMatches {
+		if prefix, multi := isMultiTenantEntraBase(base); multi {
+			issuerMatches = strings.EqualFold(gotIssuer, prefix+"/{tenantid}/v2.0")
+		}
+	}
+	if !issuerMatches {
 		return nil, fmt.Errorf("OIDC discovery issuer mismatch: got %q, expected %q", doc.Issuer, base)
 	}
 	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
@@ -260,6 +357,7 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodGet:
+			a.syncOIDCStateFromLifecycle(true)
 			cfg := a.getOIDC()
 			hasSecret := strings.TrimSpace(cfg.ClientSecret) != ""
 			cfg.ClientSecret = ""
@@ -490,8 +588,14 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 			return
 		}
 
+		expectedIssuer, err := resolveExpectedOIDCIssuer(cfg, doc.Issuer, tokDoc.IDToken)
+		if err != nil {
+			a.emitAuditEvent(r, "auth.login.failed", "", nil, "denied", "oidc_issuer_invalid")
+			http.Error(w, fmt.Sprintf("id_token verification failed: %v", err), http.StatusUnauthorized)
+			return
+		}
 		verifier, err := sshca.NewOIDCVerifier(sshca.OIDCVerifierConfig{
-			Issuer:     doc.Issuer,
+			Issuer:     expectedIssuer,
 			Audience:   cfg.ClientID,
 			JWKSURL:    doc.JWKSURI,
 			HTTPClient: httpClient,
@@ -502,20 +606,24 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		}
 		claims, err := verifier.Verify(r.Context(), tokDoc.IDToken)
 		if err != nil {
+			a.emitAuditEvent(r, "auth.login.failed", "", nil, "denied", "oidc_token_invalid")
 			http.Error(w, fmt.Sprintf("id_token verification failed: %v", err), http.StatusUnauthorized)
 			return
 		}
 		if expectedNonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
+			a.emitAuditEvent(r, "auth.login.failed", claims.Principal(), nil, "denied", "oidc_nonce_mismatch")
 			http.Error(w, "invalid or missing OIDC id_token nonce", http.StatusUnauthorized)
 			return
 		}
 
 		email := claims.Principal()
 		if a.isUserRevoked(email) {
+			a.emitAuditEvent(r, "auth.login.failed", email, claims.Groups, "denied", "account_revoked")
 			http.Error(w, "user account is deactivated or revoked", http.StatusForbidden)
 			return
 		}
 		a.syncGroupsWithLifecycle(email, "oidc", claims.Groups)
+		a.emitAuditEvent(r, "auth.oidc.login", email, claims.Groups, "allowed", "entra_oidc")
 		tok := a.signSession(sessionUser{
 			Email:  email,
 			Groups: claims.Groups,

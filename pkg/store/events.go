@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,11 +20,20 @@ const (
 	MaxSSESubscribersPerUser = 16
 )
 
+// Event represents a cross-replica HA synchronization signal emitted by AttachStore.
+type Event struct {
+	Resource string `json:"resource"`
+	Action   string `json:"action"`
+	Revision uint64 `json:"revision,omitempty"`
+}
+
 // DeltaEvent is pushed over GET /v1/events/stream (SSE) whenever workspaces, quotas,
 // templates, or groups change, allowing 300+ open Console tabs to remain idle without polling.
 type DeltaEvent struct {
 	Seq       uint64    `json:"seq"`
 	Topic     string    `json:"topic"`
+	Resource  string    `json:"resource,omitempty"`
+	Action    string    `json:"action,omitempty"`
 	Timestamp time.Time `json:"timestamp"`
 	Data      any       `json:"data,omitempty"`
 }
@@ -103,6 +113,15 @@ func extractEventOwner(data any) string {
 
 // Publish fans out a topic delta to all authorized subscribers without blocking slow readers.
 func (h *EventHub) Publish(topic string, data any) {
+	var res, act string
+	if ev, ok := data.(Event); ok {
+		res = ev.Resource
+		act = ev.Action
+	}
+	h.publishDelta(topic, res, act, data)
+}
+
+func (h *EventHub) publishDelta(topic, resource, action string, data any) {
 	seq := h.seq.Add(1)
 	now := time.Now().UTC()
 	owner := extractEventOwner(data)
@@ -110,12 +129,16 @@ func (h *EventHub) Publish(topic string, data any) {
 	fullEv := DeltaEvent{
 		Seq:       seq,
 		Topic:     topic,
+		Resource:  resource,
+		Action:    action,
 		Timestamp: now,
 		Data:      data,
 	}
 	redactedEv := DeltaEvent{
 		Seq:       seq,
 		Topic:     topic,
+		Resource:  resource,
+		Action:    action,
 		Timestamp: now,
 	}
 
@@ -130,7 +153,7 @@ func (h *EventHub) Publish(topic string, data any) {
 					continue
 				}
 			} else {
-				// Non-user-scoped delta (e.g. quota.updated): notify refresh without leaking payload details.
+				// Non-user-scoped delta (e.g. quota.updated or ha.sync): notify refresh without leaking payload details.
 				toSend = redactedEv
 			}
 		}
@@ -140,6 +163,75 @@ func (h *EventHub) Publish(topic string, data any) {
 			// Slow consumer: drop delta; client refreshes on reconnect/keepalive
 		}
 	}
+}
+
+// AttachStore monitors PeekRevision across keys on st at interval and broadcasts
+// Event{Resource: key, Action: "ha.sync"} whenever any replica advances a key's revision.
+func (h *EventHub) AttachStore(ctx context.Context, st Store, keys []string, interval time.Duration) {
+	if st == nil || len(keys) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
+
+	seenKeys := make(map[string]struct{}, len(keys))
+	cleanKeys := make([]string, 0, len(keys))
+	for _, k := range keys {
+		t := strings.TrimSpace(k)
+		if t == "" {
+			continue
+		}
+		if _, dup := seenKeys[t]; !dup {
+			seenKeys[t] = struct{}{}
+			cleanKeys = append(cleanKeys, t)
+		}
+	}
+	if len(cleanKeys) == 0 {
+		return
+	}
+
+	// Capture baseline revisions synchronously before starting background watcher so immediate
+	// post-attach writes in tests or startup sequences are never missed.
+	lastSeen := make(map[string]uint64, len(cleanKeys))
+	for _, k := range cleanKeys {
+		if rev, found, err := st.PeekRevision(k); err == nil && found {
+			lastSeen[k] = rev
+		}
+	}
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				for _, k := range cleanKeys {
+					if ctx.Err() != nil {
+						return
+					}
+					rev, found, err := st.PeekRevision(k)
+					if err != nil || !found {
+						continue
+					}
+					if rev > lastSeen[k] {
+						lastSeen[k] = rev
+						ev := Event{
+							Resource: k,
+							Action:   "ha.sync",
+							Revision: rev,
+						}
+						h.publishDelta("ha.sync", k, "ha.sync", ev)
+					}
+				}
+			}
+		}
+	}()
 }
 
 // ServeHTTP streams Server-Sent Events (text/event-stream) at GET /v1/events/stream.

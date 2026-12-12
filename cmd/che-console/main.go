@@ -26,7 +26,7 @@ var uiFS embed.FS
 
 // consoleVersion is the released che-console / che-microk8s-extensions version
 // surfaced in /healthz, /auth/me, the console top bar and the /login card.
-const consoleVersion = "v2.0.1"
+const consoleVersion = "v2.0.2"
 
 func sanitizeVSCodeWebURL(raw string) string {
 	v := strings.TrimSpace(raw)
@@ -57,7 +57,9 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 	safeWebURL := sanitizeVSCodeWebURL(vscodeWebURL)
 
 	if len(parseLifecycleUpstreams(lifecycleURL)) > 0 {
-		mux.Handle("/api/lifecycle/", http.StripPrefix("/api/lifecycle", newHALifecycleReverseProxy(lifecycleURL)))
+		lcProxy := newHALifecycleReverseProxy(lifecycleURL)
+		mux.Handle("/api/lifecycle/", http.StripPrefix("/api/lifecycle", lcProxy))
+		mux.Handle("/share/", lcProxy)
 	}
 	if u, err := url.Parse(strings.TrimRight(agentURL, "/")); err == nil && u.Host != "" {
 		ap := httputil.NewSingleHostReverseProxy(u)
@@ -84,7 +86,7 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 		_, _ = io.WriteString(w, `{"status":"ok","component":"che-console","version":"`+consoleVersion+`","console_replica":"`+jsonEscapedStringBody(rep)+`"}`)
 	})
 
-	mcpPublicURL := primaryLifecycleURL(lifecycleURL) + "/mcp"
+	mcpPublicURL := "/api/lifecycle/mcp"
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Che-Console-Replica", consoleReplicaID())
 		if isOpenVSCodeAssetOrUpgrade(r) {
@@ -114,115 +116,151 @@ func envOr(k, fb string) string {
 	return fb
 }
 
-func main() {
-	addr := flag.String("addr", envOr("CHE_CONSOLE_ADDR", "127.0.0.1:18088"), "HTTP listen address")
-	lbOnlyUpstreams := flag.String("lb-only-upstreams", os.Getenv("CHE_LB_ONLY_UPSTREAMS"), "Optional comma-separated upstream URLs; when set, runs strictly as a zero-dependency L7 HTTP/SSE/WebSocket HA load balancer")
-	lifecycleURL := flag.String("lifecycle-url", envOr("CHE_LIFECYCLE_URL", "http://127.0.0.1:18090"), "che-lifecycle-controller base URL (or comma-separated HA pool)")
-	internalAPIToken := flag.String("internal-api-token", os.Getenv("CHE_INTERNAL_API_TOKEN"), "Shared X-Che-Internal-Token used to authenticate to che-lifecycle-controller")
-	publicBaseURL := flag.String("public-base-url", os.Getenv("CHE_CONSOLE_PUBLIC_BASE_URL"), "Canonical external base URL (e.g. https://che.corp.internal) for OIDC/SAML callbacks and CSRF Origin checks")
-	trustForwarded := flag.Bool("trust-forwarded-headers", strings.EqualFold(envOr("CHE_CONSOLE_TRUST_FORWARDED_HEADERS", "false"), "true"), "Trust X-Forwarded-Email and X-Forwarded-Groups only when client IP matches --trusted-proxy-cidrs")
-	trustedProxyCIDRs := flag.String("trusted-proxy-cidrs", envOr("CHE_CONSOLE_TRUSTED_PROXY_CIDRS", "127.0.0.1/32,::1/128"), "Comma-separated CIDRs of trusted ingress proxies when --trust-forwarded-headers=true")
-	agentURL := flag.String("agent-url", envOr("CHE_AGENT_URL", "http://127.0.0.1:13333"), "che-agent HTTP base URL")
-	vscodeWebURL := flag.String("vscode-web-url", envOr("CHE_VSCODE_WEB_URL", "/ide/"), "Browser VS Code Web URL (defaults to authenticated /ide/<workspace>/ reverse proxy)")
-	vscodeUpstream := flag.String("vscode-upstream", envOr("CHE_VSCODE_UPSTREAM", "http://127.0.0.1:13100"), "Loopback OpenVSCode Server upstream protected behind /ide/<workspace>/")
-	vscodeSSHURI := flag.String("vscode-ssh-uri", envOr("CHE_VSCODE_SSH_URI", "vscode://vscode-remote/ssh-remote+che.local-dev/projects"), "Native Windows VS Code Remote-SSH URI")
-	tlsCert := flag.String("tls-cert", os.Getenv("CHE_CONSOLE_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
-	tlsKey := flag.String("tls-key", os.Getenv("CHE_CONSOLE_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
-	requireAuth := flag.Bool("require-auth", envOr("CHE_CONSOLE_REQUIRE_AUTH", "true") != "false", "Require OIDC/SAML/session authentication for Console UI and APIs")
-	authUsers := flag.String("auth-users", os.Getenv("CHE_CONSOLE_AUTH_USERS"), "Optional semicolon-separated email:password_or_bcrypt:group1,group2 entries")
-	usersFile := flag.String("users-file", envOr("CHE_CONSOLE_USERS_FILE", ""), "Optional path to persist Admin-managed bcrypt users.json across restarts")
-	bootstrapPassFile := flag.String("bootstrap-password-file", os.Getenv("CHE_CONSOLE_BOOTSTRAP_PASSWORD_FILE"), "Optional 0600 file path where a generated one-time bootstrap admin password is written when no users/SSO exist")
-	oidcFile := flag.String("oidc-file", envOr("CHE_CONSOLE_OIDC_FILE", ""), "Optional path to persist AES-256-GCM encrypted Entra ID OIDC config (oidc.enc)")
-	samlFile := flag.String("saml-file", envOr("CHE_CONSOLE_SAML_FILE", ""), "Optional path to persist AES-256-GCM encrypted SAML 2.0 SP config (saml.enc)")
-	adminGroups := flag.String("admin-groups", envOr("CHE_CONSOLE_ADMIN_GROUPS", "che-admins"), "Comma-separated Entra ID groups granted Platform Admin panel access")
-	authSecret := flag.String("auth-secret", os.Getenv("CHE_CONSOLE_AUTH_SECRET"), "HMAC secret for signing HttpOnly session cookies (persisted to 0600 .signing.key if omitted)")
-	oidcIssuer := flag.String("oidc-issuer", os.Getenv("ENTRA_OIDC_ISSUER"), "Optional Azure Entra ID OIDC issuer URL")
-	oidcClientID := flag.String("oidc-client-id", os.Getenv("ENTRA_CLIENT_ID"), "Optional Azure Entra ID OIDC client ID")
-	flag.Parse()
+type consoleCLIConfig struct {
+	Addr                  string
+	LBOnlyUpstreams       string
+	LifecycleURL          string
+	InternalAPIToken      string
+	PublicBaseURL         string
+	TrustForwardedHeaders bool
+	TrustedProxyCIDRs     string
+	AgentURL              string
+	VSCodeWebURL          string
+	VSCodeUpstream        string
+	VSCodeSSHURI          string
+	TLSCert               string
+	TLSKey                string
+	RequireAuth           bool
+	AuthUsers             string
+	UsersFile             string
+	BootstrapPassFile     string
+	OIDCFile              string
+	SAMLFile              string
+	AdminGroups           string
+	AuthSecret            string
+	OIDCIssuer            string
+	OIDCClientID          string
+}
 
-	if strings.TrimSpace(*lbOnlyUpstreams) != "" {
-		lbSrv := &http.Server{
-			Addr:              *addr,
-			Handler:           newHAPassthroughReverseProxy(*lbOnlyUpstreams),
+func parseConsoleFlags(args []string) (consoleCLIConfig, error) {
+	fs := flag.NewFlagSet("che-console", flag.ContinueOnError)
+	var cfg consoleCLIConfig
+	fs.StringVar(&cfg.Addr, "addr", envOr("CHE_CONSOLE_ADDR", "127.0.0.1:18088"), "HTTP listen address")
+	fs.StringVar(&cfg.LBOnlyUpstreams, "lb-only-upstreams", os.Getenv("CHE_LB_ONLY_UPSTREAMS"), "Optional comma-separated upstream URLs; when set, runs strictly as a zero-dependency L7 HTTP/SSE/WebSocket HA load balancer")
+	fs.StringVar(&cfg.LifecycleURL, "lifecycle-url", envOr("CHE_LIFECYCLE_URL", "http://127.0.0.1:18090"), "che-lifecycle-controller base URL (or comma-separated HA pool)")
+	fs.StringVar(&cfg.InternalAPIToken, "internal-api-token", os.Getenv("CHE_INTERNAL_API_TOKEN"), "Shared X-Che-Internal-Token used to authenticate to che-lifecycle-controller")
+	fs.StringVar(&cfg.PublicBaseURL, "public-base-url", os.Getenv("CHE_CONSOLE_PUBLIC_BASE_URL"), "Canonical external base URL (e.g. https://che.corp.internal) for OIDC/SAML callbacks and CSRF Origin checks")
+	fs.BoolVar(&cfg.TrustForwardedHeaders, "trust-forwarded-headers", strings.EqualFold(envOr("CHE_CONSOLE_TRUST_FORWARDED_HEADERS", "false"), "true"), "Trust X-Forwarded-Email and X-Forwarded-Groups only when client IP matches --trusted-proxy-cidrs")
+	fs.StringVar(&cfg.TrustedProxyCIDRs, "trusted-proxy-cidrs", envOr("CHE_CONSOLE_TRUSTED_PROXY_CIDRS", "127.0.0.1/32,::1/128"), "Comma-separated CIDRs of trusted ingress proxies when --trust-forwarded-headers=true")
+	fs.StringVar(&cfg.AgentURL, "agent-url", envOr("CHE_AGENT_URL", "http://127.0.0.1:13333"), "che-agent HTTP base URL")
+	fs.StringVar(&cfg.VSCodeWebURL, "vscode-web-url", envOr("CHE_VSCODE_WEB_URL", "/ide/"), "Browser VS Code Web URL (defaults to authenticated /ide/<workspace>/ reverse proxy)")
+	fs.StringVar(&cfg.VSCodeUpstream, "vscode-upstream", envOr("CHE_VSCODE_UPSTREAM", "http://127.0.0.1:13100"), "Loopback OpenVSCode Server upstream protected behind /ide/<workspace>/")
+	fs.StringVar(&cfg.VSCodeSSHURI, "vscode-ssh-uri", envOr("CHE_VSCODE_SSH_URI", "vscode://vscode-remote/ssh-remote+che.local-dev/projects"), "Native Windows VS Code Remote-SSH URI")
+	fs.StringVar(&cfg.TLSCert, "tls-cert", os.Getenv("CHE_CONSOLE_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
+	fs.StringVar(&cfg.TLSKey, "tls-key", os.Getenv("CHE_CONSOLE_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
+	fs.BoolVar(&cfg.RequireAuth, "require-auth", envOr("CHE_CONSOLE_REQUIRE_AUTH", "true") != "false", "Require OIDC/SAML/session authentication for Console UI and APIs")
+	fs.StringVar(&cfg.AuthUsers, "auth-users", os.Getenv("CHE_CONSOLE_AUTH_USERS"), "Optional semicolon-separated email:password_or_bcrypt:group1,group2 entries")
+	fs.StringVar(&cfg.UsersFile, "users-file", envOr("CHE_CONSOLE_USERS_FILE", ""), "Optional path to persist Admin-managed bcrypt users.json across restarts")
+	fs.StringVar(&cfg.BootstrapPassFile, "bootstrap-password-file", os.Getenv("CHE_CONSOLE_BOOTSTRAP_PASSWORD_FILE"), "Optional 0600 file path where a generated one-time bootstrap admin password is written when no users/SSO exist")
+	fs.StringVar(&cfg.OIDCFile, "oidc-file", envOr("CHE_CONSOLE_OIDC_FILE", ""), "Optional path to persist AES-256-GCM encrypted Entra ID OIDC config (oidc.enc)")
+	fs.StringVar(&cfg.SAMLFile, "saml-file", envOr("CHE_CONSOLE_SAML_FILE", ""), "Optional path to persist AES-256-GCM encrypted SAML 2.0 SP config (saml.enc)")
+	fs.StringVar(&cfg.AdminGroups, "admin-groups", envOr("CHE_CONSOLE_ADMIN_GROUPS", "che-admins"), "Comma-separated Entra ID groups granted Platform Admin panel access")
+	fs.StringVar(&cfg.AuthSecret, "auth-secret", os.Getenv("CHE_CONSOLE_AUTH_SECRET"), "HMAC secret for signing HttpOnly session cookies (persisted to 0600 .signing.key if omitted)")
+	fs.StringVar(&cfg.OIDCIssuer, "oidc-issuer", os.Getenv("ENTRA_OIDC_ISSUER"), "Optional Azure Entra ID OIDC issuer URL")
+	fs.StringVar(&cfg.OIDCClientID, "oidc-client-id", os.Getenv("ENTRA_CLIENT_ID"), "Optional Azure Entra ID OIDC client ID")
+	if err := fs.Parse(args); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func buildConsoleServer(cfg consoleCLIConfig) (*http.Server, error) {
+	if strings.TrimSpace(cfg.LBOnlyUpstreams) != "" {
+		return &http.Server{
+			Addr:              cfg.Addr,
+			Handler:           newHAPassthroughReverseProxy(cfg.LBOnlyUpstreams),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			MaxHeaderBytes:    1 << 20,
 			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
-		}
-		log.Printf("che-console HA edge load-balancer %s listening on %s -> upstreams=[%s]", consoleVersion, *addr, *lbOnlyUpstreams)
-		var err error
-		if *tlsCert != "" && *tlsKey != "" {
-			err = lbSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
-		} else {
-			err = lbSrv.ListenAndServe()
-		}
-		if err != nil {
-			log.Fatalf("che-console HA LB error: %v", err)
-		}
-		return
+		}, nil
 	}
 
-	baseHandler := newConsoleHandler(*lifecycleURL, *agentURL, *vscodeWebURL, *vscodeSSHURI, *vscodeUpstream)
+	baseHandler := newConsoleHandler(cfg.LifecycleURL, cfg.AgentURL, cfg.VSCodeWebURL, cfg.VSCodeSSHURI, cfg.VSCodeUpstream)
 	var admList []string
-	for _, g := range strings.Split(*adminGroups, ",") {
+	for _, g := range strings.Split(cfg.AdminGroups, ",") {
 		if t := strings.TrimSpace(g); t != "" {
 			admList = append(admList, t)
 		}
 	}
 	authCfg := &authConfig{
-		Enabled:               *requireAuth,
-		SigningSecret:         []byte(*authSecret),
-		Accounts:              parseAccounts(*authUsers),
-		UsersFile:             *usersFile,
-		OIDCFile:              *oidcFile,
-		SAMLFile:              *samlFile,
+		Enabled:               cfg.RequireAuth,
+		SigningSecret:         []byte(cfg.AuthSecret),
+		Accounts:              parseAccounts(cfg.AuthUsers),
+		UsersFile:             cfg.UsersFile,
+		OIDCFile:              cfg.OIDCFile,
+		SAMLFile:              cfg.SAMLFile,
 		SAMLService:           samlsp.NewService(),
-		InternalAPIToken:      strings.TrimSpace(*internalAPIToken),
-		PublicBaseURL:         strings.TrimRight(strings.TrimSpace(*publicBaseURL), "/"),
-		TrustForwardedHeaders: *trustForwarded,
-		TrustedProxyCIDRs:     parseTrustedCIDRs(*trustedProxyCIDRs),
+		InternalAPIToken:      strings.TrimSpace(cfg.InternalAPIToken),
+		PublicBaseURL:         strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"),
+		TrustForwardedHeaders: cfg.TrustForwardedHeaders,
+		TrustedProxyCIDRs:     parseTrustedCIDRs(cfg.TrustedProxyCIDRs),
 		OIDC: OIDCConfig{
-			Enabled:    *oidcIssuer != "" && *oidcClientID != "",
-			IssuerURL:  *oidcIssuer,
-			ClientID:   *oidcClientID,
+			Enabled:    cfg.OIDCIssuer != "" && cfg.OIDCClientID != "",
+			IssuerURL:  cfg.OIDCIssuer,
+			ClientID:   cfg.OIDCClientID,
 			AdminGroup: "che-admins",
 		},
 		AdminGroups:  admList,
-		OIDCIssuer:   *oidcIssuer,
-		OIDCClientID: *oidcClientID,
-		LifecycleURL: *lifecycleURL,
+		OIDCIssuer:   cfg.OIDCIssuer,
+		OIDCClientID: cfg.OIDCClientID,
+		LifecycleURL: cfg.LifecycleURL,
 	}
 	if err := authCfg.loadUsersFile(); err != nil {
-		log.Fatalf("load users file: %v", err)
+		return nil, err
 	}
 	if err := authCfg.loadOIDCFile(); err != nil {
-		log.Fatalf("load oidc file: %v", err)
+		return nil, err
 	}
 	if err := authCfg.loadSAMLFile(); err != nil {
-		log.Fatalf("load saml file: %v", err)
+		return nil, err
 	}
-	if *requireAuth && len(authCfg.Accounts) == 0 && !authCfg.getOIDC().Enabled && !authCfg.getSAML().Enabled {
-		secretPath, err := authCfg.ensureBootstrapAdmin(*bootstrapPassFile)
+	if cfg.RequireAuth && len(authCfg.Accounts) == 0 && !authCfg.getOIDC().Enabled && !authCfg.getSAML().Enabled {
+		secretPath, err := authCfg.ensureBootstrapAdmin(cfg.BootstrapPassFile)
 		if err != nil {
-			log.Fatalf("initialize bootstrap admin account: %v", err)
+			return nil, err
 		}
 		log.Printf("che-console: no accounts or SSO configured; wrote generated bootstrap admin credentials to 0600 file %s", secretPath)
 	}
 
-	srv := &http.Server{
-		Addr:              *addr,
+	return &http.Server{
+		Addr:              cfg.Addr,
 		Handler:           authCfg.wrap(baseHandler),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
+	}, nil
+}
+
+func main() {
+	cfg, err := parseConsoleFlags(os.Args[1:])
+	if err != nil {
+		log.Fatalf("parse flags: %v", err)
 	}
-	log.Printf("che-console %s listening on %s (auth=%v tls=%v trustForwarded=%v lifecycle=%s agent=%s)",
-		consoleVersion, *addr, *requireAuth, *tlsCert != "", *trustForwarded, *lifecycleURL, *agentURL)
-	var err error
-	if *tlsCert != "" && *tlsKey != "" {
-		err = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+	srv, err := buildConsoleServer(cfg)
+	if err != nil {
+		log.Fatalf("initialize che-console: %v", err)
+	}
+	if strings.TrimSpace(cfg.LBOnlyUpstreams) != "" {
+		log.Printf("che-console HA edge load-balancer %s listening on %s -> upstreams=[%s]", consoleVersion, cfg.Addr, cfg.LBOnlyUpstreams)
+	} else {
+		log.Printf("che-console %s listening on %s (auth=%v tls=%v trustForwarded=%v lifecycle=%s agent=%s)",
+			consoleVersion, cfg.Addr, cfg.RequireAuth, cfg.TLSCert != "", cfg.TrustForwardedHeaders, cfg.LifecycleURL, cfg.AgentURL)
+	}
+	if cfg.TLSCert != "" && cfg.TLSKey != "" {
+		err = srv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)
 	} else {
 		err = srv.ListenAndServe()
 	}

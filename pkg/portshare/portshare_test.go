@@ -10,9 +10,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/store"
 )
 
 func TestPortShare_OwnerGroupAuthenticatedACLsAndReverseProxy(t *testing.T) {
@@ -180,4 +185,255 @@ func TestPortShare_BlocksIMDSControlPlaneLoopbackSSRFAndCrossUserIDOR(t *testing
 	if bobDelResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected Bob blocked (403) from deleting Alice's share, got %d", bobDelResp.StatusCode)
 	}
+}
+
+func TestPortShare_MultiReplicaHASyncGetServeShareAndEdgeCases(t *testing.T) {
+	var seenCookies []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, ck := range r.Cookies() {
+			seenCookies = append(seenCookies, ck.Name)
+		}
+		fmt.Fprintf(w, "PROXIED:%s", r.URL.Path)
+	}))
+	defer upstream.Close()
+	u, _ := url.Parse(upstream.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	auditLog, _ := audit.NewLogger(audit.Config{RingCapacity: 32})
+	haStore, _ := store.NewFileStore("")
+
+	// Seed local shares.json and auto-migrate into HA store
+	stateFile := filepath.Join(t.TempDir(), "shares.json")
+	seed := NewManager(auditLog, clock)
+	_ = seed.SetStateFile(stateFile)
+	_, err := seed.Upsert(ShareGrant{
+		ID:         "pub-ide",
+		Workspace:  "ws-1",
+		OwnerUPN:   "alice@corp.example",
+		TargetIP:   u.Hostname(),
+		TargetPort: port,
+		Visibility: VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatalf("seed public share: %v", err)
+	}
+
+	rep1 := NewManager(auditLog, clock)
+	if err := rep1.SetPersister(haStore); err != nil {
+		t.Fatalf("rep1 SetPersister: %v", err)
+	}
+	if err := rep1.SetStateFile(stateFile); err != nil {
+		t.Fatalf("rep1 SetStateFile auto-migrate: %v", err)
+	}
+
+	rep2 := NewManager(auditLog, clock)
+	if err := rep2.SetPersister(haStore); err != nil {
+		t.Fatalf("rep2 SetPersister: %v", err)
+	}
+
+	// 1. Get & ServeShare on rep2 immediately see share created on rep1!
+	if g, ok := rep2.Get("pub-ide"); !ok || g.ID != "pub-ide" {
+		t.Fatalf("expected rep2.Get(pub-ide) to succeed across HA store, got ok=%v g=%+v", ok, g)
+	}
+	if _, ok := rep2.Get(""); ok {
+		t.Fatal("expected empty Get to return false")
+	}
+	if _, ok := rep2.Get("nonexistent"); ok {
+		t.Fatal("expected missing Get to return false")
+	}
+
+	// Unauthenticated request to public share without trailing slash + console cookie stripping
+	shareReq := httptest.NewRequest(http.MethodGet, "/share/pub-ide", nil)
+	shareReq.AddCookie(&http.Cookie{Name: "che_console_session", Value: "secret-jwt"})
+	shareReq.AddCookie(&http.Cookie{Name: "app_theme", Value: "dark"})
+	shareRec := httptest.NewRecorder()
+	rep2.ServeShare(shareRec, shareReq)
+	if shareRec.Code != http.StatusOK || shareRec.Body.String() != "PROXIED:/" {
+		t.Fatalf("expected 200 PROXIED:/ from rep2.ServeShare, got %d %q", shareRec.Code, shareRec.Body.String())
+	}
+	if len(seenCookies) != 1 || seenCookies[0] != "app_theme" {
+		t.Fatalf("expected che_console_session cookie stripped and app_theme kept, got %v", seenCookies)
+	}
+
+	// Authenticated visibility + expired share handling
+	_, _ = rep1.Upsert(ShareGrant{
+		ID:         "auth-only",
+		Workspace:  "ws-1",
+		OwnerUPN:   "alice@corp.example",
+		TargetIP:   u.Hostname(),
+		TargetPort: port,
+		Visibility: VisibilityAuthenticated,
+	})
+	_, _ = rep1.Upsert(ShareGrant{
+		ID:         "expired-share",
+		Workspace:  "ws-1",
+		OwnerUPN:   "alice@corp.example",
+		TargetIP:   u.Hostname(),
+		TargetPort: port,
+		Visibility: VisibilityAuthenticated,
+		ExpiresAt:  now.Add(-5 * time.Minute),
+	})
+
+	time.Sleep(130 * time.Millisecond)
+	callerBob := Identity{UPN: "bob@corp.example", Groups: []string{"devs"}, Role: "user"}
+	visibleToBob := rep2.ListForCaller(callerBob)
+	if len(visibleToBob) != 2 {
+		t.Fatalf("expected 2 non-expired shares visible to Bob on rep2, got %d: %+v", len(visibleToBob), visibleToBob)
+	}
+	if _, ok := rep2.Get("expired-share"); ok {
+		t.Fatal("expected expired share omitted from Get")
+	}
+	expRec := httptest.NewRecorder()
+	expReq := httptest.NewRequest(http.MethodGet, "/share/expired-share/", nil)
+	expReq.Header.Set("X-Forwarded-Email", "bob@corp.example")
+	rep2.ServeShare(expRec, expReq)
+	if expRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for expired share, got %d", expRec.Code)
+	}
+
+	// Validation error branches
+	for _, bad := range []ShareGrant{
+		{ID: "", Workspace: "w", OwnerUPN: "u", TargetIP: "127.0.0.1", TargetPort: port},
+		{ID: "bad/id", Workspace: "w", OwnerUPN: "u", TargetIP: "127.0.0.1", TargetPort: port},
+		{ID: "s", Workspace: "w", OwnerUPN: "u", TargetIP: "127.0.0.1", TargetPort: 0},
+		{ID: "s", Workspace: "w", OwnerUPN: "u", TargetIP: "127.0.0.1", TargetPort: port, Visibility: VisibilityGroup},
+		{ID: "s", Workspace: "w", OwnerUPN: "u", TargetIP: "127.0.0.1", TargetPort: port, Visibility: "invalid"},
+	} {
+		if _, err := rep1.Upsert(bad); err == nil {
+			t.Fatalf("expected validation failure for %+v", bad)
+		}
+	}
+
+	// Cross-replica delete via HTTPHandler + HTTP error branches
+	delReq := httptest.NewRequest(http.MethodDelete, "/v1/shares?id=auth-only", nil)
+	delReq.Header.Set("X-Forwarded-Email", "alice@corp.example")
+	delRec := httptest.NewRecorder()
+	rep2.HTTPHandler().ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on owner DELETE /v1/shares, got %d", delRec.Code)
+	}
+	time.Sleep(130 * time.Millisecond)
+	if _, ok := rep1.Get("auth-only"); ok {
+		t.Fatal("expected auth-only deleted on rep1 after rep2 delete")
+	}
+
+	// Missing share id on /share/, 405 on /v1/shares, 404 on unknown delete
+	missRec := httptest.NewRecorder()
+	rep1.ServeShare(missRec, httptest.NewRequest(http.MethodGet, "/share/", nil))
+	if missRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on /share/ without ID, got %d", missRec.Code)
+	}
+	mRec := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(mRec, httptest.NewRequest(http.MethodPut, "/v1/shares", nil))
+	if mRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on PUT /v1/shares, got %d", mRec.Code)
+	}
+	nfDel := httptest.NewRecorder()
+	rep1.HTTPHandler().ServeHTTP(nfDel, httptest.NewRequest(http.MethodDelete, "/v1/shares?id=nope", nil))
+	if nfDel.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown share delete, got %d", nfDel.Code)
+	}
+
+	corrupt := filepath.Join(t.TempDir(), "corrupt-shares.json")
+	_ = os.WriteFile(corrupt, []byte("{corrupt"), 0o600)
+	if err := NewManager(nil, nil).SetStateFile(corrupt); err == nil {
+		t.Fatal("expected corrupt shares.json error")
+	}
+
+	// Non-versioned KeyValuePersister fallback, SetOnChange, resolver empty PodIP, and HTTP POST branches
+	simpleKV := &simpleShareKV{m: map[string][]byte{}}
+	m1 := NewManager(auditLog, clock)
+	m1.SetOnChange(func() {})
+	_, _ = m1.Upsert(ShareGrant{ID: "kv-1", Workspace: "ws-1", OwnerUPN: "alice@corp.example", TargetIP: "127.0.0.1", TargetPort: 13100})
+	if err := m1.SetPersister(simpleKV); err != nil {
+		t.Fatalf("simpleKV SetPersister: %v", err)
+	}
+	if err := m1.SetStateFile(""); err != nil {
+		t.Fatalf("empty SetStateFile: %v", err)
+	}
+	m2 := NewManager(auditLog, clock)
+	if err := m2.SetPersister(simpleKV); err != nil {
+		t.Fatalf("m2 SetPersister: %v", err)
+	}
+	_ = m2.SetStateFile(filepath.Join(t.TempDir(), "ignored.json"))
+	time.Sleep(130 * time.Millisecond)
+	if len(m2.List()) != 1 {
+		t.Fatalf("expected 1 share via simpleKV, got %d", len(m2.List()))
+	}
+	_ = m2.SetPersister(nil)
+
+	// HTTP POST/DELETE branches: bad JSON, overwrite another user's share ID, workspace not found, empty podIP -> 127.0.0.1:13100 vs blocked 13333, no-resolver caller binding
+	noRes := NewManager(auditLog, clock)
+	hNoRes := noRes.HTTPHandler()
+	p1 := httptest.NewRequest(http.MethodPost, "/v1/shares", bytes.NewBufferString(`{"id":"s-own","workspace":"ws-x","target_ip":"127.0.0.1","target_port":13100}`))
+	p1.Header.Set("X-Forwarded-User", "alice@corp.example")
+	w1 := httptest.NewRecorder()
+	hNoRes.ServeHTTP(w1, p1)
+	if w1.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on no-resolver user share, got %d: %s", w1.Code, w1.Body.String())
+	}
+	// Bob tries to overwrite s-own -> 403
+	pOverwrite := httptest.NewRequest(http.MethodPost, "/v1/shares", bytes.NewBufferString(`{"id":"s-own","workspace":"ws-x","target_ip":"127.0.0.1","target_port":13100}`))
+	pOverwrite.Header.Set("X-Forwarded-Email", "bob@corp.example")
+	wOw := httptest.NewRecorder()
+	hNoRes.ServeHTTP(wOw, pOverwrite)
+	if wOw.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 overwriting another user's share ID, got %d", wOw.Code)
+	}
+	// Bad JSON & empty delete ID
+	wBad := httptest.NewRecorder()
+	hNoRes.ServeHTTP(wBad, httptest.NewRequest(http.MethodPost, "/v1/shares", bytes.NewBufferString(`{bad`)))
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on bad JSON, got %d", wBad.Code)
+	}
+	wEmptyDel := httptest.NewRecorder()
+	hNoRes.ServeHTTP(wEmptyDel, httptest.NewRequest(http.MethodDelete, "/v1/shares", nil))
+	if wEmptyDel.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on empty delete id, got %d", wEmptyDel.Code)
+	}
+
+	// Resolver with empty podIP -> binds 127.0.0.1 (allowed on 13100, blocked 403 on control-plane 13333, 404 on missing ws)
+	noRes.SetWorkspaceResolver(func(ws string) (string, string, bool) {
+		if ws == "ws-local" {
+			return "alice@corp.example", "", true
+		}
+		return "", "", false
+	})
+	pNotFound := httptest.NewRequest(http.MethodPost, "/v1/shares", bytes.NewBufferString(`{"id":"s-nf","workspace":"ws-missing","target_port":13100}`))
+	pNotFound.Header.Set("X-Forwarded-Email", "alice@corp.example")
+	wNF := httptest.NewRecorder()
+	hNoRes.ServeHTTP(wNF, pNotFound)
+	if wNF.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing workspace, got %d", wNF.Code)
+	}
+	pBlockedPort := httptest.NewRequest(http.MethodPost, "/v1/shares", bytes.NewBufferString(`{"id":"s-blk","workspace":"ws-local","target_port":13333}`))
+	pBlockedPort.Header.Set("X-Forwarded-Email", "alice@corp.example")
+	wBlk := httptest.NewRecorder()
+	hNoRes.ServeHTTP(wBlk, pBlockedPort)
+	if wBlk.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on loopback control-plane port 13333, got %d", wBlk.Code)
+	}
+}
+
+type simpleShareKV struct {
+	m map[string][]byte
+}
+
+func (s *simpleShareKV) LoadJSON(key string, dst any) (bool, error) {
+	raw, ok := s.m[key]
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(raw, dst)
+}
+
+func (s *simpleShareKV) SaveJSON(key string, val any) error {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	s.m[key] = raw
+	return nil
 }

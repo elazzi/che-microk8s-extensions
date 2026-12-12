@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Eclipse Che Enterprise Extensions for Ubuntu MicroK8s (`v2.0.1`)
+# Eclipse Che Enterprise Extensions for Ubuntu MicroK8s (`v2.0.2`)
 
 Clean-room, **Eclipse Public License 2.0 (EPL-2.0)** enterprise control plane, developer portal, PostgreSQL HA store, stateless SSH CA/relay, storage provisioner, and security policy suite extending **Eclipse Che** to full **Enterprise CDE** operational parity on **Ubuntu MicroK8s** at **300-developer × 50-million-LOC monorepo scale**—with zero AGPL dependencies:
 
-- **Enterprise Developer & Admin Console (`che-console` `v2.0.0`)** — Fixed-sidebar enterprise portal with single-call `/v1/bootstrap` + `/v1/events/stream` SSE live delta push (`EventSource`), strict Admin vs. Developer role gating, white-label `/login`, TLS 1.3 support, template/preset wizard, quotas, groups, SAML/OIDC settings, and SIEM audit views.
+- **Enterprise Developer & Admin Console (`che-console` `v2.0.2`)** — Fixed-sidebar enterprise portal with single-call `/v1/bootstrap` + `/v1/events/stream` cross-replica SSE live delta push (`EventSource`), multi-replica console state sync, external `che_sa_*` Bearer passthrough, `/share/<id>/` port-share proxy, strict Admin vs. Developer role gating, white-label `/login`, TLS 1.3 support, template/preset wizard, quotas, groups, SAML/OIDC settings, and SIEM audit views.
 - **300-User × 50M-LOC Multi-Node Scale & PostgreSQL HA (`pkg/store`, `cmd/che-ssh-relay`)** — Dual-backend HA control-plane store (`--database-mode postgres` with `che_kv_state` optimistic CAS + `che_leader_leases` distributed TTL leader election, or `--database-mode file`), deterministic unique kernel UIDs per workspace (`[100000, 599999]` preventing per-UID Linux `fs.inotify.max_user_watches` exhaustion), in-pod `che-agent` (`:2222`) + per-pod Browser IDE (`:3100`), bounded multi-clone Dell PowerStore `VolumeSnapshot` thin-clone leasing (`MaxClones: 32`), `feature.manyFiles=true` + `core.fsmonitor=true` seeding, `--auto-direct` Calico BGP `PodIP:2222` SSH fast-path, and stateless 3-replica `che-ssh-relay`.
 - **Dedicated Per-Workspace `ReadWriteOnce` Storage & Per-User Quotas** — Automatic per-user Kubernetes Namespace (`<user>-che`, `PodSecurity=restricted`), `ResourceQuota` (`user-storage-quota`), dedicated per-workspace RWO `PersistentVolumeClaim` (`ws-<name>-pvc` on **Dell PowerStore CSI** `powerstore-ext4` or `microk8s-hostpath`), isolated non-root `Pod` (`UID 10001`), retained storage quota while `Stopped` (`SuspendCompute`), and per-group + per-user quota overrides.
 - **Microsoft Entra ID OIDC (`PKCE S256`), SAML 2.0 SP, SCIM 2.0 & Enterprise Groups** — Full Authorization Code + RFC 7636 PKCE (`S256`) + RS256 JWKS (`oidc.enc`), zero-dependency SAML 2.0 SP (`saml.enc`, XMLDSig RSA-SHA256/SHA1, 5m `InResponseTo` replay guard), bearer-protected `/scim/v2/*` with instant active-session revocation, and idempotent IdP group-to-team sync.
@@ -25,7 +25,7 @@ Read **[docs/ONPREM_ENTERPRISE_ADMIN_GUIDE.md](docs/ONPREM_ENTERPRISE_ADMIN_GUID
 
 | Repository | Role | Status |
 | :--- | :--- | :--- |
-| **[elazzi/che-microk8s-extensions](https://github.com/elazzi/che-microk8s-extensions)** | 10 clean-room `EPL-2.0` Go binaries (`cmd/*`, `0` OSV CVEs), 28 library/scale-benchmark packages (`pkg/*`), Helm chart, Kustomize manifests, Terraform AWS VPN Lab, Windows scripts | `v2.0.1` (`main`) |
+| **[elazzi/che-microk8s-extensions](https://github.com/elazzi/che-microk8s-extensions)** | 10 clean-room `EPL-2.0` Go binaries (`cmd/*`, `0` OSV CVEs, `>= 85%` `-race` statement coverage), 28 library/scale-benchmark packages (`pkg/*`), Helm chart, Kustomize manifests, Terraform AWS VPN Lab, CDP HA regression suite | `v2.0.2` (`main`) |
 | **[elazzi/che-dashboard](https://github.com/elazzi/che-dashboard)** | Entra ID group-filtered template catalog API, `CHE_AI_COPILOT_ENTERPRISE_ONLY` guard, Quotas/Insights/Port-Share/Build-Log views, **"Open in Windows VS Code"** deep-link | Merged (`main`) |
 | **[elazzi/che-operator](https://github.com/elazzi/che-operator)** | Production `CheCluster` sample profile for Ubuntu MicroK8s + Dell PowerStore CSI + Azure Entra ID (`config/samples/microk8s-enterprise/`) | Merged (`main`) |
 | **[elazzi/devworkspace-operator](https://github.com/elazzi/devworkspace-operator)** | Upstream DevWorkspace reconciler (zero code forks required — integrates via `initContainers` and `controller.devfile.io/*` seams) | Upstream-compatible |
@@ -33,7 +33,7 @@ Read **[docs/ONPREM_ENTERPRISE_ADMIN_GUIDE.md](docs/ONPREM_ENTERPRISE_ADMIN_GUID
 
 ---
 
-## Architecture Overview (`v2.0.1`)
+## Architecture Overview (`v2.0.2`)
 
 ```mermaid
 flowchart TD
@@ -95,7 +95,7 @@ flowchart TD
 │   ├── che-ssh-ca/                # Entra ID OIDC -> 8h Ed25519 OpenSSH User CA (with SCIM revocation check)
 │   └── che-ssh-relay/             # Stateless horizontally scalable HTTP 101 Upgrade wildcard SSH gateway
 ├── pkg/                           # 28 clean-room EPL-2.0 packages (incl. netguard, store, scalebench, samlsp, workspaces)
-├── charts/che-microk8s-extensions/# Helm chart (v2.0.1)
+├── charts/che-microk8s-extensions/# Helm chart (v2.0.2)
 ├── deploy/                        # MicroK8s 50M-LOC sysctl, Calico GlobalNetPol, PowerStore CSI, Postgres, Windows GPO
 ├── terraform/aws-private-vpn-lab/ # Reproducible Terraform/OpenTofu AWS Private VPC + Mutual-TLS Client VPN + MicroK8s lab
 ├── docs/                          # DEPLOYMENT_GUIDE.md, TERRAFORM_AWS_LAB.md, CURRENT_STATE.md, RUNBOOK.md, assets/*.svg
@@ -119,7 +119,7 @@ GOPROXY=off make all
 
 ---
 
-## Dedicated Per-Workspace Storage, 50M-LOC Scale & Quota Model (`v2.0.1`)
+## Dedicated Per-Workspace Storage, 50M-LOC Scale & Quota Model (`v2.0.2`)
 
 1. **Collision-Proof Per-User Namespace (`<user>-<hash8>-che`) & Per-Namespace RBAC:** Deterministically derived from the authenticated UPN with an 8-hex SHA-256 suffix (`PodSecurity=restricted`), bound via a per-namespace `RoleBinding` (`ClusterRole/che-workspace-manager`) enforced by a Kubernetes CEL `ValidatingAdmissionPolicy`.
 2. **Per-User Kubernetes `ResourceQuota` (`user-storage-quota`):** Upserted via `PATCH` (`application/merge-patch+json`) to enforce effective `requests.storage`, `persistentvolumeclaims`, `limits.cpu`, and `limits.memory`.

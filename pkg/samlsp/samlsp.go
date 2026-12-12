@@ -87,6 +87,85 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
+// ExportState returns non-expired SAML AuthnRequest IDs (for SP-initiated InResponseTo validation)
+// and consumed Assertion IDs (for multi-replica replay protection) as unix-seconds expiry maps.
+func (s *Service) ExportState() (requestIDs map[string]int64, consumedAssertions map[string]int64) {
+	now := s.now()
+	requestIDs = make(map[string]int64)
+	s.requestIDs.Range(func(k, v any) bool {
+		id, kOk := k.(string)
+		exp, vOk := v.(time.Time)
+		if !kOk || !vOk || now.After(exp) {
+			s.requestIDs.Delete(k)
+			return true
+		}
+		requestIDs[id] = exp.Unix()
+		return true
+	})
+
+	s.mu.Lock()
+	consumedAssertions = make(map[string]int64, len(s.consumedAssertions))
+	for id, exp := range s.consumedAssertions {
+		if now.After(exp) {
+			delete(s.consumedAssertions, id)
+			continue
+		}
+		consumedAssertions[id] = exp.Unix()
+	}
+	s.mu.Unlock()
+	return requestIDs, consumedAssertions
+}
+
+// ImportState synchronizes multi-replica SAML AuthnRequest IDs and consumed Assertion IDs from
+// unix-seconds expiry maps. When requestIDs is non-nil, active requestIDs are replaced with the
+// non-expired entries (so consumed InResponseTo IDs are invalidated across replicas); non-expired
+// consumedAssertions are merged so replay protection is monotonic across replicas.
+func (s *Service) ImportState(requestIDs map[string]int64, consumedAssertions map[string]int64) {
+	now := s.now()
+	if requestIDs != nil {
+		s.requestIDs.Range(func(k, _ any) bool {
+			if id, ok := k.(string); !ok {
+				s.requestIDs.Delete(k)
+			} else if expUnix, keep := requestIDs[id]; !keep || !now.Before(time.Unix(expUnix, 0)) {
+				s.requestIDs.Delete(k)
+			}
+			return true
+		})
+		for id, expUnix := range requestIDs {
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			exp := time.Unix(expUnix, 0).UTC()
+			if now.Before(exp) {
+				s.requestIDs.Store(id, exp)
+			}
+		}
+	}
+
+	s.mu.Lock()
+	if s.consumedAssertions == nil {
+		s.consumedAssertions = make(map[string]time.Time)
+	}
+	for id, exp := range s.consumedAssertions {
+		if now.After(exp) {
+			delete(s.consumedAssertions, id)
+		}
+	}
+	for id, expUnix := range consumedAssertions {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		exp := time.Unix(expUnix, 0).UTC()
+		if !now.Before(exp) {
+			continue
+		}
+		if prev, exists := s.consumedAssertions[id]; !exists || exp.After(prev) {
+			s.consumedAssertions[id] = exp
+		}
+	}
+	s.mu.Unlock()
+}
+
 // GenerateMetadata returns SAML 2.0 SP EntityDescriptor XML ready for upload to
 // Microsoft Entra ID Enterprise Applications or any SAML 2.0 Identity Provider.
 func (s *Service) GenerateMetadata(cfg Config) (string, error) {

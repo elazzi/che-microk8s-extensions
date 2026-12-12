@@ -73,16 +73,17 @@ type versionedKeyValuePersister interface {
 
 // Manager stores group quotas, per-user overrides, and workspace allocations with atomic JSON or PostgreSQL persistence.
 type Manager struct {
-	mu          sync.RWMutex
-	quotas      map[string]GroupQuota // entraGroup -> GroupQuota
-	userQuotas  map[string]UserQuota  // lowercase userUPN -> UserQuota
-	allocations map[string]Allocation // owner/workspace -> Allocation
-	defaultQ    GroupQuota
-	stateFile   string
-	persister   KeyValuePersister
-	lastRev     uint64
-	lastSync    time.Time
-	onChange    func()
+	mu             sync.RWMutex
+	quotas         map[string]GroupQuota // entraGroup -> GroupQuota
+	userQuotas     map[string]UserQuota  // lowercase userUPN -> UserQuota
+	allocations    map[string]Allocation // owner/workspace -> Allocation
+	defaultQ       GroupQuota
+	stateFile      string
+	persister      KeyValuePersister
+	lastRev        uint64
+	lastSync       time.Time
+	onChange       func()
+	onQuotaChanged func(target string, isUser bool)
 }
 
 // NewManager creates a quota Manager with a conservative default fallback quota.
@@ -144,6 +145,23 @@ func (m *Manager) SetOnChange(fn func()) {
 	m.mu.Lock()
 	m.onChange = fn
 	m.mu.Unlock()
+}
+
+// SetOnQuotaChanged registers an optional callback invoked after group or per-user quota mutations.
+// When isUser is true, target is the user UPN; when false, target is the group name.
+func (m *Manager) SetOnQuotaChanged(fn func(target string, isUser bool)) {
+	m.mu.Lock()
+	m.onQuotaChanged = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) fireQuotaChanged(target string, isUser bool) {
+	m.mu.RLock()
+	fn := m.onQuotaChanged
+	m.mu.RUnlock()
+	if fn != nil {
+		fn(target, isUser)
+	}
 }
 
 // SetStateFile loads persisted quotas, user overrides, and allocations and persists future mutations atomically.
@@ -286,7 +304,30 @@ func (m *Manager) SetGroupQuota(q GroupQuota) error {
 	m.quotas[q.EntraGroup] = q
 	m.persistLocked()
 	m.mu.Unlock()
+	m.fireQuotaChanged(q.EntraGroup, false)
 	return nil
+}
+
+// DeleteGroupQuota removes a configured group quota budget (e.g. when quota enforcement is unchecked in Group Modal).
+func (m *Manager) DeleteGroupQuota(group string) {
+	m.syncFromPersister(true)
+	target := strings.TrimSpace(group)
+	if target == "" {
+		return
+	}
+	removed := false
+	m.mu.Lock()
+	for k := range m.quotas {
+		if k == target || strings.EqualFold(k, target) {
+			delete(m.quotas, k)
+			removed = true
+		}
+	}
+	if removed {
+		m.persistLocked()
+	}
+	m.mu.Unlock()
+	m.fireQuotaChanged(target, false)
 }
 
 // ListQuotas returns all configured group quotas sorted by group name.
@@ -325,19 +366,25 @@ func (m *Manager) SetUserQuota(uq UserQuota) error {
 	m.userQuotas[strings.ToLower(uq.UserUPN)] = uq
 	m.persistLocked()
 	m.mu.Unlock()
+	m.fireQuotaChanged(uq.UserUPN, true)
 	return nil
 }
 
 // DeleteUserQuota removes an individual per-user quota override so group quotas apply again.
 func (m *Manager) DeleteUserQuota(userUPN string) {
 	m.syncFromPersister(true)
-	key := strings.ToLower(strings.TrimSpace(userUPN))
+	trimmed := strings.TrimSpace(userUPN)
+	key := strings.ToLower(trimmed)
+	if key == "" {
+		return
+	}
 	m.mu.Lock()
 	if _, ok := m.userQuotas[key]; ok {
 		delete(m.userQuotas, key)
 		m.persistLocked()
 	}
 	m.mu.Unlock()
+	m.fireQuotaChanged(trimmed, true)
 }
 
 // ListUserQuotas returns all configured per-user quota overrides sorted by UPN.
@@ -520,6 +567,7 @@ func (m *Manager) CheckAndAllocate(alloc Allocation, groups []string) (UsageSumm
 // SuspendCompute marks a stopped workspace's compute (CPU & RAM) released while keeping
 // its dedicated storage volume (StorageGiB) counted against MaxStorageGiB until Delete().
 func (m *Manager) SuspendCompute(ownerUPN, workspace string) {
+	m.syncFromPersister(true)
 	target := strings.ToLower(strings.TrimSpace(ownerUPN)) + "/" + strings.TrimSpace(workspace)
 	m.mu.Lock()
 	for k, existing := range m.allocations {
@@ -535,6 +583,7 @@ func (m *Manager) SuspendCompute(ownerUPN, workspace string) {
 
 // Release removes a deleted workspace allocation completely (freeing both compute and dedicated PVC storage).
 func (m *Manager) Release(ownerUPN, workspace string) {
+	m.syncFromPersister(true)
 	target := strings.ToLower(strings.TrimSpace(ownerUPN)) + "/" + strings.TrimSpace(workspace)
 	m.mu.Lock()
 	for k := range m.allocations {
@@ -547,7 +596,7 @@ func (m *Manager) Release(ownerUPN, workspace string) {
 }
 
 // HTTPHandler serves:
-//   - GET/POST /v1/quotas
+//   - GET/POST/DELETE /v1/quotas
 //   - GET/POST/DELETE /v1/quotas/users
 //   - GET /v1/quotas/usage
 //   - POST /v1/quotas/check
@@ -558,7 +607,8 @@ func (m *Manager) HTTPHandler() http.Handler {
 		switch r.Method {
 		case http.MethodGet:
 			_ = json.NewEncoder(w).Encode(m.ListQuotas())
-		case http.MethodPost:
+		case http.MethodPost, http.MethodPut:
+			r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 			var q GroupQuota
 			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -570,6 +620,17 @@ func (m *Manager) HTTPHandler() http.Handler {
 			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(q)
+		case http.MethodDelete:
+			grp := strings.TrimSpace(r.URL.Query().Get("group"))
+			if grp == "" {
+				grp = strings.TrimSpace(r.URL.Query().Get("entra_group"))
+			}
+			if grp == "" {
+				http.Error(w, "group query param required", http.StatusBadRequest)
+				return
+			}
+			m.DeleteGroupQuota(grp)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "group": grp})
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -581,6 +642,7 @@ func (m *Manager) HTTPHandler() http.Handler {
 		case http.MethodGet:
 			_ = json.NewEncoder(w).Encode(m.ListUserQuotas())
 		case http.MethodPost, http.MethodPut:
+			r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 			var uq UserQuota
 			if err := json.NewDecoder(r.Body).Decode(&uq); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -633,6 +695,7 @@ func (m *Manager) HTTPHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 		var req struct {
 			Allocation
 			Groups []string `json:"groups"`

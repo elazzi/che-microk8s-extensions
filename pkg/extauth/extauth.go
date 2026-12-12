@@ -31,6 +31,21 @@ type TokenRecord struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// KeyValuePersister abstracts pluggable HA state persistence (FileStore or PostgresStore).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
+
+type encryptedExtAuthEnvelope struct {
+	Ciphertext []byte `json:"ciphertext"`
+}
+
 // Broker validates allowed enterprise Git hosts and dispenses short-lived credentials.
 type Broker struct {
 	mu             sync.RWMutex
@@ -38,11 +53,134 @@ type Broker struct {
 	enterpriseOnly bool
 	tokens         map[string]TokenRecord // lower(userUPN)|host -> TokenRecord
 	stateFile      string
-	encKey         []byte // 32-byte AES-256-GCM key
+	encKey         []byte // 32-byte AES-256-GCM key for local file
+	persister      KeyValuePersister
+	persisterKey   []byte // 32-byte AES-256-GCM key for HA persister
+	lastRev        uint64
+	lastSync       time.Time
 	clock          func() time.Time
 }
 
+func sealTokensGCM(key []byte, tokens map[string]TokenRecord) ([]byte, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("extauth AES-256-GCM key must be 32 bytes, got %d", len(key))
+	}
+	plain, err := json.Marshal(tokens)
+	if err != nil {
+		return nil, err
+	}
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return gcm.Seal(nonce, nonce, plain, nil), nil
+}
+
+func openTokensGCM(key, raw []byte) (map[string]TokenRecord, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("extauth AES-256-GCM key must be 32 bytes, got %d", len(key))
+	}
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return nil, errors.New("corrupt encrypted token store")
+	}
+	plain, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt extauth store: %w", err)
+	}
+	var m map[string]TokenRecord
+	if err := json.Unmarshal(plain, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = make(map[string]TokenRecord)
+	}
+	return m, nil
+}
+
+// SetEncryptedPersister attaches an HA Store (key "extauth") storing AES-256-GCM encrypted
+// Git credentials at rest when len(key) == 32.
+func (b *Broker) SetEncryptedPersister(p KeyValuePersister, key []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if p == nil {
+		b.persister = nil
+		b.persisterKey = nil
+		b.lastRev = 0
+		b.lastSync = time.Time{}
+		return nil
+	}
+	if len(key) != 32 {
+		return fmt.Errorf("extauth AES-256-GCM key must be 32 bytes, got %d", len(key))
+	}
+	b.persister = p
+	b.persisterKey = append([]byte(nil), key...)
+	b.lastRev = 0
+	b.lastSync = time.Time{}
+
+	var env encryptedExtAuthEnvelope
+	if vp, isVP := p.(versionedKeyValuePersister); isVP {
+		rev, ok, err := vp.LoadVersionedJSON("extauth", &env)
+		if err != nil {
+			return err
+		}
+		if ok && len(env.Ciphertext) > 0 {
+			m, derr := openTokensGCM(b.persisterKey, env.Ciphertext)
+			if derr != nil {
+				return derr
+			}
+			b.tokens = m
+			b.lastRev = rev
+			b.lastSync = time.Now()
+			return nil
+		}
+	} else {
+		ok, err := p.LoadJSON("extauth", &env)
+		if err != nil {
+			return err
+		}
+		if ok && len(env.Ciphertext) > 0 {
+			m, derr := openTokensGCM(b.persisterKey, env.Ciphertext)
+			if derr != nil {
+				return derr
+			}
+			b.tokens = m
+			b.lastSync = time.Now()
+			return nil
+		}
+	}
+
+	if len(b.tokens) > 0 {
+		if sealed, serr := sealTokensGCM(b.persisterKey, b.tokens); serr == nil {
+			_ = p.SaveJSON("extauth", encryptedExtAuthEnvelope{Ciphertext: sealed})
+			if vp, isVP := p.(versionedKeyValuePersister); isVP {
+				if rev, found, err := vp.PeekRevision("extauth"); err == nil && found {
+					b.lastRev = rev
+					b.lastSync = time.Now()
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // SetEncryptedStateFile enables AES-256-GCM encrypted persistence of Git tokens at rest.
+// When an HA Persister is attached and already holds "extauth", PostgreSQL remains authoritative.
 func (b *Broker) SetEncryptedStateFile(path string, passphrase string) error {
 	if strings.TrimSpace(passphrase) == "" {
 		return errors.New("extauth encryption passphrase must not be empty")
@@ -52,6 +190,18 @@ func (b *Broker) SetEncryptedStateFile(path string, passphrase string) error {
 	b.stateFile = strings.TrimSpace(path)
 	sum := sha256.Sum256([]byte(passphrase))
 	b.encKey = sum[:]
+	if b.persister != nil && len(b.persisterKey) == 32 {
+		if vp, isVP := b.persister.(versionedKeyValuePersister); isVP {
+			if _, found, err := vp.PeekRevision("extauth"); err == nil && found {
+				return nil
+			}
+		} else {
+			var existing encryptedExtAuthEnvelope
+			if ok, err := b.persister.LoadJSON("extauth", &existing); err == nil && ok && len(existing.Ciphertext) > 0 {
+				return nil
+			}
+		}
+	}
 	if b.stateFile == "" {
 		return nil
 	}
@@ -62,56 +212,94 @@ func (b *Broker) SetEncryptedStateFile(path string, passphrase string) error {
 		}
 		return err
 	}
-	blk, err := aes.NewCipher(b.encKey)
+	m, err := openTokensGCM(b.encKey, raw)
 	if err != nil {
 		return err
 	}
-	gcm, err := cipher.NewGCM(blk)
-	if err != nil {
-		return err
-	}
-	if len(raw) < gcm.NonceSize() {
-		return errors.New("corrupt encrypted token store")
-	}
-	plain, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
-	if err != nil {
-		return fmt.Errorf("decrypt extauth store: %w", err)
-	}
-	var m map[string]TokenRecord
-	if err := json.Unmarshal(plain, &m); err != nil {
-		return err
-	}
-	if m != nil {
-		b.tokens = m
+	b.tokens = m
+	if b.persister != nil && len(b.persisterKey) == 32 {
+		if sealed, serr := sealTokensGCM(b.persisterKey, b.tokens); serr == nil {
+			_ = b.persister.SaveJSON("extauth", encryptedExtAuthEnvelope{Ciphertext: sealed})
+			if vp, isVP := b.persister.(versionedKeyValuePersister); isVP {
+				if rev, found, err := vp.PeekRevision("extauth"); err == nil && found {
+					b.lastRev = rev
+					b.lastSync = time.Now()
+				}
+			}
+		}
 	}
 	return nil
 }
 
 func (b *Broker) persistEncryptedLocked() {
+	if b.persister != nil && len(b.persisterKey) == 32 {
+		if sealed, err := sealTokensGCM(b.persisterKey, b.tokens); err == nil {
+			_ = b.persister.SaveJSON("extauth", encryptedExtAuthEnvelope{Ciphertext: sealed})
+			if vp, ok := b.persister.(versionedKeyValuePersister); ok {
+				if rev, found, err := vp.PeekRevision("extauth"); err == nil && found {
+					b.lastRev = rev
+					b.lastSync = time.Now()
+				}
+			}
+		}
+	}
 	if b.stateFile == "" || len(b.encKey) != 32 {
 		return
 	}
-	plain, err := json.Marshal(b.tokens)
+	sealed, err := sealTokensGCM(b.encKey, b.tokens)
 	if err != nil {
 		return
 	}
-	blk, err := aes.NewCipher(b.encKey)
-	if err != nil {
-		return
-	}
-	gcm, err := cipher.NewGCM(blk)
-	if err != nil {
-		return
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	_, _ = rand.Read(nonce)
-	sealed := gcm.Seal(nonce, nonce, plain, nil)
 	if dir := filepath.Dir(b.stateFile); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o700)
 	}
 	tmp := b.stateFile + ".tmp"
 	if os.WriteFile(tmp, sealed, 0o600) == nil {
 		_ = os.Rename(tmp, b.stateFile)
+	}
+}
+
+func (b *Broker) syncFromPersister(force bool) {
+	b.mu.RLock()
+	p := b.persister
+	hasKey := len(b.persisterKey) == 32
+	lastRev := b.lastRev
+	recent := !force && !b.lastSync.IsZero() && time.Since(b.lastSync) < 120*time.Millisecond
+	b.mu.RUnlock()
+	if p == nil || !hasKey || recent {
+		return
+	}
+	vp, ok := p.(versionedKeyValuePersister)
+	if !ok {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.lastSync = time.Now()
+		var env encryptedExtAuthEnvelope
+		if okLoad, err := p.LoadJSON("extauth", &env); err == nil && okLoad && len(env.Ciphertext) > 0 {
+			if m, derr := openTokensGCM(b.persisterKey, env.Ciphertext); derr == nil {
+				b.tokens = m
+			}
+		}
+		return
+	}
+	rev, found, err := vp.PeekRevision("extauth")
+	if err != nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastSync = time.Now()
+	if !found || (rev == b.lastRev && rev == lastRev) {
+		return
+	}
+	var env encryptedExtAuthEnvelope
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON("extauth", &env)
+	if lerr != nil || !okLoad || len(env.Ciphertext) == 0 {
+		return
+	}
+	if m, derr := openTokensGCM(b.persisterKey, env.Ciphertext); derr == nil {
+		b.tokens = m
+		b.lastRev = loadedRev
 	}
 }
 
@@ -138,6 +326,19 @@ func hasControlChars(s string) bool {
 	return strings.ContainsAny(s, "\r\n\x00")
 }
 
+// SetAllowedHosts dynamically updates the allowed enterprise Git host list.
+func (b *Broker) SetAllowedHosts(hosts []string) {
+	m := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		if t := strings.ToLower(strings.TrimSpace(h)); t != "" {
+			m[t] = struct{}{}
+		}
+	}
+	b.mu.Lock()
+	b.allowedHosts = m
+	b.mu.Unlock()
+}
+
 // IsHostAllowed checks whether host complies with GitHub Enterprise-only policy.
 func (b *Broker) IsHostAllowed(host string) bool {
 	if hasControlChars(host) {
@@ -147,20 +348,27 @@ func (b *Broker) IsHostAllowed(host string) bool {
 	if h == "" {
 		return false
 	}
-	if b.enterpriseOnly && (h == "github.com" || h == "gist.github.com") {
+	b.mu.RLock()
+	entOnly := b.enterpriseOnly
+	_, explicitlyAllowed := b.allowedHosts[h]
+	allowedCount := len(b.allowedHosts)
+	b.mu.RUnlock()
+
+	if entOnly && (h == "github.com" || h == "gist.github.com") {
 		return false
 	}
-	if _, ok := b.allowedHosts[h]; ok {
+	if explicitlyAllowed {
 		return true
 	}
 	if strings.HasSuffix(h, ".ghe.com") {
 		return true
 	}
-	return !b.enterpriseOnly && len(b.allowedHosts) == 0
+	return !entOnly && allowedCount == 0
 }
 
 // StoreToken registers a short-lived Git token for a user on an allowed enterprise host.
 func (b *Broker) StoreToken(rec TokenRecord) error {
+	b.syncFromPersister(true)
 	if hasControlChars(rec.UserUPN) || hasControlChars(rec.Host) || hasControlChars(rec.Username) || hasControlChars(rec.Token) {
 		return errors.New("extauth fields must not contain CR/LF/NUL control characters")
 	}
@@ -190,6 +398,7 @@ func (b *Broker) StoreToken(rec TokenRecord) error {
 
 // Lookup retrieves an unexpired Git credential for userUPN + host.
 func (b *Broker) Lookup(userUPN, host string) (TokenRecord, bool) {
+	b.syncFromPersister(false)
 	if hasControlChars(userUPN) || hasControlChars(host) {
 		return TokenRecord{}, false
 	}

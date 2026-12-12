@@ -128,6 +128,7 @@ type PolicyConfig struct {
 	CopilotEntraGroups     []string                `yaml:"copilotEntraGroups" json:"copilotEntraGroups"`
 	CopilotProxyURL        string                  `yaml:"copilotProxyURL" json:"copilotProxyURL"`
 	NoProxy                string                  `yaml:"noProxy" json:"noProxy"`
+	BlockThirdPartyAI      *bool                   `yaml:"blockThirdPartyAI,omitempty" json:"blockThirdPartyAI,omitempty"`
 	ForbiddenEnvVars       []string                `yaml:"forbiddenEnvVars" json:"forbiddenEnvVars"`
 	Templates              map[string]TemplateRule `yaml:"templates" json:"templates"`
 }

@@ -4,12 +4,16 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,22 +38,31 @@ func (t *internalTokenTransport) RoundTrip(req *http.Request) (*http.Response, e
 	return rt.RoundTrip(r2)
 }
 
+type podSyncConfig struct {
+	KubeAPIURL      string
+	KubeBearerToken string
+	CopilotProxyURL string
+	SSHDomain       string
+	SSHPort         int
+	SSHUser         string
+	MultusNetwork   string
+	DNSNamespace    string
+	DNSConfigMap    string
+	SyncInterval    time.Duration
+	InternalToken   string
+	ListenAddr      string
+}
+
 func main() {
 	logger := log.New(os.Stdout, "che-pod-sync ", log.LstdFlags|log.LUTC)
-
-	var (
-		cluster podsync.ClusterClient
-		err     error
-	)
-	if apiURL := strings.TrimSpace(os.Getenv("KUBE_API_URL")); apiURL != "" {
-		cluster, err = podsync.NewK8sRESTClient(apiURL, os.Getenv("KUBE_BEARER_TOKEN"), nil)
-	} else {
-		cluster, err = podsync.NewInClusterK8sClient()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, loadConfigFromEnv(), nil, logger, nil); err != nil {
+		logger.Fatalf("%v", err)
 	}
-	if err != nil {
-		logger.Fatalf("failed to initialize Kubernetes client: %v", err)
-	}
+}
 
+func loadConfigFromEnv() podSyncConfig {
 	sshPort := 2222
 	if raw := strings.TrimSpace(os.Getenv("SSH_PORT")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
@@ -70,15 +83,11 @@ func main() {
 			internalTok = strings.TrimSpace(string(raw))
 		}
 	}
-	syncHTTPClient := &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: &internalTokenTransport{base: http.DefaultTransport, token: internalTok},
-	}
 
-	syncer, err := podsync.NewSyncer(podsync.Config{
-		Cluster:         cluster,
+	return podSyncConfig{
+		KubeAPIURL:      strings.TrimSpace(os.Getenv("KUBE_API_URL")),
+		KubeBearerToken: os.Getenv("KUBE_BEARER_TOKEN"),
 		CopilotProxyURL: os.Getenv("COPILOT_PROXY_URL"),
-		HTTPClient:      syncHTTPClient,
 		SSHDomain:       os.Getenv("SSH_DOMAIN"),
 		SSHPort:         sshPort,
 		SSHUser:         envOrDefault("SSH_USER", "dev"),
@@ -86,20 +95,67 @@ func main() {
 		DNSNamespace:    envOrDefault("COREDNS_CONFIGMAP_NAMESPACE", "che-extensions"),
 		DNSConfigMap:    envOrDefault("COREDNS_CONFIGMAP_NAME", "che-ws-dns-hosts"),
 		SyncInterval:    interval,
+		InternalToken:   internalTok,
+		ListenAddr:      envOrDefault("LISTEN_ADDR", ":8095"),
+	}
+}
+
+func buildSyncer(cfg podSyncConfig, cluster podsync.ClusterClient, logger *log.Logger) (*podsync.Syncer, error) {
+	if logger == nil {
+		logger = log.Default()
+	}
+	var err error
+	if cluster == nil {
+		if cfg.KubeAPIURL != "" {
+			cluster, err = podsync.NewK8sRESTClient(cfg.KubeAPIURL, cfg.KubeBearerToken, nil)
+		} else {
+			cluster, err = podsync.NewInClusterK8sClient()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize Kubernetes client: %w", err)
+		}
+	}
+
+	syncHTTPClient := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &internalTokenTransport{base: http.DefaultTransport, token: cfg.InternalToken},
+	}
+
+	syncer, err := podsync.NewSyncer(podsync.Config{
+		Cluster:         cluster,
+		CopilotProxyURL: cfg.CopilotProxyURL,
+		HTTPClient:      syncHTTPClient,
+		SSHDomain:       cfg.SSHDomain,
+		SSHPort:         cfg.SSHPort,
+		SSHUser:         cfg.SSHUser,
+		MultusNetwork:   cfg.MultusNetwork,
+		DNSNamespace:    cfg.DNSNamespace,
+		DNSConfigMap:    cfg.DNSConfigMap,
+		SyncInterval:    cfg.SyncInterval,
 		Logger:          logger,
 	})
 	if err != nil {
-		logger.Fatalf("failed to initialize pod syncer: %v", err)
+		return nil, fmt.Errorf("failed to initialize pod syncer: %w", err)
+	}
+	return syncer, nil
+}
+
+func run(ctx context.Context, cfg podSyncConfig, cluster podsync.ClusterClient, logger *log.Logger, ready chan<- string) error {
+	if logger == nil {
+		logger = log.Default()
+	}
+	syncer, err := buildSyncer(cfg, cluster, logger)
+	if err != nil {
+		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
+	}
 
-	go syncer.Run(ctx)
-
-	listenAddr := envOrDefault("LISTEN_ADDR", ":8095")
 	srv := &http.Server{
-		Addr:              listenAddr,
+		Addr:              ln.Addr().String(),
 		Handler:           syncer.HTTPHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -108,18 +164,33 @@ func main() {
 		MaxHeaderBytes:    64 << 10,
 	}
 
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
+		syncer.Run(ctx)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	logger.Printf("listening on %s (ssh_domain=%q multus=%q proxy=%q interval=%s)",
-		listenAddr, os.Getenv("SSH_DOMAIN"), os.Getenv("MULTUS_NETWORK"), os.Getenv("COPILOT_PROXY_URL"), interval)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		logger.Fatalf("http server error: %v", err)
+	if ready != nil {
+		ready <- ln.Addr().String()
 	}
+
+	logger.Printf("listening on %s (ssh_domain=%q multus=%q proxy=%q interval=%s)",
+		ln.Addr().String(), cfg.SSHDomain, cfg.MultusNetwork, cfg.CopilotProxyURL, cfg.SyncInterval)
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("http server error: %w", err)
+	}
+	wg.Wait()
+	return nil
 }
 
 func envOrDefault(key, def string) string {

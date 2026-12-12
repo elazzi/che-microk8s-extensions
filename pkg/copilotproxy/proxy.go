@@ -78,6 +78,7 @@ type Proxy struct {
 	adminToken        string
 	tunnelIdleTimeout time.Duration
 	httpClient        *http.Client
+	lastRuntimeSnap   *RuntimePolicySnapshot
 }
 
 // Option customizes a Proxy instance.
@@ -207,14 +208,149 @@ func NewProxy(policy *Policy, opts ...Option) *Proxy {
 	return p
 }
 
-// SetPolicy atomically swaps the active egress Policy (e.g. on ConfigMap reload).
+// SetPolicy atomically swaps the active egress Policy (e.g. on ConfigMap reload),
+// preserving any runtime control-plane snapshot applied via ApplyRuntimePolicy.
 func (p *Proxy) SetPolicy(policy *Policy) {
 	if policy == nil {
 		return
 	}
 	p.mu.Lock()
+	if p.lastRuntimeSnap != nil {
+		policy = NewPolicy(mergeRuntimeSnapshotIntoConfig(policy.Config(), *p.lastRuntimeSnap))
+	}
 	p.policy = policy
 	p.mu.Unlock()
+}
+
+func mergeRuntimeSnapshotIntoConfig(cfg Config, snap RuntimePolicySnapshot) Config {
+	gheHost := strings.TrimSpace(snap.CopilotEnterpriseHost)
+	if gheHost == "" && snap.DeploymentSettings != nil {
+		gheHost = strings.TrimSpace(snap.DeploymentSettings.CopilotEnterpriseHost)
+	}
+	if gheHost != "" {
+		var domains []string
+		seen := make(map[string]struct{})
+		for _, part := range strings.Split(gheHost, ",") {
+			d := normalizeHost(part)
+			if d != "" && !isRawIPLiteral(d) {
+				if _, ok := seen[d]; !ok {
+					seen[d] = struct{}{}
+					domains = append(domains, d)
+				}
+			}
+		}
+		if len(domains) > 0 {
+			cfg.EnterpriseDomains = domains
+		}
+	}
+
+	var blockAI *bool
+	if snap.BlockThirdPartyAI != nil {
+		blockAI = snap.BlockThirdPartyAI
+	} else if snap.DeploymentSettings != nil && snap.DeploymentSettings.BlockThirdPartyAI != nil {
+		blockAI = snap.DeploymentSettings.BlockThirdPartyAI
+	}
+	if blockAI != nil {
+		v := *blockAI
+		cfg.BlockThirdPartyAI = &v
+	}
+
+	rawGroups := snap.CopilotGroups
+	if len(rawGroups) == 0 {
+		rawGroups = snap.CopilotEntraGroups
+	}
+	if len(rawGroups) > 0 {
+		seenG := make(map[string]struct{}, len(rawGroups))
+		groups := make([]string, 0, len(rawGroups))
+		for _, g := range rawGroups {
+			t := strings.TrimSpace(g)
+			if t != "" {
+				if _, dup := seenG[strings.ToLower(t)]; !dup {
+					seenG[strings.ToLower(t)] = struct{}{}
+					groups = append(groups, t)
+				}
+			}
+		}
+		cfg.CopilotGroups = groups
+	}
+	return cfg
+}
+
+// ApplyRuntimePolicy hot-updates the Proxy's active egress Policy with Copilot enterprise
+// domain(s), third-party AI blocking toggle, and Copilot group ACLs from che-lifecycle-controller.
+func (p *Proxy) ApplyRuntimePolicy(snap RuntimePolicySnapshot) {
+	p.mu.Lock()
+	snapCopy := snap
+	if snap.DeploymentSettings != nil {
+		ds := *snap.DeploymentSettings
+		snapCopy.DeploymentSettings = &ds
+	}
+	p.lastRuntimeSnap = &snapCopy
+	var baseCfg Config
+	if p.policy != nil {
+		baseCfg = p.policy.Config()
+	}
+	p.policy = NewPolicy(mergeRuntimeSnapshotIntoConfig(baseCfg, snapCopy))
+	p.mu.Unlock()
+}
+
+// SyncControlPlaneOnce fetches GET /v1/internal/runtime-policy from che-lifecycle-controller
+// using X-Che-Internal-Token and applies it via ApplyRuntimePolicy.
+func (p *Proxy) SyncControlPlaneOnce(ctx context.Context, lifecycleURL, internalToken string) error {
+	base := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
+	if base == "" {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/v1/internal/runtime-policy", nil)
+	if err != nil {
+		return err
+	}
+	if tok := strings.TrimSpace(internalToken); tok != "" {
+		req.Header.Set("X-Che-Internal-Token", tok)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("GET /v1/internal/runtime-policy returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var snap RuntimePolicySnapshot
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&snap); err != nil {
+		return fmt.Errorf("decode runtime policy snapshot: %w", err)
+	}
+	p.ApplyRuntimePolicy(snap)
+	return nil
+}
+
+// StartControlPlaneSync polls GET /v1/internal/runtime-policy on che-lifecycle-controller
+// in the background until ctx is canceled, applying live Deployment Settings and Copilot ACLs.
+func (p *Proxy) StartControlPlaneSync(ctx context.Context, lifecycleURL, internalToken string, interval time.Duration) {
+	base := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
+	if base == "" {
+		return
+	}
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	go func() {
+		_ = p.SyncControlPlaneOnce(ctx, base, internalToken)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = p.SyncControlPlaneOnce(ctx, base, internalToken)
+			}
+		}
+	}()
 }
 
 func (p *Proxy) currentPolicy() *Policy {

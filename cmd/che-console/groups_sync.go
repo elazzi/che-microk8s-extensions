@@ -14,11 +14,13 @@ import (
 )
 
 type cachedEffectiveGroups struct {
-	groups        []string
-	leaderGroups  []string
-	isPlatformAdm bool
-	valid         bool
-	expiresAt     time.Time
+	groups         []string
+	leaderGroups   []string
+	isPlatformAdm  bool
+	effectiveRole  string
+	copilotEnabled *bool
+	valid          bool
+	expiresAt      time.Time
 }
 
 var effGroupsCache sync.Map // lower(email) -> cachedEffectiveGroups
@@ -83,19 +85,28 @@ func (a *authConfig) fetchEffectiveGroups(email string) (cachedEffectiveGroups, 
 		return neg, false
 	}
 	var doc struct {
-		Groups        []string `json:"groups"`
-		LeaderGroups  []string `json:"leader_groups"`
-		IsPlatformAdm bool     `json:"is_platform_admin"`
+		Groups         []string `json:"groups"`
+		LeaderGroups   []string `json:"leader_groups"`
+		IsPlatformAdm  bool     `json:"is_platform_admin"`
+		EffectiveRole  string   `json:"effective_role"`
+		CopilotEnabled *bool    `json:"copilot_enabled"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc); err != nil {
 		return cachedEffectiveGroups{}, false
 	}
+	var copilotCopy *bool
+	if doc.CopilotEnabled != nil {
+		v := *doc.CopilotEnabled
+		copilotCopy = &v
+	}
 	entry := cachedEffectiveGroups{
-		groups:        doc.Groups,
-		leaderGroups:  doc.LeaderGroups,
-		isPlatformAdm: doc.IsPlatformAdm,
-		valid:         true,
-		expiresAt:     now.Add(1500 * time.Millisecond),
+		groups:         doc.Groups,
+		leaderGroups:   doc.LeaderGroups,
+		isPlatformAdm:  doc.IsPlatformAdm,
+		effectiveRole:  strings.TrimSpace(doc.EffectiveRole),
+		copilotEnabled: copilotCopy,
+		valid:          true,
+		expiresAt:      now.Add(1500 * time.Millisecond),
 	}
 	effGroupsCache.Store(key, entry)
 	return entry, true
@@ -107,6 +118,7 @@ func (a *authConfig) enrichSessionUser(u *sessionUser) {
 	if u == nil || strings.TrimSpace(u.Email) == "" {
 		return
 	}
+	a.syncUsersStateFromLifecycle(false)
 	key := strings.ToLower(strings.TrimSpace(u.Email))
 
 	// 1. Start from live local account groups if this user is a managed local account
@@ -146,14 +158,37 @@ func (a *authConfig) enrichSessionUser(u *sessionUser) {
 		}
 		u.LeaderGroups = eff.leaderGroups
 		u.Groups = merged
-		if eff.isPlatformAdm {
+		if eff.effectiveRole != "" {
+			u.EffectiveRole = eff.effectiveRole
+		}
+		if eff.copilotEnabled != nil {
+			v := *eff.copilotEnabled
+			u.CopilotEnabled = &v
+		}
+		if eff.isPlatformAdm || strings.EqualFold(u.EffectiveRole, "platform-admin") {
 			u.Role = "admin"
+			u.EffectiveRole = "platform-admin"
+			tr := true
+			u.CopilotEnabled = &tr
 			return
 		}
 	} else {
 		u.Groups = merged
 	}
 	u.Role = a.roleForGroups(u.Groups)
+	if u.Role == "admin" {
+		u.EffectiveRole = "platform-admin"
+		tr := true
+		u.CopilotEnabled = &tr
+		return
+	}
+	if u.EffectiveRole == "" {
+		if len(u.LeaderGroups) > 0 {
+			u.EffectiveRole = "team-leader"
+		} else {
+			u.EffectiveRole = "developer"
+		}
+	}
 }
 
 type userMembershipInput struct {
@@ -199,6 +234,7 @@ func (a *authConfig) pushUserMembershipsToLifecycle(email string, groupsList []s
 // group immediately removes it from their local account record too.
 func (a *authConfig) pullGroupSnapshotToLocalAccounts() {
 	invalidateEffectiveGroupsCache()
+	a.syncUsersStateFromLifecycle(true)
 	base, client := a.lifecycleConfigSnapshot()
 	if base == "" {
 		return
@@ -268,9 +304,12 @@ func (a *authConfig) pullGroupSnapshotToLocalAccounts() {
 		}
 	}
 	if changed {
-		a.persistUsersLocked()
+		a.persistUsersFileOnlyLocked()
 	}
 	a.mu.Unlock()
+	if changed {
+		a.pushUsersStateToLifecycle()
+	}
 	invalidateEffectiveGroupsCache()
 }
 
@@ -382,7 +421,8 @@ func (a *authConfig) handleDirectoryUsers(w http.ResponseWriter, r *http.Request
 		return append(slice, v)
 	}
 
-	// 1. Local accounts
+	// 1. Local accounts (sync across multi-replica che-console instances first)
+	a.syncUsersStateFromLifecycle(true)
 	a.mu.RLock()
 	for _, acc := range a.Accounts {
 		e := ensureEntry(acc.Email, "local")

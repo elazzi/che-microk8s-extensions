@@ -116,6 +116,12 @@ type K8sStorageProvisioner interface {
 	DeleteWorkspacePodAndPVC(ctx context.Context, namespace, workspace, pvcName string) error
 }
 
+// K8sQuotaSynchronizer is an optional capability on K8sStorageProvisioner that immediately
+// reconciles ResourceQuota/user-storage-quota in <user>-<hash8>-che when quotas change.
+type K8sQuotaSynchronizer interface {
+	SyncNamespaceResourceQuota(ctx context.Context, namespace, ownerUPN string, quota quotas.GroupQuota) error
+}
+
 // HTTPK8sStorageProvisioner talks directly to the Kubernetes REST API using zero external Go deps.
 type HTTPK8sStorageProvisioner struct {
 	baseURL             string
@@ -433,55 +439,8 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 	}
 
 	// 2. Upsert per-user Kubernetes ResourceQuota ("user-storage-quota") inside <user>-che
-	maxStor := spec.EffectiveQuota.MaxStorageGiB
-	if maxStor <= 0 {
-		maxStor = 100
-	}
-	maxWS := spec.EffectiveQuota.MaxWorkspaces
-	if maxWS <= 0 {
-		maxWS = 3
-	}
-	maxCPU := spec.EffectiveQuota.MaxCPU
-	if maxCPU <= 0 {
-		maxCPU = 16
-	}
-	maxMem := spec.EffectiveQuota.MaxMemoryGiB
-	if maxMem <= 0 {
-		maxMem = 32
-	}
-	rqDoc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ResourceQuota",
-		"metadata": map[string]any{
-			"name":      "user-storage-quota",
-			"namespace": spec.Namespace,
-			"annotations": map[string]string{
-				"che.microk8s.io/owner-upn":    spec.OwnerUPN,
-				"che.microk8s.io/quota-source": spec.EffectiveQuota.EntraGroup,
-			},
-		},
-		"spec": map[string]any{
-			"hard": map[string]string{
-				"requests.storage":       fmt.Sprintf("%dGi", maxStor),
-				"persistentvolumeclaims": strconv.Itoa(maxWS),
-				"limits.cpu":             strconv.Itoa(maxCPU),
-				"limits.memory":          fmt.Sprintf("%dGi", maxMem),
-			},
-		},
-	}
-	rqPath := fmt.Sprintf("/api/v1/namespaces/%s/resourcequotas", escNS)
-	code, raw, err = p.doJSON(ctx, http.MethodPost, rqPath, "", rqDoc)
-	if err != nil {
-		return fmt.Errorf("create ResourceQuota in %s: %w", spec.Namespace, err)
-	}
-	if code == http.StatusConflict {
-		code, raw, err = p.doJSON(ctx, http.MethodPatch, rqPath+"/user-storage-quota", "application/merge-patch+json", rqDoc)
-		if err != nil {
-			return fmt.Errorf("update ResourceQuota in %s: %w", spec.Namespace, err)
-		}
-	}
-	if code != http.StatusCreated && code != http.StatusOK {
-		return fmt.Errorf("upsert ResourceQuota in %s: HTTP %d: %s", spec.Namespace, code, string(raw))
+	if err := p.upsertUserResourceQuota(ctx, spec.Namespace, spec.OwnerUPN, spec.EffectiveQuota); err != nil {
+		return err
 	}
 
 	// 3. Optional Dell PowerStore CSI zero-copy thin-clone VolumeSnapshot dataSource
@@ -735,4 +694,97 @@ func (p *HTTPK8sStorageProvisioner) DeleteWorkspacePodAndPVC(ctx context.Context
 	_, _, _ = p.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/apis/snapshot.storage.k8s.io/v1/namespaces/%s/volumesnapshots/%s", escNS, url.PathEscape(localSnap)), "", nil)
 	_, _, _ = p.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/apis/snapshot.storage.k8s.io/v1/volumesnapshotcontents/%s", url.PathEscape(vscName)), "", nil)
 	return nil
+}
+
+func (p *HTTPK8sStorageProvisioner) upsertUserResourceQuota(ctx context.Context, namespace, ownerUPN string, effQuota quotas.GroupQuota) error {
+	maxStor := effQuota.MaxStorageGiB
+	if maxStor <= 0 {
+		maxStor = 100
+	}
+	maxWS := effQuota.MaxWorkspaces
+	if maxWS <= 0 {
+		maxWS = 3
+	}
+	maxCPU := effQuota.MaxCPU
+	if maxCPU <= 0 {
+		maxCPU = 16
+	}
+	maxMem := effQuota.MaxMemoryGiB
+	if maxMem <= 0 {
+		maxMem = 32
+	}
+	rqDoc := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ResourceQuota",
+		"metadata": map[string]any{
+			"name":      "user-storage-quota",
+			"namespace": namespace,
+			"annotations": map[string]string{
+				"che.microk8s.io/owner-upn":    ownerUPN,
+				"che.microk8s.io/quota-source": effQuota.EntraGroup,
+			},
+		},
+		"spec": map[string]any{
+			"hard": map[string]string{
+				"requests.storage":       fmt.Sprintf("%dGi", maxStor),
+				"persistentvolumeclaims": strconv.Itoa(maxWS),
+				"limits.cpu":             strconv.Itoa(maxCPU),
+				"limits.memory":          fmt.Sprintf("%dGi", maxMem),
+			},
+		},
+	}
+	rqPath := fmt.Sprintf("/api/v1/namespaces/%s/resourcequotas", url.PathEscape(namespace))
+	code, raw, err := p.doJSON(ctx, http.MethodPost, rqPath, "", rqDoc)
+	if err != nil {
+		return fmt.Errorf("create ResourceQuota in %s: %w", namespace, err)
+	}
+	if code == http.StatusConflict {
+		code, raw, err = p.doJSON(ctx, http.MethodPatch, rqPath+"/user-storage-quota", "application/merge-patch+json", rqDoc)
+		if err != nil {
+			return fmt.Errorf("update ResourceQuota in %s: %w", namespace, err)
+		}
+	}
+	if code != http.StatusCreated && code != http.StatusOK {
+		return fmt.Errorf("upsert ResourceQuota in %s: HTTP %d: %s", namespace, code, string(raw))
+	}
+	return nil
+}
+
+// SyncNamespaceResourceQuota reconciles ResourceQuota/user-storage-quota in an existing
+// <user>-<hash8>-che namespace (returning nil if the namespace has not been created yet).
+func (p *HTTPK8sStorageProvisioner) SyncNamespaceResourceQuota(ctx context.Context, namespace, ownerUPN string, quota quotas.GroupQuota) error {
+	ownerUPN = strings.TrimSpace(ownerUPN)
+	namespace = strings.TrimSpace(namespace)
+	if namespace == "" {
+		if ownerUPN == "" {
+			return nil
+		}
+		namespace = UserNamespaceForUPN(ownerUPN)
+	}
+	if err := ValidateWorkspaceNamespace(namespace); err != nil {
+		return err
+	}
+	code, raw, err := p.doJSON(ctx, http.MethodGet, "/api/v1/namespaces/"+url.PathEscape(namespace), "", nil)
+	if err != nil {
+		return fmt.Errorf("inspect namespace %s: %w", namespace, err)
+	}
+	if code == http.StatusNotFound {
+		return nil
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("inspect namespace %s: HTTP %d: %s", namespace, code, string(raw))
+	}
+	if ownerUPN != "" {
+		var nsObj struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(raw, &nsObj); err == nil {
+			if actual := strings.TrimSpace(nsObj.Metadata.Annotations["che.microk8s.io/owner-upn"]); actual != "" && !strings.EqualFold(actual, ownerUPN) {
+				return fmt.Errorf("namespace %q ownership mismatch: existing owner=%q, target=%q", namespace, actual, ownerUPN)
+			}
+		}
+	}
+	return p.upsertUserResourceQuota(ctx, namespace, ownerUPN, quota)
 }

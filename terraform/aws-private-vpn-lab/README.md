@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Terraform / OpenTofu Module — AWS Private VPC + Mutual-TLS Client VPN + MicroK8s Lab (`v2.0.1`)
+# Terraform / OpenTofu Module — AWS Private VPC + Mutual-TLS Client VPN + MicroK8s Lab (`v2.0.2`)
 
 ![Terraform AWS Private VPC + Client VPN + MicroK8s Lab Architecture](../../docs/assets/terraform-aws-vpn-lab.svg)
 
-Reproducible Infrastructure-as-Code module provisioning a **zero-public-IP** Ubuntu 24.04 LTS + Canonical MicroK8s (`1.31/stable`) + PostgreSQL 16 HA enterprise lab for **Eclipse Che Enterprise Extensions (`v2.0.1`)** inside an isolated AWS VPC, reachable exclusively over an **AWS Client VPN Mutual-TLS (`UDP 443`)** OpenVPN tunnel (or an optional `/32`-locked SSH bastion).
+Reproducible Infrastructure-as-Code module provisioning a **zero-public-IP** Ubuntu 24.04 LTS + Canonical MicroK8s (`1.31/stable`) + PostgreSQL 16 HA enterprise lab for **Eclipse Che Enterprise Extensions (`v2.0.2`)** inside an isolated AWS VPC, reachable exclusively over an **AWS Client VPN Mutual-TLS (`UDP 443`)** OpenVPN tunnel (or an optional `/32`-locked SSH bastion).
 
 > For the deep-dive architectural walkthrough, port-isolation matrix, `cloud-init` bootstrap timeline, and troubleshooting guide, see **[docs/TERRAFORM_AWS_LAB.md](../../docs/TERRAFORM_AWS_LAB.md)**.
 
@@ -28,7 +28,7 @@ Required AWS IAM permissions for the deploying principal: `ec2:*` (VPC, Subnets,
 
 ## 2. What Terraform Provisions Automatically
 
-A single `terraform apply` (or `tofu apply`) stands up the entire hardened `v2.0.1` stack end-to-end with **zero hardcoded secrets** and **zero manual certificate commands**:
+A single `terraform apply` (or `tofu apply`) stands up the entire hardened `v2.0.2` stack end-to-end with **zero hardcoded secrets** and **zero manual certificate commands**:
 
 1. **Isolated Dual-Subnet AWS VPC (`network.tf`):**
    - Dedicated VPC (`10.50.0.0/16`, DNS hostnames & support enabled).
@@ -45,10 +45,10 @@ A single `terraform apply` (or `tofu apply`) stands up the entire hardened `v2.0
 4. **IMDSv2 Hop-1 Ubuntu 24.04 Node & Cryptographic Secrets (`compute.tf`):**
    - Canonical Ubuntu 24.04 LTS (`noble`, owner `099720109477`) in `10.50.10.0/24` with `associate_public_ip_address = false`, encrypted `gp3` root EBS (`80 GiB`), and `metadata_options` enforcing **IMDSv2 (`http_tokens = "required"`, `http_put_response_hop_limit = 1`)** so container pods cannot reach EC2 instance metadata (`169.254.169.254`).
    - Six independent `random_password` secrets (`bootstrap_admin_password`, `postgres_password`, `internal_api_token`, `ssh_relay_token`, `scim_bearer_token`, `policy_stamp_secret`) injected via gzipped `user_data_base64` into `0600 /opt/che-microk8s/cfg/secrets.env`.
-5. **Automated MicroK8s, PostgreSQL 16 HA & `v2.0.1` Control-Plane Bootstrap (`templates/cloud-init.sh.tftpl`):**
+5. **Automated MicroK8s, PostgreSQL 16 HA & `v2.0.2` Control-Plane Bootstrap (`templates/cloud-init.sh.tftpl`):**
    - Applies Ubuntu security updates and 50M-LOC kernel tuning (`/etc/sysctl.d/99-che-50mloc.conf`: `4,194,304` inotify watches, `1,048,576` `vm.max_map_count`).
    - Installs MicroK8s (`1.31/stable`), enables `dns hostpath-storage ingress rbac`, pins hardened `ingress-nginx` (`v1.15.1`) and `coredns` (`v1.15.0`) images, provisions least-privilege `ServiceAccount/che-lifecycle-sa` in `che-extensions`, and deploys non-root **`postgres:16.16-alpine`** (`10Gi` RWO `che-postgres-pvc`, bound strictly to `127.0.0.1:15432`).
-   - Downloads and **SHA256-verifies** `che-microk8s-extensions-v2.0.1-linux-amd64.tar.gz` plus OpenVSCode Server (`1.96.4`), initializes the Ed25519 SSH CA (`/opt/che-microk8s/ca/ca_ed25519`), and starts all 8 systemd units with internal daemons bound strictly to `127.0.0.1` and authenticated via `X-Che-Internal-Token`.
+   - Downloads and **SHA256-verifies** `che-microk8s-extensions-v2.0.2-linux-amd64.tar.gz` plus OpenVSCode Server (`1.96.4`), initializes the Ed25519 SSH CA (`/opt/che-microk8s/ca/ca_ed25519`), and starts all 8 systemd units with internal daemons bound strictly to `127.0.0.1` and authenticated via `X-Che-Internal-Token`.
 
 ---
 
@@ -70,7 +70,7 @@ terraform apply
 sudo openvpn --config "$(terraform output -raw ovpn_config_path)"
 
 # 4. Configure workstation SSH relay token (0600 ~/.ssh/che_relay.env) & Host che.* proxy
-#    (Cloud-init finishes MicroK8s + Postgres + v2.0.1 bootstrap ~3-5 min after EC2 launch)
+#    (Cloud-init finishes MicroK8s + Postgres + v2.0.2 bootstrap ~3-5 min after EC2 launch)
 ./scripts/onboard-workstation.sh
 
 # 5. Run the automated 8-check live security, HA Postgres, RWO PVC & SSH Relay verifier
@@ -109,7 +109,7 @@ terraform output -raw bootstrap_admin_password ; echo
 | `enable_bastion` | `bool` | `false` | Deploy an optional SSH jump host in the public subnet. |
 | `bastion_instance_type` | `string` | `"t3.micro"` | EC2 instance size for the optional bastion host. |
 | `bastion_allowed_cidrs` | `list(string)` | `[]` | Allowed `/32` operator CIDRs for bastion TCP `:22` (`"0.0.0.0/0"` is rejected). |
-| `che_release_version` | `string` | `"v2.0.1"` | `elazzi/che-microk8s-extensions` release tag installed and SHA256-verified. |
+| `che_release_version` | `string` | `"v2.0.2"` | `elazzi/che-microk8s-extensions` release tag installed and SHA256-verified. |
 | `microk8s_channel` | `string` | `"1.31/stable"` | Canonical MicroK8s snap channel installed by `cloud-init`. |
 | `openvscode_version` | `string` | `"1.96.4"` | OpenVSCode Server version installed on `127.0.0.1:13100`. |
 | `copilot_enterprise_domain` | `string` | `"corp.ghe.com"` | Licensed GitHub Enterprise domain permitted by `che-copilot-egress-proxy`. |
