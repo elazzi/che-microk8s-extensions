@@ -10,10 +10,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,19 +32,62 @@ type sessionUser struct {
 }
 
 type localAccount struct {
-	Email    string
-	Password string
-	Groups   []string
+	Email    string   `json:"email"`
+	Password string   `json:"password,omitempty"`
+	Groups   []string `json:"groups"`
+	Active   bool     `json:"active"`
 }
 
 type authConfig struct {
+	mu            sync.RWMutex
 	Enabled       bool
 	SigningSecret []byte
 	Accounts      map[string]localAccount // lowercase email -> account
+	UsersFile     string
 	AdminGroups   []string
 	OIDCIssuer    string
 	OIDCClientID  string
 	RedirectURL   string
+}
+
+func (a *authConfig) loadUsersFile() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if strings.TrimSpace(a.UsersFile) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(a.UsersFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var loaded map[string]localAccount
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return err
+	}
+	if len(loaded) > 0 {
+		a.Accounts = loaded
+	}
+	return nil
+}
+
+func (a *authConfig) persistUsersLocked() {
+	if strings.TrimSpace(a.UsersFile) == "" {
+		return
+	}
+	if dir := filepath.Dir(a.UsersFile); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o750)
+	}
+	raw, err := json.MarshalIndent(a.Accounts, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := a.UsersFile + ".tmp"
+	if os.WriteFile(tmp, raw, 0o600) == nil {
+		_ = os.Rename(tmp, a.UsersFile)
+	}
 }
 
 func (a *authConfig) roleForGroups(groups []string) string {
@@ -104,7 +152,7 @@ func parseAccounts(spec string) map[string]localAccount {
 				}
 			}
 		}
-		out[strings.ToLower(email)] = localAccount{Email: email, Password: pass, Groups: groups}
+		out[strings.ToLower(email)] = localAccount{Email: email, Password: pass, Groups: groups, Active: true}
 	}
 	return out
 }
@@ -185,11 +233,13 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			_ = r.ParseForm()
 			email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 			pass := r.FormValue("password")
+			a.mu.RLock()
 			acc, ok := a.Accounts[email]
-			if !ok || subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) != 1 {
+			a.mu.RUnlock()
+			if !ok || !acc.Active || subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) != 1 {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = io.WriteString(w, strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", "Invalid corporate credentials. Please try again."))
+				_, _ = io.WriteString(w, strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", "Invalid or disabled corporate credentials. Please try again."))
 				return
 			}
 			tok := a.signSession(sessionUser{
@@ -232,6 +282,80 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			MaxAge:   -1,
 		})
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
+	})
+
+	mux.HandleFunc("/admin/users", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := a.currentUser(r)
+		if !ok {
+			http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+			return
+		}
+		if u.Role != "admin" {
+			http.Error(w, `{"error":"forbidden: admin role required"}`, http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			a.mu.RLock()
+			list := make([]map[string]any, 0, len(a.Accounts))
+			for _, acc := range a.Accounts {
+				list = append(list, map[string]any{
+					"email":  acc.Email,
+					"groups": acc.Groups,
+					"role":   a.roleForGroups(acc.Groups),
+					"active": acc.Active,
+				})
+			}
+			a.mu.RUnlock()
+			sort.Slice(list, func(i, j int) bool { return list[i]["email"].(string) < list[j]["email"].(string) })
+			_ = json.NewEncoder(w).Encode(list)
+		case http.MethodPost:
+			var req struct {
+				Email    string   `json:"email"`
+				Password string   `json:"password"`
+				Groups   []string `json:"groups"`
+				Active   *bool    `json:"active"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Email) == "" {
+				http.Error(w, "valid email required", http.StatusBadRequest)
+				return
+			}
+			key := strings.ToLower(strings.TrimSpace(req.Email))
+			a.mu.Lock()
+			existing, exists := a.Accounts[key]
+			pass := req.Password
+			if pass == "" && exists {
+				pass = existing.Password
+			}
+			if pass == "" {
+				a.mu.Unlock()
+				http.Error(w, "password required for new user", http.StatusBadRequest)
+				return
+			}
+			active := true
+			if req.Active != nil {
+				active = *req.Active
+			}
+			a.Accounts[key] = localAccount{Email: strings.TrimSpace(req.Email), Password: pass, Groups: req.Groups, Active: active}
+			a.persistUsersLocked()
+			a.mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": strings.TrimSpace(req.Email), "groups": req.Groups, "role": a.roleForGroups(req.Groups), "active": active})
+		case http.MethodDelete:
+			email := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("email")))
+			if email == "" || email == strings.ToLower(u.Email) {
+				http.Error(w, "cannot delete empty or currently signed-in admin", http.StatusBadRequest)
+				return
+			}
+			a.mu.Lock()
+			delete(a.Accounts, email)
+			a.persistUsersLocked()
+			a.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "email": email})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
 	})
 
 	mux.HandleFunc("/auth/me", func(w http.ResponseWriter, r *http.Request) {

@@ -125,7 +125,7 @@
     <div class="panel">
       <h2>Active Workspace Port Shares (Entra ID ACL Proxy)</h2>
       <table>
-        <thead><tr><th>Share ID</th><th>Workspace</th><th>Target IPv4:Port</th><th>Visibility ACL</th><th>Allowed Entra Groups</th><th>Proxy Path</th></tr></thead>
+        <thead><tr><th>Share ID</th><th>Workspace</th><th>Target IPv4:Port</th><th>Visibility ACL</th><th>Allowed Entra Groups</th><th>Proxy Path</th><th>Action</th></tr></thead>
         <tbody id="shares-table"></tbody>
       </table>
     </div>
@@ -269,13 +269,36 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
           <button class="btn btn-primary" onclick="createSA()">Mint Token</button>
         </div>
         <div id="sa-token-out" style="font-size:12px;color:#4ade80;margin-bottom:8px;word-break:break-all"></div>
-        <table><thead><tr><th>Name</th><th>Role</th><th>Token Prefix</th><th>Status</th></tr></thead><tbody id="sa-table"></tbody></table>
+        <table><thead><tr><th>Name</th><th>Role</th><th>Token Prefix</th><th>Status</th><th>Action</th></tr></thead><tbody id="sa-table"></tbody></table>
       </div>
+    </div>
+    <div class="panel">
+      <h2>User &amp; Role Administration (Create / Update Groups / Enable-Disable / Delete Users)</h2>
+      <div class="form-row">
+        <div><label>User Email (UPN)</label><input id="u-email" placeholder="alice@corp.internal"/></div>
+        <div><label>Password (leave blank to keep)</label><input id="u-pass" type="password" placeholder="StrongPass!2026"/></div>
+        <div><label>Entra Groups (add che-admins for Admin)</label><input id="u-groups" value="local-devs,local-copilot"/></div>
+        <div><label>Account Status</label><select id="u-active"><option value="true">Active</option><option value="false">Disabled</option></select></div>
+      </div>
+      <button class="btn btn-primary" onclick="saveUser()" style="margin-bottom:14px">Create / Update User</button>
+      <span id="u-msg" style="margin-left:10px;font-size:12px;color:#4ade80"></span>
+      <table><thead><tr><th>Email</th><th>Role</th><th>Entra Groups</th><th>Status</th><th>Actions</th></tr></thead><tbody id="admin-users-table"></tbody></table>
     </div>
     <div class="grid2">
       <div class="panel">
-        <h2>Custom RBAC Roles</h2>
-        <table><thead><tr><th>Role</th><th>Description</th><th>Permissions</th></tr></thead><tbody id="roles-table"></tbody></table>
+        <h2>Custom RBAC Roles &amp; PowerStore Prebuild Snapshots</h2>
+        <div style="display:flex;gap:6px;margin-bottom:10px">
+          <input id="rl-name" placeholder="role-name (e.g. sec-auditor)"/>
+          <input id="rl-perms" placeholder="audit:read,connections:read"/>
+          <button class="btn btn-primary" onclick="createRole()">Add Role</button>
+        </div>
+        <table style="margin-bottom:14px"><thead><tr><th>Role</th><th>Description</th><th>Permissions</th></tr></thead><tbody id="roles-table"></tbody></table>
+        <div style="display:flex;gap:6px;margin-bottom:8px">
+          <input id="pb-tpl" value="java-21-spring" placeholder="template"/>
+          <input id="pb-snap" value="snap-java21-golden" placeholder="PowerStore VolumeSnapshot"/>
+          <button class="btn btn-primary" onclick="registerPrebuild()">Register Prebuild</button>
+        </div>
+        <div id="prebuilds-list" class="sub"></div>
       </div>
       <div class="panel">
         <h2>Per-Session SSH Relay Connection Log</h2>
@@ -373,7 +396,7 @@ async function refreshAll() {
     el.style.display = isAdmin ? '' : 'none';
   });
 
-  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, depSettings, mcpRes] = await Promise.all([
+  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
@@ -389,6 +412,8 @@ async function refreshAll() {
     isAdmin ? getJSON('/api/lifecycle/v1/service-accounts', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/connections', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/deployment-settings', {}) : Promise.resolve({}),
+    isAdmin ? getJSON('/admin/users', []) : Promise.resolve([]),
+    isAdmin ? getJSON('/api/lifecycle/v1/prebuilds', []) : Promise.resolve([]),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
@@ -487,7 +512,7 @@ async function refreshAll() {
   document.getElementById('shares-table').innerHTML = shares.map(s => `
     <tr><td><code>${s.id}</code></td><td>${s.workspace}</td><td><code>${s.target_ip}:${s.target_port}</code></td>
     <td><span class="pill pill-blue">${s.visibility}</span></td><td><code>${(s.allowed_entra_groups||[]).join(', ') || '—'}</code></td>
-    <td><code>/share/${s.id}/</code></td></tr>`).join('') || '<tr><td colspan="6" class="sub">No active port shares</td></tr>';
+    <td><code>/share/${s.id}/</code></td><td><button class="btn" onclick="deleteShare('${s.id}')">Revoke</button></td></tr>`).join('') || '<tr><td colspan="7" class="sub">No active port shares</td></tr>';
 
   document.getElementById('templates-table').innerHTML = templates.map(t => `
     <tr><td><strong>${t.template_name}</strong></td><td><span class="pill pill-green">${t.version}</span></td>
@@ -529,9 +554,49 @@ async function refreshAll() {
   document.getElementById('roles-table').innerHTML = (roles || []).map(r => `
     <tr><td><strong>${r.name}</strong></td><td class="sub">${r.description || ''}</td><td><code>${(r.permissions||[]).join(', ')}</code></td></tr>`).join('');
   document.getElementById('sa-table').innerHTML = (sas || []).map(a => `
-    <tr><td><strong>${a.name}</strong></td><td><code>${a.role}</code></td><td><code>${a.token_prefix}</code></td><td><span class="pill ${a.revoked ? 'pill-red' : 'pill-green'}">${a.revoked ? 'revoked' : 'active'}</span></td></tr>`).join('') || '<tr><td colspan="4" class="sub">No service accounts yet</td></tr>';
+    <tr><td><strong>${a.name}</strong></td><td><code>${a.role}</code></td><td><code>${a.token_prefix}</code></td><td><span class="pill ${a.revoked ? 'pill-red' : 'pill-green'}">${a.revoked ? 'revoked' : 'active'}</span></td><td>${a.revoked ? '—' : `<button class="btn" onclick="revokeSA('${a.id}')">Revoke</button>`}</td></tr>`).join('') || '<tr><td colspan="5" class="sub">No service accounts yet</td></tr>';
+  document.getElementById('admin-users-table').innerHTML = (adminUsers || []).map(u => `
+    <tr><td><code>${u.email}</code></td><td><span class="pill ${u.role==='admin' ? 'pill-amber' : 'pill-blue'}">${u.role}</span></td><td><code>${(u.groups||[]).join(', ')}</code></td>
+    <td><span class="pill ${u.active ? 'pill-green' : 'pill-red'}">${u.active ? 'active' : 'disabled'}</span></td>
+    <td><button class="btn" onclick="deleteUser('${u.email}')">Delete</button></td></tr>`).join('');
+  document.getElementById('prebuilds-list').innerHTML = '<strong>Warm PowerStore Snapshots:</strong> ' + ((prebuilds||[]).map(p => `<code>${p.template_name}:${p.snapshot_name}</code>`).join(' &bull; ') || 'none registered');
   document.getElementById('conns-table').innerHTML = (conns || []).slice().reverse().map(c => `
     <tr><td><code>${c.workspace}</code></td><td>${c.user_upn || '—'}</td><td>${Number(c.duration_sec||0).toFixed(1)}s</td><td><code>${c.bytes_in}/${c.bytes_out} B</code></td><td><code>${c.source_ip || '—'}</code></td></tr>`).join('') || '<tr><td colspan="5" class="sub">Connect via ssh che.&lt;ws&gt; to record sessions</td></tr>';
+}
+
+async function saveUser() {
+  const body = {
+    email: document.getElementById('u-email').value.trim(),
+    password: document.getElementById('u-pass').value,
+    groups: document.getElementById('u-groups').value.split(',').map(s=>s.trim()).filter(Boolean),
+    active: document.getElementById('u-active').value === 'true'
+  };
+  const r = await fetch('/admin/users', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  document.getElementById('u-msg').textContent = r.ok ? `Saved user ${body.email}!` : await r.text();
+  await refreshAll();
+}
+async function deleteUser(email) {
+  await fetch('/admin/users?email=' + encodeURIComponent(email), { method: 'DELETE' });
+  await refreshAll();
+}
+async function createRole() {
+  const name = document.getElementById('rl-name').value.trim();
+  const perms = document.getElementById('rl-perms').value.split(',').map(s=>s.trim()).filter(Boolean);
+  if (!name) return;
+  await fetch('/api/lifecycle/v1/roles', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name, description: 'Custom admin role', permissions: perms }) });
+  await refreshAll();
+}
+async function registerPrebuild() {
+  await fetch('/api/lifecycle/v1/prebuilds', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ template_name: document.getElementById('pb-tpl').value, snapshot_name: document.getElementById('pb-snap').value, storage_class: 'powerstore-ext4', snapshot_class: 'powerstore-snapclass', size: '30Gi' }) });
+  await refreshAll();
+}
+async function revokeSA(id) {
+  await fetch('/api/lifecycle/v1/service-accounts?id=' + encodeURIComponent(id), { method: 'DELETE' });
+  await refreshAll();
+}
+async function deleteShare(id) {
+  await fetch('/api/lifecycle/v1/shares?id=' + encodeURIComponent(id), { method: 'DELETE' });
+  await refreshAll();
 }
 
 async function batchWS(action) {

@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.0 (2026-12-12)
+
+Full Platform Administration Suite for `che-admins`:
+
+- **User & Account Management (`/admin/users`, `--users-file`):** Admin-only create, update Entra groups, enable/disable, and delete users with atomic `users.json` persistence and immediate login enforcement.
+- **Full Admin Controls in Console UI:**
+  - **Admin: Deployment Settings** (`GET/PUT /v1/deployment-settings`)
+  - **Custom Role Creation** (`POST /v1/roles`), **Service Account Revocation** (`DELETE /v1/service-accounts`), **PowerStore Prebuild Snapshot Registration** (`POST /v1/prebuilds`), and **Port Share Revocation** (`DELETE /v1/shares`).
+
 ## v1.0.0 (2026-12-12)
 
 **100% Clean-Room EPL-2.0 Coder Enterprise Parity Release for Ubuntu MicroK8s** — closing the final 6 Coder `v2.40.1` enterprise entitlements:
