@@ -75,6 +75,38 @@ func NewPostgresStore(dsn string) (*PostgresStore, error) {
 
 func (p *PostgresStore) Mode() string { return "postgres" }
 
+func (p *PostgresStore) PeekRevision(key string) (uint64, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var rev uint64
+	err := p.db.QueryRowContext(ctx, `SELECT revision FROM che_kv_state WHERE state_key = $1`, key).Scan(&rev)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	return rev, true, nil
+}
+
+func (p *PostgresStore) GetLease(ctx context.Context, leaseName string) (LeaseInfo, bool, error) {
+	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var info LeaseInfo
+	err := p.db.QueryRowContext(qctx, `
+		SELECT lease_name, holder_id, expires_at, updated_at, (expires_at >= NOW()) AS active
+		FROM che_leader_leases
+		WHERE lease_name = $1
+	`, leaseName).Scan(&info.LeaseName, &info.HolderID, &info.ExpiresAt, &info.UpdatedAt, &info.Active)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return LeaseInfo{}, false, nil
+		}
+		return LeaseInfo{}, false, err
+	}
+	return info, true, nil
+}
+
 func (p *PostgresStore) LoadVersionedJSON(key string, dst any) (uint64, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

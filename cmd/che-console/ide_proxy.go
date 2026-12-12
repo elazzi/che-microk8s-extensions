@@ -62,20 +62,18 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 	httpClient := &http.Client{Timeout: 2 * time.Second}
 	var routeCache sync.Map // lower(wsName) -> cachedWSRoute
 
-	doInternalLifecycleGet := func(reqURL, internalTok string) (*http.Response, error) {
-		req, err := http.NewRequest(http.MethodGet, reqURL, nil)
-		if err != nil {
-			return nil, err
-		}
+	doInternalLifecycleGet := func(relPath, internalTok string) (*http.Response, error) {
 		if internalTok == "" {
 			internalTok = strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN"))
 		}
-		if internalTok != "" {
-			req.Header.Set("X-Che-Internal-Token", internalTok)
+		hdrs := map[string]string{
+			"X-Che-Role":        "admin",
+			"X-Forwarded-Email": "system:che-console",
 		}
-		req.Header.Set("X-Che-Role", "admin")
-		req.Header.Set("X-Forwarded-Email", "system:che-console")
-		return httpClient.Do(req)
+		if internalTok != "" {
+			hdrs["X-Che-Internal-Token"] = internalTok
+		}
+		return doLifecycleRequest(httpClient, lcBase, http.MethodGet, relPath, nil, hdrs)
 	}
 
 	lookupWorkspace := func(wsName, internalTok string) cachedWSRoute {
@@ -93,7 +91,7 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 
 		var entry cachedWSRoute
 		// 1. Prefer O(1) single-workspace lookup GET /v1/ws/<name>
-		if resp, err := doInternalLifecycleGet(lcBase+"/v1/ws/"+url.PathEscape(key), internalTok); err == nil {
+		if resp, err := doInternalLifecycleGet("/v1/ws/"+url.PathEscape(key), internalTok); err == nil {
 			if resp.StatusCode == http.StatusOK {
 				var doc struct {
 					Name      string `json:"name"`
@@ -120,7 +118,7 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 		}
 
 		// 2. Backward-compatible fallback to GET /v1/ws
-		if resp, err := doInternalLifecycleGet(lcBase+"/v1/ws", internalTok); err == nil {
+		if resp, err := doInternalLifecycleGet("/v1/ws", internalTok); err == nil {
 			if resp.StatusCode == http.StatusOK {
 				var list []struct {
 					Name      string `json:"name"`

@@ -53,6 +53,50 @@ func NewFileStore(stateDir string) (*FileStore, error) {
 
 func (f *FileStore) Mode() string { return "file" }
 
+func (f *FileStore) PeekRevision(key string) (uint64, bool, error) {
+	cleanKey, err := validateStoreKey(key)
+	if err != nil {
+		return 0, false, err
+	}
+	f.mu.RLock()
+	env, ok := f.mem[cleanKey]
+	f.mu.RUnlock()
+	if ok {
+		return env.Revision, true, nil
+	}
+	if f.dir != "" {
+		raw, err := os.ReadFile(f.kvPath(cleanKey))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return 0, false, err
+		}
+		return env.Revision, true, nil
+	}
+	return 0, false, nil
+}
+
+func (f *FileStore) GetLease(_ context.Context, leaseName string) (LeaseInfo, bool, error) {
+	now := time.Now().UTC()
+	f.mu.RLock()
+	rec, ok := f.leases[leaseName]
+	f.mu.RUnlock()
+	if !ok {
+		return LeaseInfo{}, false, nil
+	}
+	return LeaseInfo{
+		LeaseName: leaseName,
+		HolderID:  rec.HolderID,
+		ExpiresAt: rec.ExpiresAt,
+		UpdatedAt: now,
+		Active:    now.Before(rec.ExpiresAt),
+	}, true, nil
+}
+
 func validateStoreKey(key string) (string, error) {
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" || trimmed == "." || trimmed == ".." || !validStoreKeyRe.MatchString(trimmed) {

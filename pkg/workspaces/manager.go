@@ -84,6 +84,13 @@ type KeyValuePersister interface {
 	SaveJSON(key string, val any) error
 }
 
+// versionedKeyValuePersister enables lightweight cross-replica revision checks across
+// active-active che-lifecycle-controller replicas backed by PostgreSQL.
+type versionedKeyValuePersister interface {
+	PeekRevision(key string) (uint64, bool, error)
+	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
+
 // Config wires the workspace Manager to sibling control-plane stores, dedicated K8s PVC provisioning,
 // PowerStore thin-clone prebuild pool, and in-pod or local-process che-agent execution.
 type Config struct {
@@ -114,6 +121,8 @@ type Manager struct {
 	items     map[string]*Workspace
 	procs     map[string]*exec.Cmd
 	stateFile string
+	lastRev   uint64
+	lastSync  time.Time
 }
 
 // isConfinedWorkDir verifies that workDir resolves strictly inside root (with no symlink traversal).
@@ -357,6 +366,12 @@ func (m *Manager) ensureAgentLocked(ws *Workspace) {
 func (m *Manager) persistLocked() {
 	if m.cfg.Persister != nil {
 		_ = m.cfg.Persister.SaveJSON("workspaces", m.items)
+		if vp, ok := m.cfg.Persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.PeekRevision("workspaces"); err == nil && found {
+				m.lastRev = rev
+				m.lastSync = time.Now()
+			}
+		}
 	}
 	if m.stateFile == "" {
 		return
@@ -374,8 +389,61 @@ func (m *Manager) persistLocked() {
 	}
 }
 
+// syncFromPersister refreshes m.items when another HA replica advances the shared
+// datastore revision in PostgreSQL (or disk-backed FileStore).
+func (m *Manager) syncFromPersister(force bool) {
+	vp, ok := m.cfg.Persister.(versionedKeyValuePersister)
+	if !ok {
+		return
+	}
+	m.mu.RLock()
+	lastRev := m.lastRev
+	recent := !force && !m.lastSync.IsZero() && time.Since(m.lastSync) < 120*time.Millisecond
+	m.mu.RUnlock()
+	if recent {
+		return
+	}
+	rev, found, err := vp.PeekRevision("workspaces")
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastSync = time.Now()
+	if !found {
+		return
+	}
+	if rev == m.lastRev && rev == lastRev {
+		return
+	}
+	var loaded map[string]*Workspace
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON("workspaces", &loaded)
+	if lerr != nil || !okLoad || loaded == nil {
+		return
+	}
+	m.items = m.sanitizeLoadedMap(loaded)
+	m.lastRev = loadedRev
+	if m.cfg.Relay != nil {
+		for _, ws := range m.items {
+			if ws.Status == "running" && ws.SSHPort > 0 {
+				host := "127.0.0.1"
+				if ws.AgentMode == "in-pod" && ws.PodIP != "" {
+					host = ws.PodIP
+				}
+				_ = m.cfg.Relay.Register(sshrelay.Endpoint{
+					Workspace: ws.Name,
+					Host:      host,
+					Port:      ws.SSHPort,
+					OwnerUPN:  ws.OwnerUPN,
+				})
+			}
+		}
+	}
+}
+
 // Get performs an O(1) lookup for a single workspace by name.
 func (m *Manager) Get(name string) (*Workspace, bool) {
+	m.syncFromPersister(false)
 	key := strings.ToLower(strings.TrimSpace(name))
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -389,6 +457,7 @@ func (m *Manager) Get(name string) (*Workspace, bool) {
 
 // List returns all provisioned workspaces sorted by name.
 func (m *Manager) List() []Workspace {
+	m.syncFromPersister(false)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]Workspace, 0, len(m.items))
@@ -463,6 +532,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		actor = "ubuntu@corp.internal"
 	}
 
+	m.syncFromPersister(true)
 	m.mu.RLock()
 	_, exists := m.items[name]
 	m.mu.RUnlock()
@@ -750,6 +820,7 @@ func (m *Manager) Stop(name, actor string) (*Workspace, error) {
 }
 
 func (m *Manager) stopWithRole(rawName, actor string, isAdmin bool) (*Workspace, error) {
+	m.syncFromPersister(true)
 	name := strings.ToLower(strings.TrimSpace(rawName))
 	m.mu.Lock()
 	ws, ok := m.items[name]
@@ -793,6 +864,7 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 }
 
 func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin bool) (*Workspace, error) {
+	m.syncFromPersister(true)
 	name := strings.ToLower(strings.TrimSpace(rawName))
 	m.mu.RLock()
 	wsCheck, ok := m.items[name]
@@ -898,6 +970,7 @@ func (m *Manager) Delete(name, actor string) error {
 }
 
 func (m *Manager) deleteWithRole(rawName, actor string, isAdmin bool) error {
+	m.syncFromPersister(true)
 	name := strings.ToLower(strings.TrimSpace(rawName))
 	m.mu.Lock()
 	ws, ok := m.items[name]

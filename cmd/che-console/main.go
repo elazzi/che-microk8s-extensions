@@ -56,21 +56,8 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 	mux := http.NewServeMux()
 	safeWebURL := sanitizeVSCodeWebURL(vscodeWebURL)
 
-	if u, err := url.Parse(strings.TrimRight(lifecycleURL, "/")); err == nil && u.Host != "" {
-		lp := httputil.NewSingleHostReverseProxy(u)
-		origDirector := lp.Director
-		scimTok := strings.TrimSpace(os.Getenv("SCIM_BEARER_TOKEN"))
-		envInternalTok := strings.TrimSpace(os.Getenv("CHE_INTERNAL_API_TOKEN"))
-		lp.Director = func(req *http.Request) {
-			origDirector(req)
-			if req.Header.Get("X-Che-Internal-Token") == "" && envInternalTok != "" {
-				req.Header.Set("X-Che-Internal-Token", envInternalTok)
-			}
-			if scimTok != "" && strings.HasPrefix(req.URL.Path, "/scim/v2/") && req.Header.Get("Authorization") == "" {
-				req.Header.Set("Authorization", "Bearer "+scimTok)
-			}
-		}
-		mux.Handle("/api/lifecycle/", http.StripPrefix("/api/lifecycle", lp))
+	if len(parseLifecycleUpstreams(lifecycleURL)) > 0 {
+		mux.Handle("/api/lifecycle/", http.StripPrefix("/api/lifecycle", newHALifecycleReverseProxy(lifecycleURL)))
 	}
 	if u, err := url.Parse(strings.TrimRight(agentURL, "/")); err == nil && u.Host != "" {
 		ap := httputil.NewSingleHostReverseProxy(u)
@@ -91,12 +78,15 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 	mux.Handle("/ide/", ideProxy)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		rep := consoleReplicaID()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"ok","component":"che-console","version":"`+consoleVersion+`"}`)
+		w.Header().Set("X-Che-Console-Replica", rep)
+		_, _ = io.WriteString(w, `{"status":"ok","component":"che-console","version":"`+consoleVersion+`","console_replica":"`+jsonEscapedStringBody(rep)+`"}`)
 	})
 
-	mcpPublicURL := strings.TrimRight(lifecycleURL, "/") + "/mcp"
+	mcpPublicURL := primaryLifecycleURL(lifecycleURL) + "/mcp"
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Che-Console-Replica", consoleReplicaID())
 		if isOpenVSCodeAssetOrUpgrade(r) {
 			ideProxy.ServeHTTP(w, r)
 			return
@@ -126,7 +116,8 @@ func envOr(k, fb string) string {
 
 func main() {
 	addr := flag.String("addr", envOr("CHE_CONSOLE_ADDR", "127.0.0.1:18088"), "HTTP listen address")
-	lifecycleURL := flag.String("lifecycle-url", envOr("CHE_LIFECYCLE_URL", "http://127.0.0.1:18090"), "che-lifecycle-controller base URL")
+	lbOnlyUpstreams := flag.String("lb-only-upstreams", os.Getenv("CHE_LB_ONLY_UPSTREAMS"), "Optional comma-separated upstream URLs; when set, runs strictly as a zero-dependency L7 HTTP/SSE/WebSocket HA load balancer")
+	lifecycleURL := flag.String("lifecycle-url", envOr("CHE_LIFECYCLE_URL", "http://127.0.0.1:18090"), "che-lifecycle-controller base URL (or comma-separated HA pool)")
 	internalAPIToken := flag.String("internal-api-token", os.Getenv("CHE_INTERNAL_API_TOKEN"), "Shared X-Che-Internal-Token used to authenticate to che-lifecycle-controller")
 	publicBaseURL := flag.String("public-base-url", os.Getenv("CHE_CONSOLE_PUBLIC_BASE_URL"), "Canonical external base URL (e.g. https://che.corp.internal) for OIDC/SAML callbacks and CSRF Origin checks")
 	trustForwarded := flag.Bool("trust-forwarded-headers", strings.EqualFold(envOr("CHE_CONSOLE_TRUST_FORWARDED_HEADERS", "false"), "true"), "Trust X-Forwarded-Email and X-Forwarded-Groups only when client IP matches --trusted-proxy-cidrs")
@@ -148,6 +139,28 @@ func main() {
 	oidcIssuer := flag.String("oidc-issuer", os.Getenv("ENTRA_OIDC_ISSUER"), "Optional Azure Entra ID OIDC issuer URL")
 	oidcClientID := flag.String("oidc-client-id", os.Getenv("ENTRA_CLIENT_ID"), "Optional Azure Entra ID OIDC client ID")
 	flag.Parse()
+
+	if strings.TrimSpace(*lbOnlyUpstreams) != "" {
+		lbSrv := &http.Server{
+			Addr:              *addr,
+			Handler:           newHAPassthroughReverseProxy(*lbOnlyUpstreams),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    1 << 20,
+			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
+		}
+		log.Printf("che-console HA edge load-balancer %s listening on %s -> upstreams=[%s]", consoleVersion, *addr, *lbOnlyUpstreams)
+		var err error
+		if *tlsCert != "" && *tlsKey != "" {
+			err = lbSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
+		} else {
+			err = lbSrv.ListenAndServe()
+		}
+		if err != nil {
+			log.Fatalf("che-console HA LB error: %v", err)
+		}
+		return
+	}
 
 	baseHandler := newConsoleHandler(*lifecycleURL, *agentURL, *vscodeWebURL, *vscodeSSHURI, *vscodeUpstream)
 	var admList []string

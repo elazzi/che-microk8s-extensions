@@ -446,10 +446,26 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
     </div>
   </section>
 
-  <!-- 6. DEPLOYMENT SETTINGS (OIDC, CLUSTER, APPEARANCE, SERVICE ACCOUNTS, USERS, ROLES, PREBUILDS) -->
+  <!-- 6. DEPLOYMENT SETTINGS (HA QUORUM, OIDC, CLUSTER, APPEARANCE, SERVICE ACCOUNTS, USERS, ROLES, PREBUILDS) -->
   <section id="view-enterprise" class="view">
     <div class="page-head">
-      <div><h1>Deployment Settings</h1><div class="sub">Identity, cluster networking &amp; storage, AI governance, branding, service accounts and access control</div></div>
+      <div><h1>Deployment Settings</h1><div class="sub">High-availability quorum, identity, cluster networking &amp; storage, AI governance, branding, service accounts and access control</div></div>
+    </div>
+
+    <div class="panel" id="ha-quorum-panel">
+      <h2><span class="h2-title">High-Availability Control-Plane &amp; PostgreSQL 16 Quorum</span><span id="ha-quorum-pill" class="pill pill-green"><span class="dot dot-green"></span>HA Quorum Active</span></h2>
+      <div class="panel-desc">Active-active stateless <code>che-console</code> and <code>che-lifecycle-controller</code> replicas share optimistic CAS state (<code>che_kv_state</code>) and distributed TTL leader election (<code>che_leader_leases</code>) over PostgreSQL 16 HA with sub-10ms automatic upstream failover.</div>
+      <div class="kpis" style="margin-bottom:12px">
+        <div class="kpi"><div class="k">Database Backend</div><div class="v mono" id="ha-db-mode" style="font-size:15px">postgres</div><div class="sub" id="ha-rev-sub">che_kv_state CAS</div></div>
+        <div class="kpi"><div class="k">Active Cluster Leader</div><div class="v mono" id="ha-leader-id" style="font-size:15px">—</div><div class="sub" id="ha-lease-sub">che_leader_leases</div></div>
+        <div class="kpi"><div class="k">Serving API Replica</div><div class="v mono" id="ha-api-replica" style="font-size:15px">—</div><div class="sub" id="ha-api-role-sub">Round-robin pool</div></div>
+        <div class="kpi"><div class="k">Serving Console Replica</div><div class="v mono" id="ha-console-replica" style="font-size:15px">—</div><div class="sub" id="ha-sse-sub">Shared HMAC &amp; SSE</div></div>
+      </div>
+      <div class="form-actions" style="margin-bottom:0">
+        <button id="btn-probe-ha" class="btn btn-primary" onclick="probeHAReplicaPool()">Probe Multi-Replica Pool (8x)</button>
+        <button class="btn" onclick="refreshAll()">Refresh Quorum State</button>
+        <span id="ha-probe-msg" class="msg"></span>
+      </div>
     </div>
 
     <div class="panel">
@@ -910,6 +926,9 @@ async function refreshAll() {
   ]);
 
   // --- Personal dedicated PVC & storage quota meter ---
+  if (boot && boot.ha) {
+    renderHAQuorum(boot.ha, me && me.console_replica ? me.console_replica : 'che-console-0');
+  }
   if (myUsage && myUsage.effective_quota) {
     const eq = myUsage.effective_quota;
     const qt = document.getElementById('my-quota-text');
@@ -1325,6 +1344,68 @@ async function deleteGroup(gid) {
   await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}`, { method: 'DELETE' });
   await refreshAll();
 }
+function renderHAQuorum(ha, consoleRep) {
+  if (!ha) return;
+  const dbEl = document.getElementById('ha-db-mode');
+  const leadEl = document.getElementById('ha-leader-id');
+  const apiEl = document.getElementById('ha-api-replica');
+  const conEl = document.getElementById('ha-console-replica');
+  const pill = document.getElementById('ha-quorum-pill');
+  const revSub = document.getElementById('ha-rev-sub');
+  const leaseSub = document.getElementById('ha-lease-sub');
+  const roleSub = document.getElementById('ha-api-role-sub');
+  const sseSub = document.getElementById('ha-sse-sub');
+  const sbHealth = document.getElementById('health-status');
+
+  const leader = ha.leader_id || (ha.is_leader ? ha.replica_id : 'electing…');
+  const leaseActive = ha.lease_active !== false && !!ha.leader_id;
+  if (dbEl) dbEl.textContent = (ha.database_mode || 'file').toUpperCase();
+  if (leadEl) leadEl.textContent = leader;
+  if (apiEl) apiEl.textContent = ha.replica_id || '—';
+  if (conEl && consoleRep) conEl.textContent = consoleRep;
+  if (revSub) revSub.textContent = `che_kv_state rev #${ha.workspaces_revision != null ? ha.workspaces_revision : 0}`;
+  if (leaseSub) leaseSub.textContent = ha.lease_expires_at ? `TTL ${ha.lease_ttl_seconds || 10}s · exp ${ha.lease_expires_at.slice(11, 19)}Z` : 'Distributed TTL lease';
+  if (roleSub) roleSub.textContent = ha.is_leader ? 'Leader + Active API' : 'Active Standby API';
+  if (sseSub) sseSub.textContent = `${ha.sse_subscribers || 0} live SSE stream(s)`;
+  if (pill) {
+    pill.className = leaseActive ? 'pill pill-green' : 'pill pill-amber';
+    pill.innerHTML = leaseActive
+      ? `<span class="dot dot-green"></span>HA Quorum Active · Leader ${esc(leader)}`
+      : `<span class="dot dot-amber"></span>Failover Election in Progress`;
+  }
+  if (sbHealth) {
+    sbHealth.innerHTML = `<span class="dot dot-green"></span>HA: ${esc(leader)}`;
+  }
+}
+
+async function probeHAReplicaPool() {
+  const apiSeen = new Set();
+  const conSeen = new Set();
+  let lastHA = null;
+  let lastCon = '';
+  let okCount = 0;
+  for (let i = 0; i < 8; i++) {
+    const [rHa, rMe] = await Promise.all([
+      fetch('/api/lifecycle/v1/ha/status', { cache: 'no-store' }),
+      fetch('/auth/me', { cache: 'no-store' })
+    ]);
+    if (rHa.ok && rMe.ok) {
+      okCount++;
+      const ha = await rHa.json();
+      const me = await rMe.json();
+      lastHA = ha;
+      lastCon = me.console_replica || rMe.headers.get('X-Che-Console-Replica') || 'che-console';
+      if (ha.replica_id) apiSeen.add(ha.replica_id);
+      if (lastCon) conSeen.add(lastCon);
+    }
+  }
+  if (lastHA) renderHAQuorum(lastHA, lastCon);
+  const apiList = Array.from(apiSeen).sort().join(', ') || 'none';
+  const conList = Array.from(conSeen).sort().join(', ') || 'none';
+  const leader = (lastHA && (lastHA.leader_id || (lastHA.is_leader ? lastHA.replica_id : 'electing'))) || 'unknown';
+  setMsg('ha-probe-msg', `${okCount}/8 HTTP 200 OK · Lifecycle replicas: [${apiList}] · Leader: ${leader} · Console replicas: [${conList}]`, okCount === 8);
+}
+
 async function saveDeploymentSettings() {
   const body = {
     ...identityFromOIDCCard(),

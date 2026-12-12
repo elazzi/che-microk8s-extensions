@@ -299,11 +299,14 @@ HA_CODE="$(curl -sS -o "${HA_BODY}" -w '%{http_code}' --connect-timeout 5 --max-
   "${CONSOLE_URL}/api/lifecycle/v1/ha/status" || echo "000")"
 DB_MODE="$(jq -r '.database_mode // ""' "${HA_BODY}" 2>/dev/null || true)"
 IS_LEADER="$(jq -r '.is_leader // false' "${HA_BODY}" 2>/dev/null || true)"
+LEASE_ACTIVE="$(jq -r '.lease_active // false' "${HA_BODY}" 2>/dev/null || true)"
+LEADER_ID="$(jq -r '.leader_id // ""' "${HA_BODY}" 2>/dev/null || true)"
+REPLICA_ID="$(jq -r '.replica_id // ""' "${HA_BODY}" 2>/dev/null || true)"
 
-if [ "${HA_CODE}" = "200" ] && [ "${DB_MODE}" = "postgres" ] && [ "${IS_LEADER}" = "true" ]; then
-  pass "HA status healthy (database_mode=${DB_MODE}, is_leader=${IS_LEADER})"
+if [ "${HA_CODE}" = "200" ] && [ "${DB_MODE}" = "postgres" ] && { [ "${IS_LEADER}" = "true" ] || { [ "${LEASE_ACTIVE}" = "true" ] && [ -n "${LEADER_ID}" ]; }; }; then
+  pass "HA quorum healthy (database_mode=${DB_MODE}, serving_replica=${REPLICA_ID}, leader_id=${LEADER_ID:-${REPLICA_ID}}, is_leader=${IS_LEADER})"
 else
-  fail "HA status check failed (http=${HA_CODE}, database_mode=${DB_MODE}, is_leader=${IS_LEADER})"
+  fail "HA status check failed (http=${HA_CODE}, database_mode=${DB_MODE}, is_leader=${IS_LEADER}, lease_active=${LEASE_ACTIVE}, leader_id=${LEADER_ID})"
 fi
 
 # ---------------------------------------------------------------------------

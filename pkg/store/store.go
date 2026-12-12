@@ -18,6 +18,22 @@ import (
 // ErrConflict is returned by CompareAndSwapJSON when expectedRev does not match the current record revision.
 var ErrConflict = errors.New("store: optimistic concurrency revision conflict")
 
+// LeaseInfo describes the current holder and expiration of a named distributed leader lease.
+type LeaseInfo struct {
+	LeaseName string    `json:"lease_name"`
+	HolderID  string    `json:"holder_id"`
+	ExpiresAt time.Time `json:"expires_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Active    bool      `json:"active"`
+}
+
+// LeaseInspector is implemented by Store backends that can inspect the active leaseholder
+// across replicas without mutating the lease.
+type LeaseInspector interface {
+	GetLease(ctx context.Context, leaseName string) (LeaseInfo, bool, error)
+	PeekRevision(key string) (uint64, bool, error)
+}
+
 // Store defines the HA control-plane persistence and leader-lease contract.
 type Store interface {
 	Mode() string

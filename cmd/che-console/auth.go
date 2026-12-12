@@ -301,34 +301,32 @@ func (a *authConfig) isUserRevoked(email string) bool {
 		if client == nil {
 			client = &http.Client{Timeout: 1500 * time.Millisecond}
 		}
-		req, err := http.NewRequest(http.MethodGet, lcBase+"/v1/scim/revoked", nil)
-		if err == nil {
-			if tok := a.internalToken(); tok != "" {
-				req.Header.Set("X-Che-Internal-Token", tok)
+		hdrs := map[string]string{}
+		if tok := a.internalToken(); tok != "" {
+			hdrs["X-Che-Internal-Token"] = tok
+		}
+		if resp, err := doLifecycleRequest(client, lcBase, http.MethodGet, "/v1/scim/revoked", nil, hdrs); err == nil {
+			var doc struct {
+				Revoked []string `json:"revoked"`
 			}
-			if resp, err := client.Do(req); err == nil {
-				var doc struct {
-					Revoked []string `json:"revoked"`
+			if resp.StatusCode == http.StatusOK {
+				_ = json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&doc)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				a.mu.Lock()
+				if a.revokedUsers == nil {
+					a.revokedUsers = make(map[string]bool)
 				}
-				if resp.StatusCode == http.StatusOK {
-					_ = json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&doc)
-				}
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					a.mu.Lock()
-					if a.revokedUsers == nil {
-						a.revokedUsers = make(map[string]bool)
+				for _, u := range doc.Revoked {
+					if k := strings.ToLower(strings.TrimSpace(u)); k != "" {
+						a.revokedUsers[k] = true
 					}
-					for _, u := range doc.Revoked {
-						if k := strings.ToLower(strings.TrimSpace(u)); k != "" {
-							a.revokedUsers[k] = true
-						}
-					}
-					a.revokedSync = time.Now()
-					rev := a.revokedUsers[key]
-					a.mu.Unlock()
-					return rev
 				}
+				a.revokedSync = time.Now()
+				rev := a.revokedUsers[key]
+				a.mu.Unlock()
+				return rev
 			}
 		}
 	}
@@ -392,14 +390,11 @@ func (a *authConfig) loginBranding() (orgTitle, banner string) {
 		return orgTitle, ""
 	}
 	client := &http.Client{Timeout: 1500 * time.Millisecond}
-	req, err := http.NewRequest(http.MethodGet, base+"/v1/appearance", nil)
-	if err != nil {
-		return orgTitle, ""
-	}
+	hdrs := map[string]string{}
 	if tok := a.internalToken(); tok != "" {
-		req.Header.Set("X-Che-Internal-Token", tok)
+		hdrs["X-Che-Internal-Token"] = tok
 	}
-	resp, err := client.Do(req)
+	resp, err := doLifecycleRequest(client, base, http.MethodGet, "/v1/appearance", nil, hdrs)
 	if err != nil {
 		return orgTitle, ""
 	}
@@ -1184,11 +1179,14 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		rep := consoleReplicaID()
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Che-Console-Replica", rep)
 		_ = json.NewEncoder(w).Encode(struct {
 			sessionUser
-			Version string `json:"version"`
-		}{u, consoleVersion})
+			Version        string `json:"version"`
+			ConsoleReplica string `json:"console_replica"`
+		}{u, consoleVersion, rep})
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

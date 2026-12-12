@@ -297,20 +297,53 @@ func main() {
 	registerMCPTools(mcpSrv, ctrl, wsMgr, resolveWorkspace, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, scimStore, auditLogger)
 
 	var isLeader atomic.Bool
-	if ok, err := haStore.TryAcquireLease(context.Background(), "che-lifecycle-leader", *replicaID, 2*(*checkInterval)); err == nil && ok {
+	leaseTTL := 2 * (*checkInterval)
+	if leaseTTL < 6*time.Second {
+		leaseTTL = 6 * time.Second
+	}
+	if ok, err := haStore.TryAcquireLease(context.Background(), "che-lifecycle-leader", *replicaID, leaseTTL); err == nil && ok {
 		isLeader.Store(true)
+	}
+
+	buildHAStatus := func(ctx context.Context) map[string]any {
+		status := map[string]any{
+			"database_mode":     haStore.Mode(),
+			"replica_id":        *replicaID,
+			"is_leader":         isLeader.Load(),
+			"leader_id":         "",
+			"lease_active":      false,
+			"lease_ttl_seconds": int(leaseTTL.Seconds()),
+			"sse_subscribers":   eventHub.SubscriberCount(),
+		}
+		if isLeader.Load() {
+			status["leader_id"] = *replicaID
+			status["lease_active"] = true
+		}
+		if insp, ok := haStore.(store.LeaseInspector); ok {
+			if lease, found, err := insp.GetLease(ctx, "che-lifecycle-leader"); err == nil && found {
+				status["leader_id"] = lease.HolderID
+				status["lease_active"] = lease.Active
+				status["lease_expires_at"] = lease.ExpiresAt.UTC().Format(time.RFC3339)
+				status["lease_updated_at"] = lease.UpdatedAt.UTC().Format(time.RFC3339)
+			}
+			if rev, found, err := insp.PeekRevision("workspaces"); err == nil && found {
+				status["workspaces_revision"] = rev
+			}
+		}
+		return status
 	}
 
 	rootMux := http.NewServeMux()
 	rootMux.Handle("/v1/events/stream", eventHub)
-	rootMux.HandleFunc("/v1/ha/status", func(w http.ResponseWriter, _ *http.Request) {
+	rootMux.HandleFunc("/v1/ha/status", func(w http.ResponseWriter, r *http.Request) {
+		st := buildHAStatus(r.Context())
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"database_mode":   haStore.Mode(),
-			"replica_id":      *replicaID,
-			"is_leader":       isLeader.Load(),
-			"sse_subscribers": eventHub.SubscriberCount(),
-		})
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Che-Lifecycle-Replica", *replicaID)
+		if lid, _ := st["leader_id"].(string); lid != "" {
+			w.Header().Set("X-Che-Lifecycle-Leader", lid)
+		}
+		_ = json.NewEncoder(w).Encode(st)
 	})
 	rootMux.HandleFunc("/v1/bootstrap", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -364,18 +397,14 @@ func main() {
 			}
 		}
 
+		haInfo := buildHAStatus(r.Context())
 		payload := map[string]any{
 			"workspaces":         map[string]any{"workspaces": hbList},
 			"managed_workspaces": managedList,
 			"templates":          tplList,
 			"shares":             sharesList,
 			"quota_usage":        quotaMgr.Usage(actor, callerGroups),
-			"ha": map[string]any{
-				"database_mode":   haStore.Mode(),
-				"replica_id":      *replicaID,
-				"is_leader":       isLeader.Load(),
-				"sse_subscribers": eventHub.SubscriberCount(),
-			},
+			"ha":                 haInfo,
 		}
 		if role == "admin" {
 			payload["quotas"] = quotaMgr.ListQuotas()
@@ -386,6 +415,10 @@ func main() {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Che-Lifecycle-Replica", *replicaID)
+		if lid, _ := haInfo["leader_id"].(string); lid != "" {
+			w.Header().Set("X-Che-Lifecycle-Leader", lid)
+		}
 		_ = json.NewEncoder(w).Encode(payload)
 	})
 	rootMux.Handle("/v1/prebuilds", prebuildPool.HTTPHandler())
@@ -442,8 +475,8 @@ func main() {
 	// leaseholder runs background idle-autostop and cron-autostart sweeps.
 	go func() {
 		leaseTTL := 2 * (*checkInterval)
-		if leaseTTL < 10*time.Second {
-			leaseTTL = 10 * time.Second
+		if leaseTTL < 6*time.Second {
+			leaseTTL = 6 * time.Second
 		}
 		var sweepCancel context.CancelFunc
 		tick := time.NewTicker(leaseTTL / 2)

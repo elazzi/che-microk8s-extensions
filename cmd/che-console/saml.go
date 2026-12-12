@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -136,15 +135,11 @@ func (a *authConfig) syncGroupsWithLifecycle(email, source string, groups []stri
 	if client == nil {
 		client = &http.Client{Timeout: 3 * time.Second}
 	}
-	req, err := http.NewRequest(http.MethodPost, base+"/v1/groups/sync", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
+	hdrs := map[string]string{"Content-Type": "application/json"}
 	if tok := a.internalToken(); tok != "" {
-		req.Header.Set("X-Che-Internal-Token", tok)
+		hdrs["X-Che-Internal-Token"] = tok
 	}
-	resp, err := client.Do(req)
+	resp, err := doLifecycleRequest(client, base, http.MethodPost, "/v1/groups/sync", body, hdrs)
 	if err == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
