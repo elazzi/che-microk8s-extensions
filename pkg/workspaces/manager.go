@@ -116,7 +116,71 @@ func (m *Manager) SetStateFile(path string) error {
 	if loaded != nil {
 		m.items = loaded
 	}
+	for _, ws := range m.items {
+		if ws.Status == "running" {
+			m.ensureAgentLocked(ws)
+		}
+	}
+	m.persistLocked()
 	return nil
+}
+
+// ensureAgentLocked guarantees a running workspace has a live che-agent listening and
+// is registered with the SSH relay (surviving controller restarts and Start() cycles).
+func (m *Manager) ensureAgentLocked(ws *Workspace) {
+	if ws == nil {
+		return
+	}
+	// If already listening on its configured SSHPort (e.g. systemd-managed local-dev), just register.
+	if ws.SSHPort > 0 {
+		if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ws.SSHPort), 150*time.Millisecond); err == nil {
+			_ = c.Close()
+			if m.cfg.Relay != nil {
+				_ = m.cfg.Relay.Register(sshrelay.Endpoint{
+					Workspace: ws.Name,
+					Host:      "127.0.0.1",
+					Port:      ws.SSHPort,
+					OwnerUPN:  ws.OwnerUPN,
+				})
+			}
+			return
+		}
+	}
+	if m.cfg.AgentBin != "" && m.cfg.CAPubKeyFile != "" {
+		sshPort := ws.SSHPort
+		if sshPort <= 0 || sshPort == m.cfg.DefaultSSHPort {
+			if p, err := pickFreePort(); err == nil {
+				sshPort = p
+			}
+		} else if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", sshPort)); err == nil {
+			_ = ln.Close()
+		} else if p, err := pickFreePort(); err == nil {
+			sshPort = p
+		}
+		httpPort, _ := pickFreePort()
+		cmd := exec.Command(m.cfg.AgentBin,
+			"--ssh-addr", fmt.Sprintf("127.0.0.1:%d", sshPort),
+			"--http-addr", fmt.Sprintf("127.0.0.1:%d", httpPort),
+			"--ca-pubkey-file", m.cfg.CAPubKeyFile,
+			"--owner-upn", ws.OwnerUPN,
+			"--workspace", ws.Name,
+			"--namespace", ws.Namespace,
+			"--workdir", ws.WorkDir,
+			"--lifecycle-url", m.cfg.LifecycleURL,
+		)
+		if err := cmd.Start(); err == nil {
+			ws.SSHPort = sshPort
+			m.procs[ws.Name] = cmd
+		}
+	}
+	if m.cfg.Relay != nil && ws.SSHPort > 0 {
+		_ = m.cfg.Relay.Register(sshrelay.Endpoint{
+			Workspace: ws.Name,
+			Host:      "127.0.0.1",
+			Port:      ws.SSHPort,
+			OwnerUPN:  ws.OwnerUPN,
+		})
+	}
 }
 
 func (m *Manager) persistLocked() {
@@ -358,6 +422,7 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 
 	m.mu.Lock()
 	ws.Status = "running"
+	m.ensureAgentLocked(ws)
 	m.persistLocked()
 	out := *ws
 	m.mu.Unlock()
