@@ -1,54 +1,47 @@
 ---
 name: che-storage-ssh-and-ide
 description: >-
-  Manages per-user Kubernetes Namespaces (<user>-che), ResourceQuotas, dedicated
-  per-workspace ReadWriteOnce PVCs (Dell PowerStore CSI or microk8s-hostpath),
-  retained stopped-workspace storage quotas, per-user quota overrides, OpenSSH CA,
-  che-agent, wildcard SSH relay, and owner-gated Browser VS Code (/ide/<ws>/).
-  Use when working on workspace storage, quotas, SSH connectivity, or VS Code access.
+  Manages collision-proof per-user Kubernetes Namespaces (<user>-<hash8>-che), per-namespace
+  RoleBindings + CEL ValidatingAdmissionPolicy, dedicated RWO PVCs, unique 50M-LOC kernel UIDs
+  ([100000, 599999]), MaxClones:32 PowerStore VolumeSnapshot thin-clones, retained stopped
+  storage quotas, stateless che-ssh-relay + --auto-direct SSH, and HTTP+WS owner-gated Browser
+  VS Code (/ide/<ws>/). Use when working on storage, quotas, 50M-LOC scale, SSH, or VS Code.
 ---
+<!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Che Dedicated Workspace Storage, Quotas, SSH Relay & Dual VS Code
+# Che Dedicated Storage, 50M-LOC Scale, Quotas, SSH Relay & Dual VS Code (`v2.0.1`)
 
-Use this skill when modifying or troubleshooting workspace provisioning, Kubernetes PVCs/quotas, SSH certificate/relay connectivity, or Browser/Desktop VS Code integration.
+Use this skill when modifying or troubleshooting workspace provisioning, Kubernetes PVCs/RBAC/quotas, 50M-LOC monorepo scaling, SSH CA/relay connectivity, or Browser/Desktop VS Code routing.
 
-## 1. Per-User Namespace, `ResourceQuota` & Dedicated RWO PVC (`pkg/workspaces/k8s_storage.go`)
+## 1. Per-User Namespace, Least-Privilege RBAC, Unique UIDs & Dedicated RWO PVCs (`pkg/workspaces`)
 
-When `che-lifecycle-controller` starts with `--kube-api-url` (e.g. `https://127.0.0.1:16443` on MicroK8s with ServiceAccount `che-extensions/che-lifecycle-controller` bound to `ClusterRole/che-workspace-storage-provisioner`):
+1. **Collision-Proof Namespace (`UserNamespaceForUPN`):** Maps `alice@corp.internal` -> `alice-corp-internal-<sha256_8>-che` (`pod-security.kubernetes.io/enforce=restricted`, `che.microk8s.io/owner-upn` verified on `409 Conflict`, DNS-1123 + `url.PathEscape` validated; reserved namespaces `kube-*`, `default`, `che-extensions`, `che-templates`, `eclipse-che` refused).
+2. **Least-Privilege Per-Namespace RBAC + CEL Guard:**
+   - `che-lifecycle-controller` holds **zero** cluster-wide `pods`/`persistentvolumeclaims`/`resourcequotas` write rules. Instead, it creates a per-namespace `RoleBinding` to `ClusterRole/che-workspace-manager` strictly inside `<user>-<hash8>-che`.
+   - Enforced by `ValidatingAdmissionPolicy/che-deny-lifecycle-reserved-namespaces` (**Rule:** `operations` must be `["CREATE", "UPDATE", "DELETE"]` — never include `"PATCH"`, which Kubernetes rejects as `Unsupported value` because `PATCH` maps to `"UPDATE"`).
+3. **Unique Kernel UIDs & 50M-LOC Pod/Sysctl Tuning:**
+   - Linux `fs.inotify.max_user_watches` is accounted per real kernel UID per worker node. Every workspace receives a deterministic unique UID (`WorkspaceUID(owner, name)` in `[100000, 599999]`), paired with `deploy/microk8s/99-che-50mloc-sysctl.yaml` (`4,194,304` watches, `vm.max_map_count=1048576`), `automountServiceAccountToken: false`, `busybox:1.37.0`, and persistent PVC `subPath` mounts (`projects`, `vscode-server`, `cache`).
+   - `pkg/agent.BootstrapMonorepoWorkspace` seeds `feature.manyFiles=true`, `core.fsmonitor=true`, and `.vscode/settings.json` watcher exclusions using `os.Lstat` + `O_NOFOLLOW | O_EXCL`.
+   - Pass `--lab-resource-cap=true` (`CHE_LAB_RESOURCE_CAP=true`) only on small single-node lab VMs; disable on multi-node 32–64 GiB 50M-LOC clusters.
+4. **Bounded Multi-Clone PowerStore `VolumeSnapshot` Prebuilds (`pkg/prebuild`):**
+   - `GoldenSnapshot` enforces `MaxClones: 32` per snapshot across rotated golden lineages. Because Kubernetes requires `pvc.spec.dataSource` in the same namespace as the PVC, `k8s_storage.go` materializes a pre-bound `VolumeSnapshotContent` (`deletionPolicy: Retain`) + local `VolumeSnapshot` inside `<user>-<hash8>-che` before creating `ws-<name>-pvc`.
+5. **Stop vs. Delete & Object-Level Authorization:**
+   - All `Manager.HTTPHandler()` routes (`GET`, `List`, `Stop`, `Start`, `Delete`, `batch`) enforce caller ownership (`owner == X-Forwarded-Email || X-Che-Role == "admin"`).
+   - `Stop()` deletes the Pod (`?gracePeriodSeconds=0`) and calls `Quotas.SuspendCompute()` (retaining the `Bound` PVC and counting `StorageGiB`); `Delete()` deletes Pod + PVC and calls `Quotas.Release()`.
 
-1. **Namespace (`UserNamespaceForUPN`):** Maps `ubuntu@corp.internal` -> `ubuntu-corp-internal-che` with `pod-security.kubernetes.io/enforce=restricted`.
-2. **`ResourceQuota` (`user-storage-quota`):** Enforces `requests.storage`, `persistentvolumeclaims`, `limits.cpu`, and `limits.memory` from `Quotas.EffectiveQuotaForUser(upn, groups)`.
-   - **Rule:** When `POST .../resourcequotas` returns `409 Conflict`, always update via `PATCH` (`application/merge-patch+json`), never `PUT` without `resourceVersion`.
-3. **Dedicated PVC (`ws-<name>-pvc`) & Non-Root Pod (`ws-<name>`):**
-   - `ReadWriteOnce` PVC using `--workspace-storage-class` (`powerstore-ext4` on Dell PowerStore SAN, `microk8s-hostpath` on single-node MicroK8s).
-   - Pod runs as `UID/GID/fsGroup 10001`, `runAsNonRoot: true`, `seccompProfile: RuntimeDefault`, `drop: ["ALL"]`, mounting `/projects`.
-   - Note: `microk8s-hostpath` uses `WaitForFirstConsumer`, so `ws-<name>-pvc` transitions to `Bound` as soon as `Pod/ws-<name>` schedules.
-4. **Stop vs. Delete Lifecycle:**
-   - `Stop()`: Calls `StopWorkspacePodKeepPVC` (`DELETE .../pods/ws-<name>?gracePeriodSeconds=0`) and `Quotas.SuspendCompute(owner, name)` — freeing CPU/RAM while **retaining the `Bound` PVC and keeping `StorageGiB` counted**.
-   - `Start()`: Re-checks quota and re-creates `Pod/ws-<name>` mounting the existing `ws-<name>-pvc`.
-   - `Delete()`: Calls `DeleteWorkspacePodAndPVC` and `Quotas.Release(owner, name)`.
+## 2. Direct BGP SSH Fast-Path, Stateless `che-ssh-relay` & `che-agent`
 
-## 2. Per-User vs. Group Quotas (`pkg/quotas/quotas.go`)
+- **`che-ssh-auth stdio --auto-direct`:** Probes direct Calico BGP `<PodIP>:2222` (300ms timeout) and falls back seamlessly to TLS 1.3 HTTP `101 Upgrade: che-ssh-relay/v1` (`pkg/sshrelay.DialRelay`). Validates all `config-ssh` parameters against CRLF/metacharacter injection and verifies host keys via `known_hosts` / `@cert-authority`.
+- **Stateless `cmd/che-ssh-relay` (`:8092` / `:18092`, 3+ replicas):** Resolves `<ws> -> PodIP:SSHPort` from `che-lifecycle-controller` using `X-Che-Internal-Token`, fails closed when `CHE_SSH_RELAY_TOKEN` is unset, protects all `/v1/ssh-*` routes, and blocks TCP dials to `169.254.0.0/16` / link-local / multicast.
+- **`pkg/agent/sshserver.go`:** Always use `cmd.StdinPipe()` (never `cmd.Stdin = ch`), enforce 15s pre-auth handshake deadline, `checker.Authenticate` + `CriticalOptions["force-command"]`, SSH `env` allowlist (`TERM`, `COLORTERM`, `LANG`, `LC_*`), and loopback-only `direct-tcpip`.
 
-- Precedence: `SetUserQuota` (`POST /v1/quotas/users` -> `user:<upn>`) > highest matching Entra/SAML `GroupQuota` (`POST /v1/quotas`) > `_default`.
-- Developers inspect live personal usage (including stopped volumes) via `GET /api/lifecycle/v1/quotas/usage`.
+## 3. Dual VS Code & Unconditional HTTP+WS Browser IDE Proxy (`cmd/che-console/ide_proxy.go`)
 
-## 3. OpenSSH CA, `che-agent` & High-Throughput Wildcard SSH Relay
-
-- **`pkg/agent/sshserver.go`:** Never assign `cmd.Stdin = ch`; always use `cmd.StdinPipe()` with a detached `io.Copy` goroutine so `cmd.Wait()` never deadlocks on OpenSSH `exec`.
-- **`pkg/workspaces/manager.go`:** Always pass `--host-key-file <ws-dir>/ssh_host_ed25519_key` to `che-agent` and run `ensureAgentLocked()` on controller startup and `Start()`.
-- **`pkg/sshrelay` & `cmd/che-ssh-auth`:**
-  - Multiplexes `che.<workspace>` over HTTP `Upgrade: che-ssh-relay/v1` (`/v1/ssh-relay/<ws>`).
-  - Keep `TCP_NODELAY`, 15s TCP keepalive, and `64 KiB` `sync.Pool` copy buffers enabled (`~76 MiB/s` verified).
-  - Enforce `--relay-token` (`CHE_SSH_RELAY_TOKEN` or active `che_sa_*` Service Account bearer token) at the relay HTTP Upgrade edge.
-
-## 4. Dual VS Code & Owner-Gated Browser IDE Proxy (`cmd/che-console/ide_proxy.go`)
-
-- **Primary IDE:** Native Windows/Linux VS Code via `vscode://vscode-remote/ssh-remote+che.<workspace>/<workdir>` (supports full official GitHub Copilot Enterprise).
-- **Secondary Browser IDE:** Keep `openvscode-server` / `che-code` bound strictly to `127.0.0.1:13100` (`--vscode-upstream http://127.0.0.1:13100 --vscode-web-url /ide/`). `che-console` validates the user's session cookie and workspace `OwnerUPN` on `/ide/<workspace>/` before proxying HTTP or WebSocket upgrades (`HTTP 403` on cross-user access).
+- **Primary IDE:** Native Windows/Linux VS Code (`Remote - SSH` via `vscode://vscode-remote/ssh-remote+che.<ws>/...`).
+- **Secondary Browser IDE:** Routes `/ide/<ws>/*` plus OpenVSCode root-relative `/stable-*`, `/vscode-remote-resource`, `/webview/*`, and WebSocket `reconnectionToken` upgrades through `O(1)` 5s-cached `GET /v1/ws/<ws>` lookup (`<PodIP>:3100` in `in-pod` mode or `127.0.0.1:13100`), enforcing `route.found && (role == "admin" || owner == actor)` unconditionally on **BOTH HTTP and WebSocket** requests with **zero** loopback fallback.
 
 ## Verification Commands
 
 ```bash
-GOPROXY=off go test -race ./pkg/workspaces/... ./pkg/quotas/... ./pkg/agent/... ./pkg/sshrelay/... ./pkg/sshca/... ./cmd/che-console/...
+GOPROXY=off go test -race ./pkg/workspaces/... ./pkg/prebuild/... ./pkg/quotas/... ./pkg/agent/... ./pkg/sshrelay/... ./pkg/scalebench/... ./cmd/che-console/...
 ```

@@ -49,10 +49,11 @@
 ## 4. Per-User Storage Quotas & Dedicated Per-Workspace `ReadWriteOnce` PVCs
 
 Every workspace created when `--kube-api-url` is configured on `che-lifecycle-controller` provisions:
-- Isolated per-user namespace **`<user>-che`** (`pod-security.kubernetes.io/enforce=restricted`)
+- Isolated collision-proof per-user namespace **`<user>-<hash8>-che`** (`pod-security.kubernetes.io/enforce=restricted`, verified against `che.microk8s.io/owner-upn`)
+- Per-namespace **`RoleBinding/che-workspace-manager`** (binding `ClusterRole/che-workspace-manager` strictly inside `*-che` namespaces, enforced by `ValidatingAdmissionPolicy/che-deny-lifecycle-reserved-namespaces` — note: admission `operations` must be `["CREATE", "UPDATE", "DELETE"]`, never `"PATCH"`)
 - Kubernetes **`ResourceQuota/user-storage-quota`** (`requests.storage`, `persistentvolumeclaims`, `limits.cpu`, `limits.memory`)
-- Dedicated per-workspace `ReadWriteOnce` **`PersistentVolumeClaim/ws-<name>-pvc`** on `--workspace-storage-class` (`powerstore-ext4` or `microk8s-hostpath`)
-- Non-root **`Pod/ws-<name>`** (`UID 10001`, `seccompProfile: RuntimeDefault`) mounting `/projects`
+- Dedicated per-workspace `ReadWriteOnce` **`PersistentVolumeClaim/ws-<name>-pvc`** on `--workspace-storage-class` (`powerstore-ext4` with optional `MaxClones: 32` `VolumeSnapshot` thin-clone `dataSource`, or `microk8s-hostpath`)
+- Non-root **`Pod/ws-<name>`** (deterministic unique kernel `UID` in `[100000, 599999]`, `automountServiceAccountToken: false`, `seccompProfile: RuntimeDefault`) mounting persistent `projects`, `vscode-server`, and `cache` `subPath`s
 
 ### 4.1 Setting Per-Group vs. Per-User Storage Quota Overrides
 - **Per-User Override (highest precedence):** Use **Quotas & SCIM -> Per-User Storage & Compute Quota Overrides** or REST:

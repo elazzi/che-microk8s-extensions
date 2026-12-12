@@ -25,7 +25,7 @@ Read **[docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)** for visual infogra
 
 | Repository | Role | Status |
 | :--- | :--- | :--- |
-| **[elazzi/che-microk8s-extensions](https://github.com/elazzi/che-microk8s-extensions)** | 10 clean-room `EPL-2.0` Go binaries (`cmd/*`), 27 library/scale-benchmark packages (`pkg/*`), Helm chart, Kustomize manifests, Windows scripts | `v2.0.0` (`main`) |
+| **[elazzi/che-microk8s-extensions](https://github.com/elazzi/che-microk8s-extensions)** | 10 clean-room `EPL-2.0` Go binaries (`cmd/*`, `0` OSV CVEs), 28 library/scale-benchmark packages (`pkg/*`), Helm chart, Kustomize manifests, Terraform AWS VPN Lab, Windows scripts | `v2.0.1` (`main`) |
 | **[elazzi/che-dashboard](https://github.com/elazzi/che-dashboard)** | Entra ID group-filtered template catalog API, `CHE_AI_COPILOT_ENTERPRISE_ONLY` guard, Quotas/Insights/Port-Share/Build-Log views, **"Open in Windows VS Code"** deep-link | Merged (`main`) |
 | **[elazzi/che-operator](https://github.com/elazzi/che-operator)** | Production `CheCluster` sample profile for Ubuntu MicroK8s + Dell PowerStore CSI + Azure Entra ID (`config/samples/microk8s-enterprise/`) | Merged (`main`) |
 | **[elazzi/devworkspace-operator](https://github.com/elazzi/devworkspace-operator)** | Upstream DevWorkspace reconciler (zero code forks required — integrates via `initContainers` and `controller.devfile.io/*` seams) | Upstream-compatible |
@@ -33,35 +33,39 @@ Read **[docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)** for visual infogra
 
 ---
 
-## Architecture Overview (`v1.6.0`)
+## Architecture Overview (`v2.0.1`)
 
 ```mermaid
 flowchart TD
-    Dev["Developer Workstation\nNative VS Code Remote-SSH (che-ssh-auth) + Browser"]
-    IdP["Microsoft Entra ID / SAML 2.0 IdP\nOIDC PKCE S256 + SAML ACS + SCIM 2.0"]
+    Dev["Developer Workstation\nNative VS Code Remote-SSH (che-ssh-auth --auto-direct) + Browser"]
+    IdP["Microsoft Entra ID / SAML 2.0 IdP\nOIDC PKCE S256 + XSW-Safe SAML ACS + SCIM 2.0"]
     GHE["GitHub Copilot Enterprise\napi.githubcopilot.com / *.ghe.com"]
 
-    subgraph MicroK8s["Ubuntu MicroK8s Cluster (Calico BGP Routable IPv4 / Private VPN)"]
-        Console["che-console (:18088 / TLS 1.3)\nPortal + OIDC/SAML + Owner-Gated /ide/<ws>/ Proxy"]
-        SSHCA["che-ssh-ca (:8080)\nOIDC JWT -> 8h Ed25519 SSH User Cert"]
-        LifeCtrl["che-lifecycle-controller (:18090)\nWorkspaces, K8s PVC Provisioner, Quotas,\nWildcard SSH Relay, SCIM, Groups, Audit, 10 MCP Tools"]
-        PolicyWH["che-policy-webhook (:8443)\nDefault-Deny Catalog RBAC + Copilot Label + BYO AI Block"]
-        CopilotProxy["che-copilot-egress-proxy (:3128)\nCopilot Enterprise-Only L7 CONNECT Proxy"]
+    subgraph MicroK8s["Ubuntu MicroK8s Cluster (Calico BGP Routable IPv4 / Private Mutual-TLS VPN)"]
+        Console["che-console (:18088 / TLS 1.3)\nPortal + OIDC/SAML + CSP/CSRF + Owner-Gated /ide/<ws>/ Proxy"]
+        SSHCA["che-ssh-ca (:8080)\nOIDC JWT + SCIM Check -> 8h Ed25519 SSH User Cert"]
+        SSHRelay["che-ssh-relay (:8092 / :18092 • 3+ Replicas)\nStateless HTTP 101 Upgrade Wildcard SSH Gateway"]
+        LifeCtrl["che-lifecycle-controller (127.0.0.1:8090 + X-Che-Internal-Token)\nWorkspaces, Per-NS RoleBinding, Quotas, Prebuilds, SCIM, Groups, SSE, 10 MCP Tools"]
+        PG["PostgreSQL 16 HA Store\nche_kv_state JSONB CAS + che_leader_leases"]
+        PolicyWH["che-policy-webhook (:8443)\nDefault-Deny Catalog + Pod/Ephemeral RBAC + BYO AI Block"]
+        CopilotProxy["che-copilot-egress-proxy (:3128 • 3x + PDB)\nDNS-Pinned Copilot Enterprise-Only L7 CONNECT Proxy"]
         PodSync["che-pod-sync\nRoutable IPv4 -> DevWorkspace + CoreDNS + Proxy Attribution"]
 
-        subgraph UserNS["Per-User Namespace (<user>-che)\nPodSecurity=restricted + ResourceQuota (user-storage-quota) + Zero-Trust NetworkPolicy"]
-            WSPod["Isolated Non-Root Workspace Pod (UID 10001)\nche-agent SSH + Loopback Browser IDE (127.0.0.1:13100)"]
-            PVC["Dedicated Per-Workspace RWO PVC (ws-<name>-pvc)\npowerstore-ext4 / microk8s-hostpath (Retained on Stop)"]
+        subgraph UserNS["Per-User Namespace (<user>-<hash8>-che)\nPodSecurity=restricted + Per-NS RoleBinding + ResourceQuota + IMDS-Deny GlobalNetPol"]
+            WSPod["Isolated Non-Root Workspace Pod (Unique UID 100000..599999)\nautomountSAToken=false + che-agent (:2222) + Browser IDE (:3100)"]
+            PVC["Dedicated Per-Workspace RWO PVC (ws-<name>-pvc)\npowerstore-ext4 (MaxClones:32 Thin-Clones) / microk8s-hostpath"]
         end
     end
 
-    Dev -->|"HTTPS Portal & /ide/<ws>/"| Console
+    Dev -->|"HTTPS Portal, SSE & /ide/<ws>/"| Console
     Dev -->|"OIDC -> 8h SSH Cert"| SSHCA
-    Dev -->|"Direct IPv4 SSH or Relay (/v1/ssh-relay/<ws>)"| LifeCtrl
-    LifeCtrl -->|"Multiplexed SSH / Heartbeats"| WSPod
+    Dev -->|"Direct BGP PodIP:2222 or TLS 1.3 Relay"| SSHRelay
+    SSHRelay -->|"Multiplexed SSH"| WSPod
+    Console -->|"X-Che-Internal-Token"| LifeCtrl
+    LifeCtrl <-->|"JSONB CAS + Leader Lease"| PG
     Console <-->|"OIDC PKCE / SAML 2.0"| IdP
     IdP -->|"SCIM 2.0 Bearer + Instant Revoke"| LifeCtrl
-    LifeCtrl -->|"Ensure NS + ResourceQuota + RWO PVC + Pod"| UserNS
+    LifeCtrl -->|"Ensure NS + RoleBinding + ResourceQuota + RWO PVC + Pod"| UserNS
     WSPod --- PVC
     WSPod -->|"Only if copilot-access=true"| CopilotProxy
     CopilotProxy -->|"Enterprise Allowlist Only"| GHE
@@ -73,30 +77,29 @@ flowchart TD
 
 ```text
 .
-├── AGENTS.md                      # Canonical agent context, architecture invariants & lessons learned
+├── AGENTS.md                      # Canonical agent context, architecture map & 12 lessons learned
 ├── GEMINI.md                      # Antigravity workspace rule entrypoint
 ├── CLAUDE.md                      # Claude Code rule entrypoint
 ├── .agents/
 │   ├── rules/                     # Always-on contextual rules (che-enterprise-context.md)
 │   └── skills/                    # Progressive-disclosure runbooks (architecture, identity, storage/SSH, AWS lab)
 ├── cmd/
-│   ├── che-agent/                 # In-workspace static SSH/SFTP server + unified activity tracker
-│   ├── che-console/               # Enterprise portal, OIDC PKCE, SAML 2.0 SP, local/SCIM auth & /ide/<ws>/ proxy
-│   ├── che-copilot-egress-proxy/  # GitHub Copilot Enterprise-only L7 CONNECT proxy
-│   ├── che-lifecycle-controller/  # Workspaces, K8s PVC provisioner, quotas, SSH relay, SCIM, groups, MCP, audit
-│   ├── che-local-oidc/            # Local RS256 OIDC test IdP for offline/local deployments
+│   ├── che-agent/                 # In-workspace static SSH/SFTP server, 50M-LOC bootstrapper & activity daemon
+│   ├── che-console/               # Enterprise portal, OIDC PKCE, XSW-safe SAML 2.0 SP, bcrypt/CSRF/CSP & /ide/<ws>/ proxy
+│   ├── che-copilot-egress-proxy/  # DNS-pinned GitHub Copilot Enterprise-only L7 CONNECT proxy
+│   ├── che-lifecycle-controller/  # PostgreSQL HA control plane, K8s PVC/RBAC provisioner, quotas, SCIM, SSE, MCP, audit
+│   ├── che-local-oidc/            # Loopback RS256 OIDC test IdP for offline/local sandboxes
 │   ├── che-pod-sync/              # Live pod IPv4 -> DevWorkspace annotation, CoreDNS & proxy sync
-│   ├── che-policy-webhook/        # Default-deny Validating & Mutating Admission Webhook
-│   ├── che-ssh-auth/              # Cross-platform Windows/Linux CLI (OIDC SSH cert + stdio relay tunnel)
-│   └── che-ssh-ca/                # Entra ID OIDC -> 8h Ed25519 OpenSSH User CA
-├── pkg/                           # 25 clean-room EPL-2.0 packages (agent, audit, buildlog, copilotproxy, e2e,
-│                                  #   enterprise, extauth, groups, insights, lifecycle, mcpserver, metrics,
-│                                  #   notify, podsync, policy, portshare, prebuild, quotas, samlsp, scim,
-│                                  #   sshca, sshrelay, templates, workspaces)
-├── charts/che-microk8s-extensions/# Helm chart (v1.6.0)
-├── deploy/                        # MicroK8s OIDC, Calico/Multus/NetPol, PowerStore CSI, CheCluster, Windows GPO
-├── docs/                          # CURRENT_STATE.md, RUNBOOK.md, VERIFICATION_PROOF_REPORT.md
-└── scripts/                       # Turnkey local/MicroK8s/cert/snapshot scripts & manifest validator
+│   ├── che-policy-webhook/        # Default-deny Validating & Mutating Admission Webhook (DevWorkspace + Pod)
+│   ├── che-ssh-auth/              # Cross-platform Windows/Linux CLI (OIDC SSH cert + --auto-direct / TLS 1.3 relay)
+│   ├── che-ssh-ca/                # Entra ID OIDC -> 8h Ed25519 OpenSSH User CA (with SCIM revocation check)
+│   └── che-ssh-relay/             # Stateless horizontally scalable HTTP 101 Upgrade wildcard SSH gateway
+├── pkg/                           # 28 clean-room EPL-2.0 packages (incl. netguard, store, scalebench, samlsp, workspaces)
+├── charts/che-microk8s-extensions/# Helm chart (v2.0.1)
+├── deploy/                        # MicroK8s 50M-LOC sysctl, Calico GlobalNetPol, PowerStore CSI, Postgres, Windows GPO
+├── terraform/aws-private-vpn-lab/ # Reproducible Terraform/OpenTofu AWS Private VPC + Mutual-TLS Client VPN + MicroK8s lab
+├── docs/                          # DEPLOYMENT_GUIDE.md, TERRAFORM_AWS_LAB.md, CURRENT_STATE.md, RUNBOOK.md, assets/*.svg
+└── scripts/                       # Turnkey local/MicroK8s/preflight (--scale-300)/cert/snapshot scripts & manifest validator
 ```
 
 ---
@@ -104,20 +107,23 @@ flowchart TD
 ## Building & Validating Offline
 
 ```bash
-# Run Go vet, all 26 race-enabled package test suites, and K8s YAML/JSON validation
+# Run Go vet, all 29 race-enabled package test suites (incl. 300-user scalebench), and 79 K8s manifest validations
 GOPROXY=off make check
 
-# Build all Linux binaries (bin/*) + Windows CLI (bin/che-ssh-auth.exe)
+# Validate the reproducible Terraform / OpenTofu AWS Private VPN Lab module
+(cd terraform/aws-private-vpn-lab && tofu fmt -check && tofu init -backend=false && tofu validate)
+
+# Build all 10 Linux binaries (bin/*) + Windows CLI (bin/che-ssh-auth.exe)
 GOPROXY=off make all
 ```
 
 ---
 
-## Dedicated Per-Workspace Storage & Quota Model (`v1.6.0`)
+## Dedicated Per-Workspace Storage, 50M-LOC Scale & Quota Model (`v2.0.1`)
 
-1. **Per-User Isolated Namespace (`<user>-che`):** Deterministically derived from the authenticated UPN (`ubuntu@corp.internal` -> `ubuntu-corp-internal-che`) and labeled `pod-security.kubernetes.io/enforce=restricted`.
-2. **Per-User Kubernetes `ResourceQuota` (`user-storage-quota`):** Automatically upserted via `PATCH` (`application/merge-patch+json`) to enforce the user's effective `requests.storage`, `persistentvolumeclaims`, `limits.cpu`, and `limits.memory`.
-3. **Dedicated Per-Workspace `ReadWriteOnce` PVC (`ws-<name>-pvc`):** Provisioned on `--workspace-storage-class` (`powerstore-ext4` in production or `microk8s-hostpath` in single-node labs) and mounted at `/projects` inside non-root `Pod/ws-<name>` (`UID 10001`).
+1. **Collision-Proof Per-User Namespace (`<user>-<hash8>-che`) & Per-Namespace RBAC:** Deterministically derived from the authenticated UPN with an 8-hex SHA-256 suffix (`PodSecurity=restricted`), bound via a per-namespace `RoleBinding` (`ClusterRole/che-workspace-manager`) enforced by a Kubernetes CEL `ValidatingAdmissionPolicy`.
+2. **Per-User Kubernetes `ResourceQuota` (`user-storage-quota`):** Upserted via `PATCH` (`application/merge-patch+json`) to enforce effective `requests.storage`, `persistentvolumeclaims`, `limits.cpu`, and `limits.memory`.
+3. **Dedicated RWO PVC (`ws-<name>-pvc`), Unique Kernel UIDs & Thin-Clone Prebuilds:** Provisioned on `powerstore-ext4` (with `MaxClones: 32` cross-namespace `VolumeSnapshot` thin-clones) or `microk8s-hostpath`, mounted with persistent `projects`, `vscode-server`, and `cache` `subPath`s inside non-root `Pod/ws-<name>` (`automountServiceAccountToken: false`) running under a unique kernel UID (`[100000, 599999]`) to prevent per-UID Linux `fs.inotify.max_user_watches` exhaustion across 50M-LOC monorepos.
 4. **Stopped vs. Deleted Storage Accounting:**
    - **`Stop` (`POST /v1/ws/<name>/stop`):** Deletes `Pod/ws-<name>` (`?gracePeriodSeconds=0`) and calls `Quotas.SuspendCompute()`, freeing vCPU and RAM immediately while **keeping `ws-<name>-pvc` `Bound` on disk and keeping its `StorageGiB` counted** against the user's storage quota.
    - **`Start` (`POST /v1/ws/<name>/start`):** Re-checks compute quota and spawns a fresh non-root Pod re-attaching the existing `ws-<name>-pvc`.
@@ -128,17 +134,10 @@ GOPROXY=off make all
 
 ## Deployment & Operations Guides
 
-- **Local Turnkey Stack:** `./scripts/deploy-local.sh up` (spawns local RS256 OIDC, SSH CA, Policy Webhook, Copilot Egress Proxy, Lifecycle Controller, Agent, and Console).
-- **Ubuntu MicroK8s Production Deployment:** Configure `cluster.env` from `deploy/config.env.example`, run `./scripts/render-cluster-config.sh cluster.env ./rendered`, then `./scripts/microk8s-preflight.sh && ./scripts/install-microk8s.sh` (or `helm upgrade --install che-ext charts/che-microk8s-extensions`).
-- **Windows Developer Wildcard SSH Relay (`~/.ssh/config`):**
-  ```sshconfig
-  Host che.*
-      User dev
-      IdentityFile ~/.ssh/che_ed25519
-      CertificateFile ~/.ssh/che_ed25519-cert.pub
-      ProxyCommand che-ssh-auth.exe stdio --relay-url https://che.corp.example.com --workspace %h
-  ```
-  Set `CHE_SSH_RELAY_TOKEN` (or pass a `che_sa_*` Service Account token) when `--relay-token` edge enforcement is enabled.
+- **Full Visual Deployment Guide (All 4 Topologies):** [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)
+- **Reproducible Terraform / OpenTofu AWS Private Client VPN Lab:** [docs/TERRAFORM_AWS_LAB.md](docs/TERRAFORM_AWS_LAB.md) (`terraform/aws-private-vpn-lab/`)
+- **Local Zero-K8s Sandbox (`30s`):** `./scripts/deploy-local.sh start`
+- **Ubuntu MicroK8s Production / 300-User HA Deployment:** Configure `cluster.env` from `deploy/config.env.example`, run `./scripts/render-cluster-config.sh cluster.env ./rendered`, `./scripts/microk8s-preflight.sh --scale-300`, and deploy via Helm (`charts/che-microk8s-extensions`) or `./scripts/install-microk8s.sh`.
 - **Day-2 Runbook & Live Verification Proofs:**
   - [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)
   - [docs/RUNBOOK.md](docs/RUNBOOK.md)
