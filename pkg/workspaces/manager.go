@@ -7,6 +7,7 @@
 package workspaces
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,9 @@ type Workspace struct {
 	CPU             int       `json:"cpu"`
 	MemoryGiB       int       `json:"memory_gib"`
 	StorageGiB      int       `json:"storage_gib"`
+	PVCName         string    `json:"pvc_name,omitempty"`
+	StorageClass    string    `json:"storage_class,omitempty"`
+	VolumeBackend   string    `json:"volume_backend,omitempty"` // k8s-pvc | local-dir
 	WorkDir         string    `json:"work_dir"`
 	SSHPort         int       `json:"ssh_port"`
 	Status          string    `json:"status"` // running | stopped
@@ -59,13 +63,15 @@ type CreateRequest struct {
 	StorageGiB   int    `json:"storage_gib,omitempty"`
 }
 
-// Config wires the workspace Manager to sibling control-plane stores and optional che-agent spawning.
+// Config wires the workspace Manager to sibling control-plane stores, dedicated K8s PVC provisioning, and optional che-agent spawning.
 type Config struct {
 	WorkspacesRoot string
 	AgentBin       string
 	CAPubKeyFile   string
 	LifecycleURL   string
 	DefaultSSHPort int
+	StorageClass   string
+	K8sStorage     K8sStorageProvisioner
 	Templates      *templates.Registry
 	Quotas         *quotas.Manager
 	Relay          *sshrelay.Relay
@@ -335,9 +341,39 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		}
 	}
 
+	userNS := UserNamespaceForUPN(actor)
+	pvcName := "ws-" + name + "-pvc"
+	volBackend := "local-dir"
+	effQuota := quotas.GroupQuota{MaxWorkspaces: 3, MaxCPU: 16, MaxMemoryGiB: 32, MaxStorageGiB: 100}
+	if m.cfg.Quotas != nil {
+		effQuota = m.cfg.Quotas.EffectiveQuotaForUser(actor, groups)
+	}
+	if m.cfg.K8sStorage != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, K8sVolumeSpec{
+			Namespace:      userNS,
+			OwnerUPN:       actor,
+			Workspace:      name,
+			PVCName:        pvcName,
+			StorageClass:   m.cfg.StorageClass,
+			StorageGiB:     stor,
+			CPU:            cpu,
+			MemoryGiB:      mem,
+			EffectiveQuota: effQuota,
+		})
+		cancel()
+		if err != nil {
+			if m.cfg.Quotas != nil {
+				m.cfg.Quotas.Release(actor, name)
+			}
+			return nil, fmt.Errorf("provision dedicated Kubernetes PVC %s/%s: %w", userNS, pvcName, err)
+		}
+		volBackend = "k8s-pvc"
+	}
+
 	ws := &Workspace{
 		Name:            name,
-		Namespace:       "local-che",
+		Namespace:       userNS,
 		OwnerUPN:        actor,
 		TemplateName:    tplName,
 		TemplateVersion: tplVer,
@@ -346,6 +382,9 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		CPU:             cpu,
 		MemoryGiB:       mem,
 		StorageGiB:      stor,
+		PVCName:         pvcName,
+		StorageClass:    m.cfg.StorageClass,
+		VolumeBackend:   volBackend,
 		WorkDir:         workDir,
 		SSHPort:         sshPort,
 		Status:          "running",
@@ -398,14 +437,20 @@ func (m *Manager) Stop(name, actor string) (*Workspace, error) {
 	cp := *ws
 	m.mu.Unlock()
 
-	if m.cfg.Quotas != nil {
-		m.cfg.Quotas.Release(cp.OwnerUPN, name)
+	if m.cfg.K8sStorage != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = m.cfg.K8sStorage.StopWorkspacePodKeepPVC(ctx, cp.Namespace, name)
+		cancel()
 	}
-	m.recordAudit("workspace.stopped", actor, name, "allowed", "stopped via Console UI")
+	if m.cfg.Quotas != nil {
+		// Release CPU & RAM while keeping dedicated PVC StorageGiB counted against user storage quota!
+		m.cfg.Quotas.SuspendCompute(cp.OwnerUPN, name)
+	}
+	m.recordAudit("workspace.stopped", actor, name, "allowed", "stopped via Console UI (dedicated PVC retained)")
 	return &cp, nil
 }
 
-// Start marks a stopped workspace running again (re-checking quota and respawning che-agent if configured).
+// Start marks a stopped workspace running again (re-checking quota, re-attaching its dedicated PVC Pod, and respawning che-agent).
 func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error) {
 	m.mu.Lock()
 	ws, ok := m.items[name]
@@ -416,7 +461,9 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 	cp := *ws
 	m.mu.Unlock()
 
+	effQuota := quotas.GroupQuota{MaxWorkspaces: 3, MaxCPU: 16, MaxMemoryGiB: 32, MaxStorageGiB: 100}
 	if m.cfg.Quotas != nil {
+		effQuota = m.cfg.Quotas.EffectiveQuotaForUser(cp.OwnerUPN, groups)
 		if _, err := m.cfg.Quotas.CheckAndAllocate(quotas.Allocation{
 			Workspace:  cp.Name,
 			OwnerUPN:   cp.OwnerUPN,
@@ -427,9 +474,41 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 			return nil, err
 		}
 	}
+	if m.cfg.K8sStorage != nil {
+		ns := cp.Namespace
+		if ns == "" || ns == "local-che" {
+			ns = UserNamespaceForUPN(cp.OwnerUPN)
+		}
+		pvc := cp.PVCName
+		if pvc == "" {
+			pvc = "ws-" + cp.Name + "-pvc"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, K8sVolumeSpec{
+			Namespace:      ns,
+			OwnerUPN:       cp.OwnerUPN,
+			Workspace:      cp.Name,
+			PVCName:        pvc,
+			StorageClass:   m.cfg.StorageClass,
+			StorageGiB:     cp.StorageGiB,
+			CPU:            cp.CPU,
+			MemoryGiB:      cp.MemoryGiB,
+			EffectiveQuota: effQuota,
+		})
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("re-attach dedicated PVC %s/%s: %w", ns, pvc, err)
+		}
+	}
 
 	m.mu.Lock()
 	ws.Status = "running"
+	if m.cfg.K8sStorage != nil {
+		ws.VolumeBackend = "k8s-pvc"
+		if ws.PVCName == "" {
+			ws.PVCName = "ws-" + ws.Name + "-pvc"
+		}
+	}
 	m.ensureAgentLocked(ws)
 	m.persistLocked()
 	out := *ws
@@ -438,7 +517,7 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 	return &out, nil
 }
 
-// Delete removes a workspace record, terminates its agent process, and frees quota.
+// Delete removes a workspace record, terminates its agent process + K8s Pod + dedicated PVC, and frees all quota.
 func (m *Manager) Delete(name, actor string) error {
 	m.mu.Lock()
 	ws, ok := m.items[name]
@@ -452,14 +531,21 @@ func (m *Manager) Delete(name, actor string) error {
 		delete(m.procs, name)
 	}
 	owner := ws.OwnerUPN
+	ns := ws.Namespace
+	pvc := ws.PVCName
 	delete(m.items, name)
 	m.persistLocked()
 	m.mu.Unlock()
 
+	if m.cfg.K8sStorage != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = m.cfg.K8sStorage.DeleteWorkspacePodAndPVC(ctx, ns, name, pvc)
+		cancel()
+	}
 	if m.cfg.Quotas != nil {
 		m.cfg.Quotas.Release(owner, name)
 	}
-	m.recordAudit("workspace.deleted", actor, name, "allowed", "deleted via Console UI")
+	m.recordAudit("workspace.deleted", actor, name, "allowed", "deleted via Console UI (Pod & dedicated PVC deleted)")
 	return nil
 }
 

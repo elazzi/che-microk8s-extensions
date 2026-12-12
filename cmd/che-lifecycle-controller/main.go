@@ -54,6 +54,9 @@ func main() {
 		schedulesFile      = flag.String("schedules-file", os.Getenv("LIFECYCLE_SCHEDULES_FILE"), "Optional YAML file defining cron autostart schedules")
 		kubeAPIURL         = flag.String("kube-api-url", os.Getenv("KUBE_API_URL"), "Optional explicit Kubernetes API server URL (defaults to in-cluster ServiceAccount config)")
 		kubeBearerToken    = flag.String("kube-token", os.Getenv("KUBE_BEARER_TOKEN"), "Optional bearer token when --kube-api-url is specified")
+		kubeInsecureTLS    = flag.Bool("kube-insecure-skip-tls-verify", envBool("KUBE_INSECURE_SKIP_TLS_VERIFY", false), "Skip TLS certificate hostname check for local loopback Kubernetes API (e.g. MicroK8s 127.0.0.1:16443)")
+		kubeCAFile         = flag.String("kube-ca-file", os.Getenv("KUBE_CA_FILE"), "Optional Kubernetes CA certificate PEM file")
+		wsStorageClass     = flag.String("workspace-storage-class", envFirstOrDefault([]string{"CHE_WORKSPACE_STORAGE_CLASS"}, "powerstore-ext4"), "Kubernetes StorageClass used for dedicated per-workspace ReadWriteOnce PVCs (e.g. powerstore-ext4 or microk8s-hostpath)")
 		dryRun             = flag.Bool("dry-run", envBool("LIFECYCLE_DRY_RUN", false), "Log DevWorkspace stop/start actions without patching Kubernetes")
 	)
 	flag.Parse()
@@ -149,11 +152,28 @@ func main() {
 			Status:      "closed",
 		})
 	})
+	var k8sStorage workspaces.K8sStorageProvisioner
+	if strings.TrimSpace(*kubeAPIURL) != "" {
+		prov, err := workspaces.NewHTTPK8sStorageProvisioner(*kubeAPIURL, *kubeBearerToken, *kubeInsecureTLS, *kubeCAFile)
+		if err != nil {
+			log.Fatalf("initialize K8s storage provisioner: %v", err)
+		}
+		k8sStorage = prov
+	} else if host := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")); host != "" && !*dryRun {
+		port := envFirstOrDefault([]string{"KUBERNETES_SERVICE_PORT"}, "443")
+		tokBytes, _ := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token")
+		if prov, err := workspaces.NewHTTPK8sStorageProvisioner("https://"+host+":"+port, strings.TrimSpace(string(tokBytes)), false, "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"); err == nil {
+			k8sStorage = prov
+		}
+	}
+
 	wsMgr := workspaces.NewManager(workspaces.Config{
 		WorkspacesRoot: *workspacesRoot,
 		AgentBin:       *agentBin,
 		CAPubKeyFile:   *caPubKeyFile,
 		LifecycleURL:   "http://127.0.0.1:18090",
+		StorageClass:   *wsStorageClass,
+		K8sStorage:     k8sStorage,
 		Templates:      templateReg,
 		Quotas:         quotaMgr,
 		Relay:          sshRelay,

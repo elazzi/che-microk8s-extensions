@@ -254,6 +254,9 @@ func (a *authConfig) roleForGroups(groups []string) string {
 }
 
 func isAdminAPIRequest(method, path string) bool {
+	if method == http.MethodGet && path == "/api/lifecycle/v1/quotas/usage" {
+		return false
+	}
 	if strings.HasPrefix(path, "/api/lifecycle/v1/audit") ||
 		strings.HasPrefix(path, "/api/lifecycle/v1/quotas") ||
 		strings.HasPrefix(path, "/api/lifecycle/v1/notifications/") ||
