@@ -55,7 +55,7 @@ metadata:
     app.kubernetes.io/component: ai-egress-proxy
     app.kubernetes.io/part-of: che-microk8s-extensions
 spec:
-  replicas: 2
+  replicas: 3
   selector:
     matchLabels:
       app.kubernetes.io/name: che-copilot-egress-proxy
@@ -123,6 +123,20 @@ spec:
         - name: proxy-config
           configMap:
             name: che-copilot-egress-policy
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: che-copilot-egress-proxy
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-copilot-egress-proxy
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-copilot-egress-proxy
 ---
 apiVersion: v1
 kind: Service

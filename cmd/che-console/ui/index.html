@@ -898,18 +898,20 @@ async function refreshAll() {
   if (me && me.version) document.getElementById('version-badge').textContent = me.version;
   if (!routed) { routed = true; showTab((location.hash || '').replace(/^#\/?/, '') || 'workspaces'); }
 
+  // Batched 300-user scale bootstrap (/v1/bootstrap replaces 11+ separate lifecycle polling calls)
+  const boot = await getJSON('/api/lifecycle/v1/bootstrap', null);
   const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, myUsage, insights, auditDoc, quotas, userQuotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, oidcCfg, samlCfg, entGroups, relayStats, mcpRes] = await Promise.all([
-    getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
-    getJSON('/api/lifecycle/v1/ws', []),
+    boot && boot.workspaces ? Promise.resolve(boot.workspaces) : getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
+    boot && Array.isArray(boot.managed_workspaces) ? Promise.resolve(boot.managed_workspaces) : getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
-    getJSON('/api/lifecycle/v1/templates', []),
-    getJSON('/api/lifecycle/v1/shares', []),
+    boot && Array.isArray(boot.templates) ? Promise.resolve(boot.templates) : getJSON('/api/lifecycle/v1/templates', []),
+    boot && Array.isArray(boot.shares) ? Promise.resolve(boot.shares) : getJSON('/api/lifecycle/v1/shares', []),
     getJSON('/api/lifecycle/v1/appearance', { org_name: 'Eclipse Che Enterprise', banner_text: '' }),
-    getJSON('/api/lifecycle/v1/quotas/usage', null),
+    boot && boot.quota_usage ? Promise.resolve(boot.quota_usage) : getJSON('/api/lifecycle/v1/quotas/usage', null),
     isAdmin ? getJSON('/api/lifecycle/v1/insights/summary', {}) : Promise.resolve({}),
     isAdmin ? getJSON('/api/lifecycle/v1/audit?limit=50', { events: [] }) : Promise.resolve({ events: [] }),
-    isAdmin ? getJSON('/api/lifecycle/v1/quotas', []) : Promise.resolve([]),
-    isAdmin ? getJSON('/api/lifecycle/v1/quotas/users', []) : Promise.resolve([]),
+    isAdmin ? (boot && Array.isArray(boot.quotas) ? Promise.resolve(boot.quotas) : getJSON('/api/lifecycle/v1/quotas', [])) : Promise.resolve([]),
+    isAdmin ? (boot && Array.isArray(boot.user_quotas) ? Promise.resolve(boot.user_quotas) : getJSON('/api/lifecycle/v1/quotas/users', [])) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/scim/v2/Users', { Resources: [] }) : Promise.resolve({ Resources: [] }),
     isAdmin ? getJSON('/api/lifecycle/scim/v2/Groups', { Resources: [] }) : Promise.resolve({ Resources: [] }),
     isAdmin ? getJSON('/api/lifecycle/v1/roles', []) : Promise.resolve([]),
@@ -917,11 +919,11 @@ async function refreshAll() {
     isAdmin ? getJSON('/api/lifecycle/v1/connections', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/deployment-settings', {}) : Promise.resolve({}),
     isAdmin ? getJSON('/admin/users', []) : Promise.resolve([]),
-    isAdmin ? getJSON('/api/lifecycle/v1/prebuilds', []) : Promise.resolve([]),
+    isAdmin ? (boot && Array.isArray(boot.prebuilds) ? Promise.resolve(boot.prebuilds) : getJSON('/api/lifecycle/v1/prebuilds', [])) : Promise.resolve([]),
     isAdmin ? getJSON('/admin/oidc', {}) : Promise.resolve({}),
     isAdmin ? getJSON('/admin/saml', {}) : Promise.resolve({}),
-    isAdmin ? getJSON('/api/lifecycle/v1/groups', []) : Promise.resolve([]),
-    isAdmin ? getJSON('/api/lifecycle/v1/ssh-relay/stats', {}) : Promise.resolve({}),
+    isAdmin ? (boot && Array.isArray(boot.groups) ? Promise.resolve(boot.groups) : getJSON('/api/lifecycle/v1/groups', [])) : Promise.resolve([]),
+    isAdmin ? (boot && boot.relay_stats ? Promise.resolve(boot.relay_stats) : getJSON('/api/lifecycle/v1/ssh-relay/stats', {})) : Promise.resolve({}),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
@@ -1493,6 +1495,21 @@ window.addEventListener('hashchange', () => showTab((location.hash || '').replac
 
 hydrateIcons();
 refreshAll();
+
+// Live Server-Sent Events (SSE) delta subscriber for 300-user scale (zero polling storm)
+(function connectLiveSSE() {
+  if (typeof EventSource === 'undefined') return;
+  let debounceTimer = null;
+  const triggerRefresh = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => { debounceTimer = null; refreshAll(); }, 350);
+  };
+  try {
+    const es = new EventSource('/api/lifecycle/v1/events/stream');
+    es.addEventListener('delta', triggerRefresh);
+    es.onerror = () => { try { es.close(); } catch {} setTimeout(connectLiveSSE, 5000); };
+  } catch {}
+})();
 </script>
 </body>
 </html>

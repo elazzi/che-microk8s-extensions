@@ -266,22 +266,43 @@ func (p *Proxy) handleHTTPForward(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
+var copilotTunnelBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
+func tuneProxyTCP(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+}
+
 func tunnel(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn) {
 	defer clientConn.Close()
 	defer upstreamConn.Close()
+	tuneProxyTCP(clientConn)
+	tuneProxyTCP(upstreamConn)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstreamConn, clientReader)
+		bufPtr := copilotTunnelBufPool.Get().(*[]byte)
+		defer copilotTunnelBufPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(upstreamConn, clientReader, *bufPtr)
 		closeWrite(upstreamConn)
 	}()
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, upstreamConn)
+		bufPtr := copilotTunnelBufPool.Get().(*[]byte)
+		defer copilotTunnelBufPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(clientConn, upstreamConn, *bufPtr)
 		closeWrite(clientConn)
 	}()
 

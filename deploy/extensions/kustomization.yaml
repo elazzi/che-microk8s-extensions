@@ -8,5 +8,6 @@ resources:
   - ssh-ca.yaml
   - copilot-egress-proxy.yaml
   - lifecycle-controller.yaml
+  - ssh-relay.yaml
   - pod-sync.yaml
   - sample-templates.yaml

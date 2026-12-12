@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.0.0 (2026-12-12)
+
+300-User × 50-Million-LOC Enterprise Scale Architecture (Phases 1–4):
+
+- **Phase 1 (`P0-1` & `P0-2` — Multi-Node In-Pod Agents, Unique UIDs & 50M-LOC Pod Sizing)**: deterministic per-workspace kernel UID isolation (`WorkspaceUID` in `[100000, 599999]`) preventing Linux `fs.inotify.max_user_watches` exhaustion across pods on the same MicroK8s worker node, paired with `deploy/microk8s/99-che-50mloc-sysctl.yaml` (`4,194,304` watches); real Pod CPU/RAM sizing (`PodContainerResources`, `32–64 GiB` 50M-LOC presets, gated by `--lab-resource-cap` for small lab VMs); persistent `/projects`, `~/.vscode-server`, and `~/.cache` PVC subpaths; in-pod `<PodIP>:2222` / `<PodIP>:3100` (`--agent-execution-mode=in-pod`) routing; `O(1)` `GET /v1/ws/<name>`, cursor pagination (`?limit=50&cursor=...`), and `O(1)` 5s-cached per-pod `ide_proxy.go` routing.
+- **Phase 2 (`P0-3` — Dell PowerStore Thin-Clone Prebuilds & 50M-LOC Git Scalar/FSMonitor Bootstrap)**: bounded multi-clone reference-counted `GoldenSnapshot` leasing (`MaxClones: 32` per snapshot across rotated golden lineages for 300+ users), automatic cross-namespace `VolumeSnapshotContent` + `<user>-che` `VolumeSnapshot` + `pvc.spec.dataSource` provisioning on `POST /v1/ws`, and `pkg/agent.BootstrapMonorepoWorkspace` seeding `feature.manyFiles=true`, `core.fsmonitor=true`, and `.vscode/settings.json` watcher exclusions.
+- **Phase 3 (`P0-4` — PostgreSQL HA State Store, Distributed Leader Leases & Batched `/v1/bootstrap` + SSE)**: `pkg/store` dual-backend HA datastore (`--database-mode postgres --database-url ...` with fail-closed startup, connection pooling, optimistic `CompareAndSwapJSON` revisions, and `che_leader_leases` single-leader autostop election across `3+` replicas; `--database-mode file` zero-setup default); single-call role-scoped `GET /v1/bootstrap` + non-blocking `GET /v1/events/stream` SSE delta fan-out wired into `che-console` (`EventSource`).
+- **Phase 4 (`P1-5` — Direct BGP SSH Fast-Path, Stateless `che-ssh-relay`, Pooled Copilot Proxy & 300-User Benchmark)**: `che-ssh-auth stdio --auto-direct` 300ms Calico BGP direct `PodIP:2222` fast-path with automatic HTTP Upgrade relay fallback, standalone 3-replica stateless `cmd/che-ssh-relay` (`deploy/extensions/ssh-relay.yaml`), `64 KiB` `sync.Pool` buffers + 3-replica `PodDisruptionBudget` on `che-copilot-egress-proxy`, `O(1)` cluster-wide `deploy/networking/calico-global-workspace-netpol.yaml`, `deploy/microk8s/external-etcd-ha.md`, and `pkg/scalebench` 300-concurrent-developer `-race` benchmark suite.
+
 ## v1.6.0 (2026-12-12)
 
 Dedicated Per-Workspace Kubernetes Volumes, Per-User Namespace `ResourceQuota`, Stopped Storage Accounting & Individual User Quota Overrides:

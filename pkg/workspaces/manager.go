@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: EPL-2.0
 
 // Package workspaces provides clean-room DevWorkspace lifecycle provisioning (Create,
-// Start, Stop, Delete) enforcing Entra ID group template ACLs, per-group quotas,
-// persistent workspace storage, dedicated che-agent SSH instances, sshrelay registration,
-// build logs, and SIEM audit events.
+// Start, Stop, Delete) enforcing Entra ID group template ACLs, per-group & per-user quotas,
+// dedicated per-workspace Kubernetes PVCs (with Dell PowerStore CSI thin-clone prebuild support),
+// unique per-workspace UIDs (preventing 50M-LOC Linux inotify exhaustion), in-pod or local-process
+// che-agent SSH instances, sshrelay registration, build logs, and SIEM audit events.
 package workspaces
 
 import (
@@ -23,8 +24,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/elazzi/che-microk8s-extensions/pkg/agent"
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
 	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
+	"github.com/elazzi/che-microk8s-extensions/pkg/prebuild"
 	"github.com/elazzi/che-microk8s-extensions/pkg/quotas"
 	"github.com/elazzi/che-microk8s-extensions/pkg/sshrelay"
 	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
@@ -34,23 +37,28 @@ var validNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`)
 
 // Workspace represents a provisioned developer workspace.
 type Workspace struct {
-	Name            string    `json:"name"`
-	Namespace       string    `json:"namespace"`
-	OwnerUPN        string    `json:"owner_upn"`
-	TemplateName    string    `json:"template_name"`
-	TemplateVersion string    `json:"template_version"`
-	Preset          string    `json:"preset,omitempty"`
-	CopilotPolicy   string    `json:"copilot_policy"`
-	CPU             int       `json:"cpu"`
-	MemoryGiB       int       `json:"memory_gib"`
-	StorageGiB      int       `json:"storage_gib"`
-	PVCName         string    `json:"pvc_name,omitempty"`
-	StorageClass    string    `json:"storage_class,omitempty"`
-	VolumeBackend   string    `json:"volume_backend,omitempty"` // k8s-pvc | local-dir
-	WorkDir         string    `json:"work_dir"`
-	SSHPort         int       `json:"ssh_port"`
-	Status          string    `json:"status"` // running | stopped
-	CreatedAt       time.Time `json:"created_at"`
+	Name              string    `json:"name"`
+	Namespace         string    `json:"namespace"`
+	OwnerUPN          string    `json:"owner_upn"`
+	TemplateName      string    `json:"template_name"`
+	TemplateVersion   string    `json:"template_version"`
+	Preset            string    `json:"preset,omitempty"`
+	CopilotPolicy     string    `json:"copilot_policy"`
+	CPU               int       `json:"cpu"`
+	MemoryGiB         int       `json:"memory_gib"`
+	StorageGiB        int       `json:"storage_gib"`
+	UID               int64     `json:"uid,omitempty"`
+	PVCName           string    `json:"pvc_name,omitempty"`
+	StorageClass      string    `json:"storage_class,omitempty"`
+	VolumeBackend     string    `json:"volume_backend,omitempty"`      // k8s-pvc | local-dir
+	ThinCloneSnapshot string    `json:"thin_clone_snapshot,omitempty"` // PowerStore VolumeSnapshot ID/name
+	AgentMode         string    `json:"agent_mode,omitempty"`          // in-pod | local-process
+	PodIP             string    `json:"pod_ip,omitempty"`
+	IDEPort           int       `json:"ide_port,omitempty"`
+	WorkDir           string    `json:"work_dir"`
+	SSHPort           int       `json:"ssh_port"`
+	Status            string    `json:"status"` // running | stopped
+	CreatedAt         time.Time `json:"created_at"`
 }
 
 // CreateRequest is the payload for POST /v1/ws.
@@ -63,20 +71,33 @@ type CreateRequest struct {
 	StorageGiB   int    `json:"storage_gib,omitempty"`
 }
 
-// Config wires the workspace Manager to sibling control-plane stores, dedicated K8s PVC provisioning, and optional che-agent spawning.
+// KeyValuePersister abstracts pluggable persistence (FileStore or PostgresStore in Phase 3).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+// Config wires the workspace Manager to sibling control-plane stores, dedicated K8s PVC provisioning,
+// PowerStore thin-clone prebuild pool, and in-pod or local-process che-agent execution.
 type Config struct {
-	WorkspacesRoot string
-	AgentBin       string
-	CAPubKeyFile   string
-	LifecycleURL   string
-	DefaultSSHPort int
-	StorageClass   string
-	K8sStorage     K8sStorageProvisioner
-	Templates      *templates.Registry
-	Quotas         *quotas.Manager
-	Relay          *sshrelay.Relay
-	BuildLogs      *buildlog.Store
-	Audit          audit.Recorder
+	WorkspacesRoot     string
+	AgentBin           string
+	CAPubKeyFile       string
+	LifecycleURL       string
+	DefaultSSHPort     int
+	StorageClass       string
+	LabResourceCap     bool
+	AgentExecutionMode string // "in-pod" | "local-process" (default)
+	WorkspaceImage     string
+	K8sStorage         K8sStorageProvisioner
+	Prebuilds          *prebuild.Pool
+	Templates          *templates.Registry
+	Quotas             *quotas.Manager
+	Relay              *sshrelay.Relay
+	BuildLogs          *buildlog.Store
+	Audit              audit.Recorder
+	Persister          KeyValuePersister
+	OnChange           func(event string, ws *Workspace)
 }
 
 // Manager orchestrates workspace Create/Start/Stop/Delete operations.
@@ -93,10 +114,36 @@ func NewManager(cfg Config) *Manager {
 	if cfg.DefaultSSHPort <= 0 {
 		cfg.DefaultSSHPort = 2222
 	}
-	return &Manager{
+	if strings.TrimSpace(cfg.AgentExecutionMode) == "" {
+		cfg.AgentExecutionMode = "local-process"
+	}
+	m := &Manager{
 		cfg:   cfg,
 		items: make(map[string]*Workspace),
 		procs: make(map[string]*exec.Cmd),
+	}
+	if cfg.Persister != nil {
+		var loaded map[string]*Workspace
+		if ok, err := cfg.Persister.LoadJSON("workspaces", &loaded); err == nil && ok && loaded != nil {
+			m.items = loaded
+			for _, ws := range m.items {
+				if ws.Status == "running" {
+					m.ensureAgentLocked(ws)
+				}
+			}
+		}
+	}
+	return m
+}
+
+func (m *Manager) notifyChange(event string, ws *Workspace) {
+	if m.cfg.OnChange != nil {
+		var cp *Workspace
+		if ws != nil {
+			v := *ws
+			cp = &v
+		}
+		m.cfg.OnChange(event, cp)
 	}
 }
 
@@ -107,6 +154,18 @@ func (m *Manager) SetStateFile(path string) error {
 	m.stateFile = strings.TrimSpace(path)
 	if m.stateFile == "" {
 		return nil
+	}
+	if m.cfg.Persister != nil {
+		var loaded map[string]*Workspace
+		if ok, err := m.cfg.Persister.LoadJSON("workspaces", &loaded); err == nil && ok && loaded != nil {
+			m.items = loaded
+			for _, ws := range m.items {
+				if ws.Status == "running" {
+					m.ensureAgentLocked(ws)
+				}
+			}
+			return nil
+		}
 	}
 	raw, err := os.ReadFile(m.stateFile)
 	if err != nil {
@@ -131,12 +190,42 @@ func (m *Manager) SetStateFile(path string) error {
 	return nil
 }
 
-// ensureAgentLocked guarantees a running workspace has a live che-agent listening and
-// is registered with the SSH relay (surviving controller restarts and Start() cycles).
+// ensureAgentLocked guarantees a running workspace has a live SSH endpoint registered with
+// sshrelay (either its Kubernetes PodIP:2222 in "in-pod" mode or a local che-agent process).
 func (m *Manager) ensureAgentLocked(ws *Workspace) {
 	if ws == nil {
 		return
 	}
+	if ws.UID == 0 {
+		ws.UID = WorkspaceUID(ws.OwnerUPN, ws.Name)
+	}
+	if ws.AgentMode == "in-pod" || strings.EqualFold(m.cfg.AgentExecutionMode, "in-pod") {
+		ws.AgentMode = "in-pod"
+		if ws.SSHPort <= 0 {
+			ws.SSHPort = 2222
+		}
+		if ws.IDEPort <= 0 {
+			ws.IDEPort = 3100
+		}
+		if m.cfg.K8sStorage != nil && ws.PodIP == "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if ip, _, err := m.cfg.K8sStorage.GetWorkspacePodEndpoint(ctx, ws.Namespace, ws.Name); err == nil && ip != "" {
+				ws.PodIP = ip
+			}
+			cancel()
+		}
+		if m.cfg.Relay != nil && ws.PodIP != "" {
+			_ = m.cfg.Relay.Register(sshrelay.Endpoint{
+				Workspace: ws.Name,
+				Host:      ws.PodIP,
+				Port:      ws.SSHPort,
+				OwnerUPN:  ws.OwnerUPN,
+			})
+		}
+		return
+	}
+
+	ws.AgentMode = "local-process"
 	// If already listening on its configured SSHPort (e.g. systemd-managed local-dev), just register.
 	if ws.SSHPort > 0 {
 		if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ws.SSHPort), 150*time.Millisecond); err == nil {
@@ -194,6 +283,9 @@ func (m *Manager) ensureAgentLocked(ws *Workspace) {
 }
 
 func (m *Manager) persistLocked() {
+	if m.cfg.Persister != nil {
+		_ = m.cfg.Persister.SaveJSON("workspaces", m.items)
+	}
 	if m.stateFile == "" {
 		return
 	}
@@ -210,6 +302,19 @@ func (m *Manager) persistLocked() {
 	}
 }
 
+// Get performs an O(1) lookup for a single workspace by name.
+func (m *Manager) Get(name string) (*Workspace, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	w, ok := m.items[key]
+	if !ok || w == nil {
+		return nil, false
+	}
+	cp := *w
+	return &cp, true
+}
+
 // List returns all provisioned workspaces sorted by name.
 func (m *Manager) List() []Workspace {
 	m.mu.RLock()
@@ -222,8 +327,33 @@ func (m *Manager) List() []Workspace {
 	return out
 }
 
-// Create validates Entra group template ACL + quota, creates persistent storage,
-// spawns a dedicated che-agent (when configured), and registers the workspace in sshrelay.
+// ListPaginated returns up to limit workspaces strictly after cursor (sorted by name), plus nextCursor.
+func (m *Manager) ListPaginated(cursor string, limit int) ([]Workspace, string) {
+	all := m.List()
+	if limit <= 0 {
+		return all, ""
+	}
+	cur := strings.ToLower(strings.TrimSpace(cursor))
+	start := 0
+	if cur != "" {
+		start = sort.Search(len(all), func(i int) bool { return all[i].Name > cur })
+	}
+	if start >= len(all) {
+		return []Workspace{}, ""
+	}
+	end := start + limit
+	next := ""
+	if end < len(all) {
+		next = all[end-1].Name
+	} else {
+		end = len(all)
+	}
+	return all[start:end], next
+}
+
+// Create validates Entra group template ACL + quota, claims an optional Dell PowerStore
+// VolumeSnapshot thin-clone prebuild, provisions the per-user K8s Namespace/ResourceQuota/PVC/Pod
+// with a unique UID, seeds 50M-LOC Git/VSCode watcher settings, and registers sshrelay.
 func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Workspace, error) {
 	name := strings.ToLower(strings.TrimSpace(req.Name))
 	if !validNameRe.MatchString(name) {
@@ -303,21 +433,102 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		}
 	}
 
-	workDir := ""
-	if m.cfg.WorkspacesRoot != "" {
+	userNS := UserNamespaceForUPN(actor)
+	pvcName := "ws-" + name + "-pvc"
+	uid := WorkspaceUID(actor, name)
+	inPod := strings.EqualFold(m.cfg.AgentExecutionMode, "in-pod")
+
+	workDir := "/projects"
+	if !inPod && m.cfg.WorkspacesRoot != "" {
 		workDir = filepath.Join(m.cfg.WorkspacesRoot, name, "projects")
 		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			if m.cfg.Quotas != nil {
+				m.cfg.Quotas.Release(actor, name)
+			}
 			return nil, fmt.Errorf("create workspace dir: %w", err)
 		}
 		starter := filepath.Join(workDir, "hello.py")
 		if _, err := os.Stat(starter); errors.Is(err, os.ErrNotExist) {
 			_ = os.WriteFile(starter, []byte(fmt.Sprintf("import platform, sys\nprint('WORKSPACE_%s_OK', sys.version.split()[0], platform.node())\n", strings.ToUpper(strings.ReplaceAll(name, "-", "_")))), 0o644)
 		}
+		// Seed 50M-LOC Git Scalar / FSMonitor & VS Code watcher exclusions
+		_ = agent.BootstrapMonorepoWorkspace(workDir, agent.MonorepoProfile{})
+	}
+
+	// Claim warm Dell PowerStore CSI VolumeSnapshot thin-clone prebuild if available for template
+	var claimedSnap *prebuild.GoldenSnapshot
+	if m.cfg.Prebuilds != nil && tplName != "" {
+		if claimRes, err := m.cfg.Prebuilds.Claim(context.Background(), prebuild.ClaimRequest{
+			TemplateName:    tplName,
+			TargetNamespace: userNS,
+			TargetPVCName:   pvcName,
+			Actor:           actor,
+		}); err == nil && claimRes != nil {
+			claimedSnap = &claimRes.Snapshot
+		}
+	}
+
+	volBackend := "local-dir"
+	var podIP string
+	effQuota := quotas.GroupQuota{MaxWorkspaces: 3, MaxCPU: 16, MaxMemoryGiB: 32, MaxStorageGiB: 100}
+	if m.cfg.Quotas != nil {
+		effQuota = m.cfg.Quotas.EffectiveQuotaForUser(actor, groups)
+	}
+	if m.cfg.K8sStorage != nil {
+		volSpec := K8sVolumeSpec{
+			Namespace:      userNS,
+			OwnerUPN:       actor,
+			Workspace:      name,
+			PVCName:        pvcName,
+			StorageClass:   m.cfg.StorageClass,
+			StorageGiB:     stor,
+			CPU:            cpu,
+			MemoryGiB:      mem,
+			UID:            uid,
+			LabResourceCap: m.cfg.LabResourceCap,
+			InPodAgent:     inPod,
+			ContainerImage: m.cfg.WorkspaceImage,
+			EffectiveQuota: effQuota,
+		}
+		if claimedSnap != nil && !strings.EqualFold(m.cfg.StorageClass, "microk8s-hostpath") {
+			volSpec.SnapshotName = claimedSnap.SnapshotName
+			volSpec.SnapshotClass = claimedSnap.SnapshotClass
+			volSpec.SnapshotContentHandle = claimedSnap.SnapshotContentHandle
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, volSpec)
+		if err == nil && inPod {
+			for i := 0; i < 15; i++ {
+				if ip, _, gerr := m.cfg.K8sStorage.GetWorkspacePodEndpoint(ctx, userNS, name); gerr == nil && ip != "" {
+					podIP = ip
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+		cancel()
+		if err != nil {
+			if claimedSnap != nil && m.cfg.Prebuilds != nil {
+				m.cfg.Prebuilds.ReleaseClone(claimedSnap.ID)
+			}
+			if m.cfg.Quotas != nil {
+				m.cfg.Quotas.Release(actor, name)
+			}
+			return nil, fmt.Errorf("provision dedicated Kubernetes PVC %s/%s: %w", userNS, pvcName, err)
+		}
+		volBackend = "k8s-pvc"
 	}
 
 	sshPort := m.cfg.DefaultSSHPort
+	idePort := 0
+	agentMode := "local-process"
 	var spawned *exec.Cmd
-	if m.cfg.AgentBin != "" && m.cfg.CAPubKeyFile != "" {
+
+	if inPod {
+		agentMode = "in-pod"
+		sshPort = 2222
+		idePort = 3100
+	} else if m.cfg.AgentBin != "" && m.cfg.CAPubKeyFile != "" {
 		if p, err := pickFreePort(); err == nil {
 			sshPort = p
 			httpPort, _ := pickFreePort()
@@ -327,11 +538,11 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 				"--ca-pubkey-file", m.cfg.CAPubKeyFile,
 				"--owner-upn", actor,
 				"--workspace", name,
-				"--namespace", "local-che",
+				"--namespace", userNS,
 				"--workdir", workDir,
 				"--lifecycle-url", m.cfg.LifecycleURL,
 			}
-			if workDir != "" {
+			if workDir != "" && workDir != "/projects" {
 				args = append(args, "--host-key-file", filepath.Join(filepath.Dir(workDir), "ssh_host_ed25519_key"))
 			}
 			cmd := exec.Command(m.cfg.AgentBin, args...)
@@ -341,54 +552,37 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		}
 	}
 
-	userNS := UserNamespaceForUPN(actor)
-	pvcName := "ws-" + name + "-pvc"
-	volBackend := "local-dir"
-	effQuota := quotas.GroupQuota{MaxWorkspaces: 3, MaxCPU: 16, MaxMemoryGiB: 32, MaxStorageGiB: 100}
-	if m.cfg.Quotas != nil {
-		effQuota = m.cfg.Quotas.EffectiveQuotaForUser(actor, groups)
-	}
-	if m.cfg.K8sStorage != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, K8sVolumeSpec{
-			Namespace:      userNS,
-			OwnerUPN:       actor,
-			Workspace:      name,
-			PVCName:        pvcName,
-			StorageClass:   m.cfg.StorageClass,
-			StorageGiB:     stor,
-			CPU:            cpu,
-			MemoryGiB:      mem,
-			EffectiveQuota: effQuota,
-		})
-		cancel()
-		if err != nil {
-			if m.cfg.Quotas != nil {
-				m.cfg.Quotas.Release(actor, name)
-			}
-			return nil, fmt.Errorf("provision dedicated Kubernetes PVC %s/%s: %w", userNS, pvcName, err)
+	thinCloneID := ""
+	if claimedSnap != nil {
+		thinCloneID = claimedSnap.ID
+		if thinCloneID == "" {
+			thinCloneID = claimedSnap.SnapshotName
 		}
-		volBackend = "k8s-pvc"
 	}
 
 	ws := &Workspace{
-		Name:            name,
-		Namespace:       userNS,
-		OwnerUPN:        actor,
-		TemplateName:    tplName,
-		TemplateVersion: tplVer,
-		Preset:          req.Preset,
-		CopilotPolicy:   copilotPol,
-		CPU:             cpu,
-		MemoryGiB:       mem,
-		StorageGiB:      stor,
-		PVCName:         pvcName,
-		StorageClass:    m.cfg.StorageClass,
-		VolumeBackend:   volBackend,
-		WorkDir:         workDir,
-		SSHPort:         sshPort,
-		Status:          "running",
-		CreatedAt:       time.Now().UTC(),
+		Name:              name,
+		Namespace:         userNS,
+		OwnerUPN:          actor,
+		TemplateName:      tplName,
+		TemplateVersion:   tplVer,
+		Preset:            req.Preset,
+		CopilotPolicy:     copilotPol,
+		CPU:               cpu,
+		MemoryGiB:         mem,
+		StorageGiB:        stor,
+		UID:               uid,
+		PVCName:           pvcName,
+		StorageClass:      m.cfg.StorageClass,
+		VolumeBackend:     volBackend,
+		ThinCloneSnapshot: thinCloneID,
+		AgentMode:         agentMode,
+		PodIP:             podIP,
+		IDEPort:           idePort,
+		WorkDir:           workDir,
+		SSHPort:           sshPort,
+		Status:            "running",
+		CreatedAt:         time.Now().UTC(),
 	}
 
 	m.mu.Lock()
@@ -400,26 +594,37 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 	m.mu.Unlock()
 
 	if m.cfg.Relay != nil {
-		_ = m.cfg.Relay.Register(sshrelay.Endpoint{
-			Workspace: name,
-			Host:      "127.0.0.1",
-			Port:      sshPort,
-			OwnerUPN:  actor,
-		})
+		relayHost := "127.0.0.1"
+		if inPod && podIP != "" {
+			relayHost = podIP
+		}
+		if !inPod || podIP != "" {
+			_ = m.cfg.Relay.Register(sshrelay.Endpoint{
+				Workspace: name,
+				Host:      relayHost,
+				Port:      sshPort,
+				OwnerUPN:  actor,
+			})
+		}
 	}
 	if m.cfg.BuildLogs != nil {
-		_, _ = m.cfg.BuildLogs.Append(buildlog.Entry{
-			Workspace: name,
-			Stage:     "provision",
-			Message:   fmt.Sprintf("Workspace %s created from %s@%s (%d vCPU, %dGi RAM, %dGi PVC, SSH relay ready)", name, tplName, tplVer, cpu, mem, stor),
-		})
+		m.cfg.BuildLogs.Append(buildlog.Entry{Workspace: name, Namespace: userNS, Stage: "provision", Level: "info", Message: fmt.Sprintf("Provisioned workspace %q from template %s@%s (%d vCPU, %d GiB RAM, %d GiB dedicated PVC %s/%s, uid=%d)", name, tplName, tplVer, cpu, mem, stor, userNS, pvcName, uid)})
+		if claimedSnap != nil {
+			m.cfg.BuildLogs.Append(buildlog.Entry{Workspace: name, Namespace: userNS, Stage: "prebuild", Level: "info", Message: fmt.Sprintf("Zero-copy thin-cloned PowerStore VolumeSnapshot %q (%d/%d active clones)", claimedSnap.SnapshotName, claimedSnap.ActiveClones, claimedSnap.MaxClones)})
+		}
+		m.cfg.BuildLogs.Append(buildlog.Entry{Workspace: name, Namespace: userNS, Stage: "ready", Level: "info", Message: fmt.Sprintf("SSH relay registered: che.%s -> %s:%d (owner %s)", name, func() string {
+			if inPod && podIP != "" {
+				return podIP
+			}
+			return "127.0.0.1"
+		}(), sshPort, actor)})
 	}
-	m.recordAudit("workspace.created", actor, name, "allowed", fmt.Sprintf("template=%s@%s preset=%s", tplName, tplVer, req.Preset))
-	cp := *ws
-	return &cp, nil
+	m.recordAudit("workspace.created", actor, name, "allowed", fmt.Sprintf("template=%s@%s cpu=%d mem=%dGi storage=%dGi pvc=%s/%s uid=%d snap=%s", tplName, tplVer, cpu, mem, stor, userNS, pvcName, uid, thinCloneID))
+	m.notifyChange("workspace.created", ws)
+	return ws, nil
 }
 
-// Stop halts a workspace's che-agent and releases its quota allocation.
+// Stop halts a workspace's che-agent + K8s Pod and suspends compute quota while retaining its dedicated PVC.
 func (m *Manager) Stop(name, actor string) (*Workspace, error) {
 	m.mu.Lock()
 	ws, ok := m.items[name]
@@ -433,6 +638,7 @@ func (m *Manager) Stop(name, actor string) (*Workspace, error) {
 		delete(m.procs, name)
 	}
 	ws.Status = "stopped"
+	ws.PodIP = ""
 	m.persistLocked()
 	cp := *ws
 	m.mu.Unlock()
@@ -443,14 +649,14 @@ func (m *Manager) Stop(name, actor string) (*Workspace, error) {
 		cancel()
 	}
 	if m.cfg.Quotas != nil {
-		// Release CPU & RAM while keeping dedicated PVC StorageGiB counted against user storage quota!
 		m.cfg.Quotas.SuspendCompute(cp.OwnerUPN, name)
 	}
 	m.recordAudit("workspace.stopped", actor, name, "allowed", "stopped via Console UI (dedicated PVC retained)")
+	m.notifyChange("workspace.stopped", &cp)
 	return &cp, nil
 }
 
-// Start marks a stopped workspace running again (re-checking quota, re-attaching its dedicated PVC Pod, and respawning che-agent).
+// Start marks a stopped workspace running again (re-checking quota, re-attaching its dedicated PVC Pod, and respawning/re-binding che-agent).
 func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error) {
 	m.mu.Lock()
 	ws, ok := m.items[name]
@@ -474,6 +680,8 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 			return nil, err
 		}
 	}
+	inPod := cp.AgentMode == "in-pod" || strings.EqualFold(m.cfg.AgentExecutionMode, "in-pod")
+	var podIP string
 	if m.cfg.K8sStorage != nil {
 		ns := cp.Namespace
 		if ns == "" || ns == "local-che" {
@@ -482,6 +690,10 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 		pvc := cp.PVCName
 		if pvc == "" {
 			pvc = "ws-" + cp.Name + "-pvc"
+		}
+		uid := cp.UID
+		if uid == 0 {
+			uid = WorkspaceUID(cp.OwnerUPN, cp.Name)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, K8sVolumeSpec{
@@ -493,8 +705,21 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 			StorageGiB:     cp.StorageGiB,
 			CPU:            cp.CPU,
 			MemoryGiB:      cp.MemoryGiB,
+			UID:            uid,
+			LabResourceCap: m.cfg.LabResourceCap,
+			InPodAgent:     inPod,
+			ContainerImage: m.cfg.WorkspaceImage,
 			EffectiveQuota: effQuota,
 		})
+		if err == nil && inPod {
+			for i := 0; i < 15; i++ {
+				if ip, _, gerr := m.cfg.K8sStorage.GetWorkspacePodEndpoint(ctx, ns, cp.Name); gerr == nil && ip != "" {
+					podIP = ip
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("re-attach dedicated PVC %s/%s: %w", ns, pvc, err)
@@ -503,6 +728,9 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 
 	m.mu.Lock()
 	ws.Status = "running"
+	if podIP != "" {
+		ws.PodIP = podIP
+	}
 	if m.cfg.K8sStorage != nil {
 		ws.VolumeBackend = "k8s-pvc"
 		if ws.PVCName == "" {
@@ -514,10 +742,11 @@ func (m *Manager) Start(name, actor string, groups []string) (*Workspace, error)
 	out := *ws
 	m.mu.Unlock()
 	m.recordAudit("workspace.started", actor, name, "allowed", "started via Console UI")
+	m.notifyChange("workspace.started", &out)
 	return &out, nil
 }
 
-// Delete removes a workspace record, terminates its agent process + K8s Pod + dedicated PVC, and frees all quota.
+// Delete removes a workspace record, terminates its agent process + K8s Pod + dedicated PVC, releases prebuild clone slot, and frees all quota.
 func (m *Manager) Delete(name, actor string) error {
 	m.mu.Lock()
 	ws, ok := m.items[name]
@@ -533,6 +762,8 @@ func (m *Manager) Delete(name, actor string) error {
 	owner := ws.OwnerUPN
 	ns := ws.Namespace
 	pvc := ws.PVCName
+	snap := ws.ThinCloneSnapshot
+	cp := *ws
 	delete(m.items, name)
 	m.persistLocked()
 	m.mu.Unlock()
@@ -542,20 +773,34 @@ func (m *Manager) Delete(name, actor string) error {
 		_ = m.cfg.K8sStorage.DeleteWorkspacePodAndPVC(ctx, ns, name, pvc)
 		cancel()
 	}
+	if snap != "" && m.cfg.Prebuilds != nil {
+		m.cfg.Prebuilds.ReleaseClone(snap)
+	}
 	if m.cfg.Quotas != nil {
 		m.cfg.Quotas.Release(owner, name)
 	}
 	m.recordAudit("workspace.deleted", actor, name, "allowed", "deleted via Console UI (Pod & dedicated PVC deleted)")
+	m.notifyChange("workspace.deleted", &cp)
 	return nil
 }
 
-// HTTPHandler serves GET/POST /v1/ws and POST /v1/ws/<name>/{start,stop} + DELETE /v1/ws/<name>.
+// HTTPHandler serves GET/POST /v1/ws (with optional cursor pagination), GET/DELETE /v1/ws/<name>, and POST /v1/ws/<name>/{start,stop}.
 func (m *Manager) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/ws", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodGet:
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			cursor := r.URL.Query().Get("cursor")
+			if limit > 0 {
+				page, next := m.ListPaginated(cursor, limit)
+				if next != "" {
+					w.Header().Set("X-Next-Cursor", next)
+				}
+				_ = json.NewEncoder(w).Encode(page)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(m.List())
 		case http.MethodPost:
 			var req CreateRequest
@@ -624,6 +869,13 @@ func (m *Manager) HTTPHandler() http.Handler {
 		actor, groups := callerFromHeaders(r)
 
 		switch {
+		case r.Method == http.MethodGet && action == "":
+			ws, ok := m.Get(name)
+			if !ok {
+				http.Error(w, "workspace not found", http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ws)
 		case r.Method == http.MethodPost && action == "stop":
 			ws, err := m.Stop(name, actor)
 			if err != nil {
@@ -654,13 +906,16 @@ func (m *Manager) HTTPHandler() http.Handler {
 func (m *Manager) recordAudit(action, actor, ws, outcome, reason string) {
 	if m.cfg.Audit != nil {
 		_ = m.cfg.Audit.Record(audit.Event{
-			Action: action, Actor: actor, Workspace: ws, Namespace: "local-che", Outcome: outcome, Reason: reason,
+			Action: action, Actor: actor, Workspace: ws, Namespace: UserNamespaceForUPN(actor), Outcome: outcome, Reason: reason,
 		})
 	}
 }
 
 func callerFromHeaders(r *http.Request) (string, []string) {
 	actor := strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
+	if actor == "" {
+		actor = strings.TrimSpace(r.Header.Get("X-Forwarded-User"))
+	}
 	var groups []string
 	for _, g := range strings.Split(r.Header.Get("X-Forwarded-Groups"), ",") {
 		if t := strings.TrimSpace(g); t != "" {

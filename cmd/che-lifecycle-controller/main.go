@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,6 +33,7 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/quotas"
 	"github.com/elazzi/che-microk8s-extensions/pkg/scim"
 	"github.com/elazzi/che-microk8s-extensions/pkg/sshrelay"
+	"github.com/elazzi/che-microk8s-extensions/pkg/store"
 	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
 	"github.com/elazzi/che-microk8s-extensions/pkg/workspaces"
 )
@@ -57,6 +60,11 @@ func main() {
 		kubeInsecureTLS    = flag.Bool("kube-insecure-skip-tls-verify", envBool("KUBE_INSECURE_SKIP_TLS_VERIFY", false), "Skip TLS certificate hostname check for local loopback Kubernetes API (e.g. MicroK8s 127.0.0.1:16443)")
 		kubeCAFile         = flag.String("kube-ca-file", os.Getenv("KUBE_CA_FILE"), "Optional Kubernetes CA certificate PEM file")
 		wsStorageClass     = flag.String("workspace-storage-class", envFirstOrDefault([]string{"CHE_WORKSPACE_STORAGE_CLASS"}, "powerstore-ext4"), "Kubernetes StorageClass used for dedicated per-workspace ReadWriteOnce PVCs (e.g. powerstore-ext4 or microk8s-hostpath)")
+		labResourceCap     = flag.Bool("lab-resource-cap", envBool("CHE_LAB_RESOURCE_CAP", false), "Cap K8s workspace Pod container requests/limits to 500m/256Mi for single-node lab VMs (disable on multi-node 50M-LOC clusters)")
+		agentExecMode      = flag.String("agent-execution-mode", envFirstOrDefault([]string{"CHE_AGENT_EXECUTION_MODE"}, "local-process"), "Workspace che-agent execution mode: in-pod (multi-node 300-user cluster) or local-process")
+		databaseMode       = flag.String("database-mode", envFirstOrDefault([]string{"CHE_DATABASE_MODE"}, "file"), "Control-plane persistence mode: file (single-node default) or postgres (3+ replica HA)")
+		databaseURL        = flag.String("database-url", os.Getenv("CHE_DATABASE_URL"), "PostgreSQL connection URL when --database-mode=postgres (fails closed if unreachable)")
+		replicaID          = flag.String("replica-id", envFirstOrDefault([]string{"CHE_REPLICA_ID", "HOSTNAME"}, "che-lifecycle-0"), "Unique replica identifier used for distributed HA leader leases")
 		dryRun             = flag.Bool("dry-run", envBool("LIFECYCLE_DRY_RUN", false), "Log DevWorkspace stop/start actions without patching Kubernetes")
 	)
 	flag.Parse()
@@ -167,20 +175,48 @@ func main() {
 		}
 	}
 
+	haStore, err := store.Open(store.Config{
+		Mode:     *databaseMode,
+		StateDir: *stateDir,
+		DSN:      *databaseURL,
+	})
+	if err != nil {
+		log.Fatalf("initialize control-plane datastore (%s): %v", *databaseMode, err)
+	}
+	defer func() { _ = haStore.Close() }()
+	eventHub := store.NewEventHub()
+
+	quotaMgr.SetOnChange(func() {
+		eventHub.Publish("quota.updated", nil)
+	})
+	if err := quotaMgr.SetPersister(haStore); err != nil {
+		log.Fatalf("load quotas from datastore: %v", err)
+	}
+
 	wsMgr := workspaces.NewManager(workspaces.Config{
-		WorkspacesRoot: *workspacesRoot,
-		AgentBin:       *agentBin,
-		CAPubKeyFile:   *caPubKeyFile,
-		LifecycleURL:   "http://127.0.0.1:18090",
-		StorageClass:   *wsStorageClass,
-		K8sStorage:     k8sStorage,
-		Templates:      templateReg,
-		Quotas:         quotaMgr,
-		Relay:          sshRelay,
-		BuildLogs:      buildLogs,
-		Audit:          auditLogger,
+		WorkspacesRoot:     *workspacesRoot,
+		AgentBin:           *agentBin,
+		CAPubKeyFile:       *caPubKeyFile,
+		LifecycleURL:       "http://127.0.0.1:18090",
+		StorageClass:       *wsStorageClass,
+		LabResourceCap:     *labResourceCap || *dryRun,
+		AgentExecutionMode: *agentExecMode,
+		K8sStorage:         k8sStorage,
+		Prebuilds:          prebuildPool,
+		Templates:          templateReg,
+		Quotas:             quotaMgr,
+		Relay:              sshRelay,
+		BuildLogs:          buildLogs,
+		Audit:              auditLogger,
+		Persister:          haStore,
+		OnChange: func(ev string, ws *workspaces.Workspace) {
+			eventHub.Publish(ev, ws)
+		},
 	})
 	if *stateDir != "" {
+		if err := prebuildPool.SetStateFile(filepath.Join(*stateDir, "prebuilds.json")); err != nil {
+			log.Fatalf("load prebuilds state: %v", err)
+		}
 		if err := templateReg.SetStateFile(filepath.Join(*stateDir, "templates.json")); err != nil {
 			log.Fatalf("load template registry state: %v", err)
 		}
@@ -219,7 +255,62 @@ func main() {
 	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "1.0.0")
 	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, scimStore, auditLogger)
 
+	var isLeader atomic.Bool
+	if ok, err := haStore.TryAcquireLease(context.Background(), "che-lifecycle-leader", *replicaID, 2*(*checkInterval)); err == nil && ok {
+		isLeader.Store(true)
+	}
+
 	rootMux := http.NewServeMux()
+	rootMux.Handle("/v1/events/stream", eventHub)
+	rootMux.HandleFunc("/v1/ha/status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"database_mode":   haStore.Mode(),
+			"replica_id":      *replicaID,
+			"is_leader":       isLeader.Load(),
+			"sse_subscribers": eventHub.SubscriberCount(),
+		})
+	})
+	rootMux.HandleFunc("/v1/bootstrap", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		actor := strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
+		if actor == "" {
+			actor = strings.TrimSpace(r.Header.Get("X-Forwarded-User"))
+		}
+		var callerGroups []string
+		for _, g := range strings.Split(r.Header.Get("X-Forwarded-Groups"), ",") {
+			if t := strings.TrimSpace(g); t != "" {
+				callerGroups = append(callerGroups, t)
+			}
+		}
+		role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Che-Role")))
+		payload := map[string]any{
+			"workspaces":         map[string]any{"workspaces": ctrl.Workspaces()},
+			"managed_workspaces": wsMgr.List(),
+			"templates":          templateReg.ListTemplates(),
+			"shares":             shareMgr.List(),
+			"quota_usage":        quotaMgr.Usage(actor, callerGroups),
+			"ha": map[string]any{
+				"database_mode":   haStore.Mode(),
+				"replica_id":      *replicaID,
+				"is_leader":       isLeader.Load(),
+				"sse_subscribers": eventHub.SubscriberCount(),
+			},
+		}
+		if role == "admin" {
+			payload["quotas"] = quotaMgr.ListQuotas()
+			payload["user_quotas"] = quotaMgr.ListUserQuotas()
+			payload["prebuilds"] = prebuildPool.Available()
+			payload["groups"] = groupStore.List()
+			payload["relay_stats"] = sshRelay.Stats()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "private, no-store")
+		_ = json.NewEncoder(w).Encode(payload)
+	})
 	rootMux.Handle("/v1/prebuilds", prebuildPool.HTTPHandler())
 	rootMux.Handle("/v1/prebuilds/", prebuildPool.HTTPHandler())
 	rootMux.Handle("/v1/templates", templateReg.HTTPHandler())
@@ -260,7 +351,46 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go ctrl.Run(ctx)
+	// Distributed HA leader-lease loop: across 3+ active-active replicas, only the current
+	// leaseholder runs background idle-autostop and cron-autostart sweeps.
+	go func() {
+		leaseTTL := 2 * (*checkInterval)
+		if leaseTTL < 10*time.Second {
+			leaseTTL = 10 * time.Second
+		}
+		var sweepCancel context.CancelFunc
+		tick := time.NewTicker(leaseTTL / 2)
+		defer tick.Stop()
+		step := func() {
+			ok, err := haStore.TryAcquireLease(ctx, "che-lifecycle-leader", *replicaID, leaseTTL)
+			if err == nil && ok {
+				isLeader.Store(true)
+				if sweepCancel == nil {
+					var sctx context.Context
+					sctx, sweepCancel = context.WithCancel(ctx)
+					go ctrl.Run(sctx)
+				}
+			} else {
+				isLeader.Store(false)
+				if sweepCancel != nil {
+					sweepCancel()
+					sweepCancel = nil
+				}
+			}
+		}
+		step()
+		for {
+			select {
+			case <-ctx.Done():
+				if sweepCancel != nil {
+					sweepCancel()
+				}
+				return
+			case <-tick.C:
+				step()
+			}
+		}
+	}()
 
 	go func() {
 		<-ctx.Done()

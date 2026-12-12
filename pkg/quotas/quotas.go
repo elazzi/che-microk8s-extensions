@@ -59,7 +59,13 @@ type UsageSummary struct {
 	EffectiveQuota  GroupQuota `json:"effective_quota"`
 }
 
-// Manager stores group quotas, per-user overrides, and workspace allocations with atomic JSON persistence.
+// KeyValuePersister abstracts pluggable HA state persistence (FileStore or PostgresStore).
+type KeyValuePersister interface {
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+}
+
+// Manager stores group quotas, per-user overrides, and workspace allocations with atomic JSON or PostgreSQL persistence.
 type Manager struct {
 	mu          sync.RWMutex
 	quotas      map[string]GroupQuota // entraGroup -> GroupQuota
@@ -67,6 +73,8 @@ type Manager struct {
 	allocations map[string]Allocation // owner/workspace -> Allocation
 	defaultQ    GroupQuota
 	stateFile   string
+	persister   KeyValuePersister
+	onChange    func()
 }
 
 // NewManager creates a quota Manager with a conservative default fallback quota.
@@ -94,11 +102,56 @@ func NewManager(defaultQuota GroupQuota) *Manager {
 	}
 }
 
+// SetPersister attaches an HA Store (e.g. PostgresStore) and loads existing quota state if present.
+func (m *Manager) SetPersister(p KeyValuePersister) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.persister = p
+	if p == nil {
+		return nil
+	}
+	var snap struct {
+		Quotas      map[string]GroupQuota `json:"quotas"`
+		UserQuotas  map[string]UserQuota  `json:"user_quotas"`
+		Allocations map[string]Allocation `json:"allocations"`
+	}
+	ok, err := p.LoadJSON("quotas", &snap)
+	if err != nil || !ok {
+		return err
+	}
+	if snap.Quotas != nil {
+		m.quotas = snap.Quotas
+	}
+	if snap.UserQuotas != nil {
+		m.userQuotas = snap.UserQuotas
+	}
+	if snap.Allocations != nil {
+		m.allocations = snap.Allocations
+	}
+	return nil
+}
+
+// SetOnChange registers an optional callback invoked after quota/allocation mutations (e.g. for SSE delta push).
+func (m *Manager) SetOnChange(fn func()) {
+	m.mu.Lock()
+	m.onChange = fn
+	m.mu.Unlock()
+}
+
 // SetStateFile loads persisted quotas, user overrides, and allocations and persists future mutations atomically.
+// When an HA Persister (e.g. PostgresStore) is attached:
+//   - If PostgreSQL already holds "quotas", PostgreSQL remains authoritative.
+//   - If PostgreSQL is empty on first upgrade, existing local JSON state is auto-migrated into PostgreSQL.
 func (m *Manager) SetStateFile(path string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stateFile = strings.TrimSpace(path)
+	if m.persister != nil {
+		var existing map[string]any
+		if ok, err := m.persister.LoadJSON("quotas", &existing); err == nil && ok {
+			return nil
+		}
+	}
 	if m.stateFile == "" {
 		return nil
 	}
@@ -126,21 +179,35 @@ func (m *Manager) SetStateFile(path string) error {
 	if snap.Allocations != nil {
 		m.allocations = snap.Allocations
 	}
+	if m.persister != nil {
+		_ = m.persister.SaveJSON("quotas", map[string]any{
+			"quotas":      m.quotas,
+			"user_quotas": m.userQuotas,
+			"allocations": m.allocations,
+		})
+	}
 	return nil
 }
 
 func (m *Manager) persistLocked() {
+	snapshot := map[string]any{
+		"quotas":      m.quotas,
+		"user_quotas": m.userQuotas,
+		"allocations": m.allocations,
+	}
+	if m.persister != nil {
+		_ = m.persister.SaveJSON("quotas", snapshot)
+	}
+	if m.onChange != nil {
+		go m.onChange()
+	}
 	if m.stateFile == "" {
 		return
 	}
 	if dir := filepath.Dir(m.stateFile); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o750)
 	}
-	raw, err := json.MarshalIndent(map[string]any{
-		"quotas":      m.quotas,
-		"user_quotas": m.userQuotas,
-		"allocations": m.allocations,
-	}, "", "  ")
+	raw, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return
 	}

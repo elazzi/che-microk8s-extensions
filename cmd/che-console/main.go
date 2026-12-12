@@ -25,7 +25,7 @@ var uiFS embed.FS
 
 // consoleVersion is the released che-console / che-microk8s-extensions version
 // surfaced in /healthz, /auth/me, the console top bar and the /login card.
-const consoleVersion = "v1.6.0"
+const consoleVersion = "v2.0.0"
 
 func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string, vscodeUpstream ...string) http.Handler {
 	mux := http.NewServeMux()
