@@ -25,6 +25,7 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/prebuild"
 	"github.com/elazzi/che-microk8s-extensions/pkg/quotas"
 	"github.com/elazzi/che-microk8s-extensions/pkg/scim"
+	"github.com/elazzi/che-microk8s-extensions/pkg/sshrelay"
 	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
 )
 
@@ -110,6 +111,7 @@ func main() {
 		})
 	})
 	gitAuth := extauth.NewBroker(nil, true, nil)
+	sshRelay := sshrelay.NewRelay()
 	if *stateDir != "" {
 		if err := templateReg.SetStateFile(filepath.Join(*stateDir, "templates.json")); err != nil {
 			log.Fatalf("load template registry state: %v", err)
@@ -126,8 +128,11 @@ func main() {
 		if err := scimStore.SetStateFile(filepath.Join(*stateDir, "scim.json")); err != nil {
 			log.Fatalf("load scim state: %v", err)
 		}
+		if err := sshRelay.SetStateFile(filepath.Join(*stateDir, "ssh_endpoints.json")); err != nil {
+			log.Fatalf("load ssh relay state: %v", err)
+		}
 	}
-	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.8.0")
+	mcpSrv := mcpserver.NewServer("che-microk8s-mcp", "0.10.0")
 	registerMCPTools(mcpSrv, ctrl, templateReg, prebuildPool, shareMgr, buildLogs, quotaMgr, insightStore, scimStore, auditLogger)
 
 	rootMux := http.NewServeMux()
@@ -144,6 +149,9 @@ func main() {
 	rootMux.Handle("/v1/insights/", insightStore.HTTPHandler())
 	rootMux.Handle("/scim/v2/", scimStore.HTTPHandler())
 	rootMux.Handle("/v1/extauth/", gitAuth.HTTPHandler())
+	rootMux.Handle("/v1/ssh-endpoints", sshRelay.HTTPHandler())
+	rootMux.Handle("/v1/ssh-endpoints/", sshRelay.HTTPHandler())
+	rootMux.Handle("/v1/ssh-relay/", sshRelay.HTTPHandler())
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 
