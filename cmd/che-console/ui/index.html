@@ -137,12 +137,17 @@
       <div><h1>Templates &amp; Curated Presets</h1><div class="sub">Immutable DevWorkspaceTemplate versioning, Entra ID group ACLs, and PowerStore prebuild presets</div></div>
     </div>
     <div id="admin-publish-panel" class="panel admin-only">
-      <h2>Publish New Immutable Template Version (Admin Only)</h2>
+      <h2>Publish New Immutable Template Version &amp; Curated Presets (Admin Only)</h2>
       <div class="form-row">
         <div><label>Template Name</label><input id="tpl-name" value="local-dev-copilot"/></div>
         <div><label>Version</label><input id="tpl-ver" value="v1.1.0"/></div>
         <div><label>Allowed Entra Groups</label><input id="tpl-groups" value="local-devs"/></div>
         <div><label>Copilot Policy</label><select id="tpl-copilot"><option value="group-required">group-required</option><option value="allowed">allowed</option><option value="denied">denied</option></select></div>
+      </div>
+      <div style="margin-bottom:12px">
+        <label>Curated Presets (one per line: <code>name:CPU:RAM:STORAGE[:prebuilds]</code>)</label>
+        <textarea id="tpl-presets" rows="3" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:ui-monospace,monospace;font-size:12px">standard-4cpu:4:8Gi:30Gi:0
+large-16cpu:16:32Gi:60Gi:2</textarea>
       </div>
       <button id="btn-publish-tpl" class="btn btn-primary" onclick="publishTemplate()">Publish &amp; Promote Version</button>
       <span id="tpl-msg" style="margin-left:12px;font-size:12px;color:#4ade80"></span>
@@ -262,8 +267,8 @@
   <div class="modal">
     <h2 style="margin-top:0">Create New Workspace</h2>
     <div style="margin-bottom:10px"><label>Workspace Name</label><input id="cws-name" placeholder="ws-python-ml" value="ws-python-ml"/></div>
-    <div style="margin-bottom:10px"><label>Template (Entra ID Group-Authorized)</label><select id="cws-tpl"></select></div>
-    <div style="margin-bottom:10px"><label>Curated Preset</label><select id="cws-preset"><option value="standard-4cpu">standard-4cpu (4 vCPU, 8 GiB RAM, 30 GiB PVC)</option><option value="large-16cpu">large-16cpu (16 vCPU, 32 GiB RAM, 50 GiB PVC)</option></select></div>
+    <div style="margin-bottom:10px"><label>Template (Entra ID Group-Authorized)</label><select id="cws-tpl" onchange="syncPresetsForTemplate()"></select></div>
+    <div style="margin-bottom:10px"><label>Curated Preset (Loaded Live From Selected Template)</label><select id="cws-preset"></select></div>
     <div class="btn-row">
       <button id="btn-submit-ws" class="btn btn-primary" onclick="submitCreateWS()">Create &amp; Provision Workspace</button>
       <button class="btn" onclick="closeCreateWS()">Close</button>
@@ -303,6 +308,21 @@ const VSCODE_WEB = "__VSCODE_WEB_URL__";
 const VSCODE_SSH = "__VSCODE_SSH_URI__";
 const MCP_URL = "__MCP_PUBLIC_URL__";
 let auditCache = [];
+let templatesCache = [];
+
+function syncPresetsForTemplate() {
+  const tplName = document.getElementById('cws-tpl')?.value;
+  const presetSel = document.getElementById('cws-preset');
+  if (!presetSel) return;
+  const tpl = templatesCache.find(t => t.template_name === tplName);
+  const presets = (tpl && tpl.presets && tpl.presets.length) ? tpl.presets : [{ name: 'standard-4cpu', default: true, parameters: { CPU: '4', RAM: '8Gi', STORAGE: '30Gi' } }];
+  presetSel.innerHTML = presets.map(p => {
+    const pm = p.parameters || {};
+    const spec = [pm.CPU ? pm.CPU + ' vCPU' : '', pm.RAM || '', pm.STORAGE || '', pm.GPU ? pm.GPU + ' GPU' : ''].filter(Boolean).join(', ');
+    const pb = p.prebuild_instances ? ` • ${p.prebuild_instances} PowerStore prebuilds` : '';
+    return `<option value="${p.name}" ${p.default ? 'selected' : ''}>${p.name}${spec ? ' (' + spec + pb + ')' : ''}</option>`;
+  }).join('');
+}
 
 function showTab(name) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
@@ -368,6 +388,7 @@ async function refreshAll() {
     !(t.allowed_entra_groups && t.allowed_entra_groups.length) ||
     t.allowed_entra_groups.some(g => myGroups.has(g))
   );
+  templatesCache = templates;
 
   const sys = tel.system || {};
   const wss = wsDoc.workspaces || [];
@@ -376,6 +397,7 @@ async function refreshAll() {
     const prev = tplSelect.value;
     tplSelect.innerHTML = templates.map(t => `<option value="${t.template_name}">${t.template_name} (${t.version})</option>`).join('');
     if (prev && templates.some(t => t.template_name === prev)) tplSelect.value = prev;
+    syncPresetsForTemplate();
   }
   const activeTpl = templates.find(t => t.template_name === 'local-dev-copilot');
   if (activeTpl && activeTpl.version && activeTpl.version !== 'v1.0.0') {
@@ -497,16 +519,26 @@ function renderAudit() {
 }
 
 async function publishTemplate() {
+  const presetLines = (document.getElementById('tpl-presets')?.value || '').split('\n').map(l => l.trim()).filter(Boolean);
+  const presets = presetLines.map((line, idx) => {
+    const [name, cpu, ram, stor, pb] = line.split(':').map(x => (x || '').trim());
+    return {
+      name: name || ('preset-' + (idx + 1)),
+      default: idx === 0,
+      parameters: { CPU: cpu || '4', RAM: ram || '8Gi', STORAGE: stor || '30Gi' },
+      prebuild_instances: Number(pb || 0)
+    };
+  });
   const body = {
     template_name: document.getElementById('tpl-name').value,
     version: document.getElementById('tpl-ver').value,
     allowed_entra_groups: document.getElementById('tpl-groups').value.split(',').map(s=>s.trim()).filter(Boolean),
     copilot_policy: document.getElementById('tpl-copilot').value,
     active: true,
-    presets: [{ name: 'standard-4cpu', default: true, parameters: { CPU: '4', RAM: '8Gi' } }, { name: 'large-16cpu', parameters: { CPU: '16', RAM: '32Gi' } }]
+    presets: presets.length ? presets : [{ name: 'standard-4cpu', default: true, parameters: { CPU: '4', RAM: '8Gi', STORAGE: '30Gi' } }]
   };
   const r = await fetch('/api/lifecycle/v1/templates/publish', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-  document.getElementById('tpl-msg').textContent = r.ok ? `Published ${body.template_name}@${body.version} as active!` : `HTTP ${r.status}`;
+  document.getElementById('tpl-msg').textContent = r.ok ? `Published ${body.template_name}@${body.version} with ${body.presets.length} preset(s)!` : `HTTP ${r.status}`;
   await refreshAll();
 }
 
