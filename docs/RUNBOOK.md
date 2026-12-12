@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Day-2 Operations Runbook — Eclipse Che Enterprise Extensions (`v1.6.0`)
+# Day-2 Operations Runbook — Eclipse Che Enterprise Extensions (`v2.0.0`)
+
+> For initial deployment topologies, component matrices, and visual architecture infographics, start with **[DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md)**.
 
 ## 1. Configuring Microsoft Entra ID OIDC (`PKCE S256`) & SAML 2.0 SSO
 
