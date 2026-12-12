@@ -50,7 +50,8 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 	if len(vscodeUpstream) > 0 && strings.TrimSpace(vscodeUpstream[0]) != "" {
 		upstream = strings.TrimSpace(vscodeUpstream[0])
 	}
-	mux.Handle("/ide/", newAuthenticatedIDEProxy(upstream, lifecycleURL))
+	ideProxy := newAuthenticatedIDEProxy(upstream, lifecycleURL)
+	mux.Handle("/ide/", ideProxy)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -58,6 +59,10 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if isOpenVSCodeAssetOrUpgrade(r) {
+			ideProxy.ServeHTTP(w, r)
+			return
+		}
 		raw, err := uiFS.ReadFile("ui/index.html")
 		if err != nil {
 			http.Error(w, "ui missing", http.StatusInternalServerError)
