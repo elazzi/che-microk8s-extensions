@@ -232,6 +232,27 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <div><h1>Admin: Deployment Settings</h1><div class="sub">Cluster-wide Azure Entra ID OIDC, Routable IPv4 SSH, Dell PowerStore CSI, GitHub Copilot Enterprise AI Governance, Custom Roles, Service Accounts &amp; Appearance</div></div>
     </div>
     <div class="panel">
+      <h2>Microsoft Entra ID OIDC SSO Configuration (Live Hot-Reload + Discovery Test)</h2>
+      <div class="form-row">
+        <div><label>Entra Tenant ID</label><input id="oidc-tenant" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"/></div>
+        <div><label>OIDC Issuer URL</label><input id="oidc-issuer" placeholder="https://login.microsoftonline.com/<tenant>/v2.0"/></div>
+        <div><label>Application (Client) ID</label><input id="oidc-client" placeholder="che-microk8s-client"/></div>
+        <div><label>Client Secret (write-only, AES-256-GCM)</label><input id="oidc-secret" type="password" placeholder="Leave blank to keep existing"/></div>
+      </div>
+      <div class="form-row">
+        <div><label>Redirect / Callback URI</label><input id="oidc-redir" placeholder="http://10.50.10.26:18088/auth/oidc/callback"/></div>
+        <div><label>Scopes</label><input id="oidc-scopes" value="openid profile email"/></div>
+        <div><label>Groups Claim</label><input id="oidc-gclaim" value="groups"/></div>
+        <div><label>Admin Entra Group</label><input id="oidc-admgrp" value="che-admins"/></div>
+      </div>
+      <div style="display:flex;gap:14px;align-items:center;margin-bottom:8px;font-size:12px">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;text-transform:none"><input type="checkbox" id="oidc-enabled" style="width:auto"/> Enable "Sign in with Microsoft Entra ID" on /login</label>
+        <button class="btn btn-primary" onclick="saveOIDC()">Save Entra OIDC Config</button>
+        <button class="btn" onclick="testOIDC()">Test OIDC Discovery &amp; JWKS</button>
+      </div>
+      <div id="oidc-msg" style="font-size:12px;color:#4ade80"></div>
+    </div>
+    <div class="panel">
       <h2>MicroK8s Cluster, Identity, Storage &amp; AI Governance Settings (Admin Only)</h2>
       <div class="form-row">
         <div><label>Entra ID OIDC Issuer URL</label><input id="ds-issuer"/></div>
@@ -396,7 +417,7 @@ async function refreshAll() {
     el.style.display = isAdmin ? '' : 'none';
   });
 
-  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, mcpRes] = await Promise.all([
+  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, oidcCfg, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
@@ -414,11 +435,23 @@ async function refreshAll() {
     isAdmin ? getJSON('/api/lifecycle/v1/deployment-settings', {}) : Promise.resolve({}),
     isAdmin ? getJSON('/admin/users', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/prebuilds', []) : Promise.resolve([]),
+    isAdmin ? getJSON('/admin/oidc', {}) : Promise.resolve({}),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     }).then(r => r.json()).catch(() => ({ result: { tools: [] } }))
   ]);
+
+  if (isAdmin && oidcCfg) {
+    document.getElementById('oidc-enabled').checked = !!oidcCfg.enabled;
+    document.getElementById('oidc-tenant').value = oidcCfg.tenant_id || '';
+    document.getElementById('oidc-issuer').value = oidcCfg.issuer_url || '';
+    document.getElementById('oidc-client').value = oidcCfg.client_id || '';
+    document.getElementById('oidc-redir').value = oidcCfg.redirect_uri || (window.location.origin + '/auth/oidc/callback');
+    document.getElementById('oidc-scopes').value = oidcCfg.scopes || 'openid profile email';
+    document.getElementById('oidc-gclaim').value = oidcCfg.groups_claim || 'groups';
+    document.getElementById('oidc-admgrp').value = oidcCfg.admin_group || 'che-admins';
+  }
 
   if (isAdmin && depSettings && depSettings.entra_issuer_url !== undefined) {
     document.getElementById('ds-issuer').value = depSettings.entra_issuer_url || '';
@@ -604,6 +637,34 @@ async function batchWS(action) {
   if (!names.length) return;
   await fetch('/api/lifecycle/v1/ws/batch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action, names }) });
   await refreshAll();
+}
+async function saveOIDC() {
+  const body = {
+    enabled: document.getElementById('oidc-enabled').checked,
+    tenant_id: document.getElementById('oidc-tenant').value.trim(),
+    issuer_url: document.getElementById('oidc-issuer').value.trim(),
+    client_id: document.getElementById('oidc-client').value.trim(),
+    client_secret: document.getElementById('oidc-secret').value,
+    redirect_uri: document.getElementById('oidc-redir').value.trim(),
+    scopes: document.getElementById('oidc-scopes').value.trim(),
+    groups_claim: document.getElementById('oidc-gclaim').value.trim(),
+    admin_group: document.getElementById('oidc-admgrp').value.trim()
+  };
+  const r = await fetch('/admin/oidc', { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  document.getElementById('oidc-msg').style.color = r.ok ? '#4ade80' : '#f87171';
+  document.getElementById('oidc-msg').textContent = r.ok ? 'Entra ID OIDC saved & hot-reloaded (AES-256-GCM encrypted)!' : await r.text();
+  document.getElementById('oidc-secret').value = '';
+}
+async function testOIDC() {
+  const issuer_url = document.getElementById('oidc-issuer').value.trim();
+  const r = await fetch('/admin/oidc/test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ issuer_url }) });
+  document.getElementById('oidc-msg').style.color = r.ok ? '#4ade80' : '#f87171';
+  if (r.ok) {
+    const d = await r.json();
+    document.getElementById('oidc-msg').textContent = `OIDC Discovery OK! issuer=${d.issuer} (${d.jwks_keys} JWKS key(s) verified)`;
+  } else {
+    document.getElementById('oidc-msg').textContent = 'Discovery failed: ' + await r.text();
+  }
 }
 async function saveDeploymentSettings() {
   const body = {

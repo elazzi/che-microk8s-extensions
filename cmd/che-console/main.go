@@ -69,6 +69,7 @@ func main() {
 	requireAuth := flag.Bool("require-auth", envOr("CHE_CONSOLE_REQUIRE_AUTH", "true") != "false", "Require OIDC/session authentication for Console UI and APIs")
 	authUsers := flag.String("auth-users", envOr("CHE_CONSOLE_AUTH_USERS", "admin@corp.internal:AdminMicroK8s!2026:che-admins,local-devs,local-copilot;ubuntu@corp.internal:CheMicroK8s!2026:local-devs,local-copilot;guest@corp.internal:Guest!2026:guests"), "Semicolon-separated email:password:group1,group2 entries for standalone login")
 	usersFile := flag.String("users-file", envOr("CHE_CONSOLE_USERS_FILE", ""), "Optional path to persist Admin-managed users.json across restarts")
+	oidcFile := flag.String("oidc-file", envOr("CHE_CONSOLE_OIDC_FILE", ""), "Optional path to persist AES-256-GCM encrypted Entra ID OIDC config (oidc.enc)")
 	adminGroups := flag.String("admin-groups", envOr("CHE_CONSOLE_ADMIN_GROUPS", "che-admins"), "Comma-separated Entra ID groups granted Platform Admin panel access")
 	authSecret := flag.String("auth-secret", os.Getenv("CHE_CONSOLE_AUTH_SECRET"), "HMAC secret for signing HttpOnly session cookies (random if omitted)")
 	oidcIssuer := flag.String("oidc-issuer", os.Getenv("ENTRA_OIDC_ISSUER"), "Optional Azure Entra ID OIDC issuer URL")
@@ -87,12 +88,22 @@ func main() {
 		SigningSecret: []byte(*authSecret),
 		Accounts:      parseAccounts(*authUsers),
 		UsersFile:     *usersFile,
-		AdminGroups:   admList,
-		OIDCIssuer:    *oidcIssuer,
-		OIDCClientID:  *oidcClientID,
+		OIDCFile:      *oidcFile,
+		OIDC: OIDCConfig{
+			Enabled:    *oidcIssuer != "" && *oidcClientID != "",
+			IssuerURL:  *oidcIssuer,
+			ClientID:   *oidcClientID,
+			AdminGroup: "che-admins",
+		},
+		AdminGroups:  admList,
+		OIDCIssuer:   *oidcIssuer,
+		OIDCClientID: *oidcClientID,
 	}
 	if err := authCfg.loadUsersFile(); err != nil {
 		log.Fatalf("load users file: %v", err)
+	}
+	if err := authCfg.loadOIDCFile(); err != nil {
+		log.Fatalf("load oidc file: %v", err)
 	}
 
 	srv := &http.Server{
