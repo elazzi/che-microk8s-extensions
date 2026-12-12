@@ -2,6 +2,8 @@
 
 # Enterprise Administrator Manual — Full-Scale On-Premises Deployment (`300` Users × `50M-LOC`, `v2.0.1`)
 
+> **Printable Executive & Site-Acceptance PDF Bundle:** **[`Eclipse-Che-Enterprise-OnPrem-Admin-Manual-v2.0.1.pdf`](Eclipse-Che-Enterprise-OnPrem-Admin-Manual-v2.0.1.pdf)** *(20-page A4 print-ready runbook bundling all visual infographics, BOM/IPAM/firewall tables, copy-paste commands, and the 12-Point Site Acceptance Sign-Off sheet).*
+
 ![On-Premises Datacenter Topology & Hardware BOM (300 Users x 50M-LOC)](assets/onprem-1-datacenter-bom.jpg)
 
 ![7-Phase Enterprise Administrator Rollout Roadmap & 12-Point Site Acceptance Gate](assets/onprem-2-rollout-roadmap.jpg)
