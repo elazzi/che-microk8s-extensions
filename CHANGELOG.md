@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.0 (2026-12-12)
+
+Enterprise Cloud Console redesign (`cmd/che-console`) — left-sidebar navigation, single-line top bar, and a refined enterprise visual language, plus 7 UI inconsistency fixes:
+
+- **Enterprise Cloud Console Sidebar Redesign:** Admin tabs (Workspaces, Templates, Insights, Audit & Sessions, Quotas & SCIM, Deployment Settings) moved into a clean left sidebar with a single-line top bar; no multi-line nav/button wrapping at 1440x960 or 1024x768.
+- **UI Inconsistency Fixes:**
+  1. **Duplicate Workspace Rows:** heartbeat and managed records for the same workspace are de-duplicated, so rows and the KPI count are accurate.
+  2. **Duplicate OIDC Forms:** a single Entra ID OIDC configuration form in Deployment Settings (all `#oidc-*` element IDs preserved).
+  3. **Appearance Banner Not Pre-Populated:** the Appearance card loads the saved announcement banner and populates `#app-banner` on load.
+  4. **White-Label Login:** `/login` shows the configured Appearance org title (fallback "Eclipse Che Enterprise"), a polished card with an Entra ID SSO button, and a clean "or sign in with local credentials" divider.
+  5. **Stale Version Badge:** the hardcoded "MicroK8s v1.0.0" badge is replaced by the dynamic version (`v1.3.0`, exposed via `/healthz` and `/auth/me`).
+  6. **Cramped Controls & Empty States:** `white-space: nowrap; flex-shrink: 0` on Mint Token and all action buttons; aligned inputs/selects/buttons in Service Accounts, Custom Roles, Users, and Prebuilds; muted empty-state rows for SSH Connection Log, Port Shares, Audit Events, Prebuilds, and Service Accounts.
+  7. **Enterprise Visual Elevation:** refined typography hierarchy, subtle borders, card elevation, KPI cards with accent borders, status indicator dots, dark-mode scrollbars, focus rings, and consistent modal/drawer spacing.
+- **Dashboard Parity Panels (`che-dashboard`):** `EnterpriseParityPanels.tsx` (Quotas, Insights, Port Share modal, Build Log drawer) adopts the same design language: card styling, empty states, no-wrap buttons, visibility status badges, and consistent modal/drawer headers.
+- **Helm Chart:** `che-microk8s-extensions` chart `version` / `appVersion` bumped to `1.3.0`.
+
 ## v1.2.0 (2026-12-12)
 
 Full standalone Microsoft Entra ID OIDC Authorization Code flow & Admin SSO UI (`cmd/che-console`):
