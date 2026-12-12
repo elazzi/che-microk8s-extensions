@@ -237,7 +237,7 @@
       <div class="avatar" id="user-avatar">U</div>
       <span id="user-label">Authenticating…</span>
     </div>
-    <a class="btn btn-sm" href="/logout" onclick="try{sessionStorage.removeItem('che_session_token')}catch{}">Sign out</a>
+    <a class="btn btn-sm" href="/logout" onclick="if(window.__cheClearSession)window.__cheClearSession()">Sign out</a>
   </div>
 </header>
 
@@ -651,29 +651,39 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
 </aside>
 
 <script>
-// Support embedded IDE webview tabs (where cross-site HTTP iframe cookies may be partitioned/blocked)
+// Support embedded IDE webview tabs (even sandboxed iframes where both HTTP cookies and sessionStorage are blocked)
 (function() {
+  let memTok = '';
   try {
     const sp = new URLSearchParams(window.location.search);
     const cs = sp.get('_cs');
     if (cs) {
-      sessionStorage.setItem('che_session_token', cs);
+      memTok = cs;
+      try { sessionStorage.setItem('che_session_token', cs); } catch {}
       sp.delete('_cs');
       const qs = sp.toString();
-      history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash);
+      try { history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash); } catch {}
     }
-    const origFetch = window.fetch.bind(window);
-    window.fetch = function(input, init) {
-      const tok = sessionStorage.getItem('che_session_token');
-      if (tok && typeof input === 'string' && input.startsWith('/')) {
-        init = Object.assign({}, init);
-        const hdrs = new Headers(init.headers || {});
-        if (!hdrs.has('X-Che-Session')) hdrs.set('X-Che-Session', tok);
-        init.headers = hdrs;
-      }
-      return origFetch(input, init);
-    };
   } catch {}
+  const readTok = () => {
+    if (memTok) return memTok;
+    try { return sessionStorage.getItem('che_session_token') || ''; } catch { return ''; }
+  };
+  window.__cheClearSession = () => {
+    memTok = '';
+    try { sessionStorage.removeItem('che_session_token'); } catch {}
+  };
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function(input, init) {
+    const tok = readTok();
+    if (tok && typeof input === 'string' && input.startsWith('/')) {
+      init = Object.assign({}, init);
+      const hdrs = new Headers(init.headers || {});
+      if (!hdrs.has('X-Che-Session')) hdrs.set('X-Che-Session', tok);
+      init.headers = hdrs;
+    }
+    return origFetch(input, init);
+  };
 })();
 const VSCODE_WEB = "__VSCODE_WEB_URL__";
 const VSCODE_SSH = "__VSCODE_SSH_URI__";

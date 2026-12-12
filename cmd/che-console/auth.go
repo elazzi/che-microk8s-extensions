@@ -13,6 +13,7 @@ import (
 	"errors"
 	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -453,6 +454,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			passMatch := ok && (subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) == 1 ||
 				subtle.ConstantTimeCompare([]byte(strings.TrimSpace(pass)), []byte(acc.Password)) == 1)
 			if !ok || !acc.Active || !passMatch || a.isUserRevoked(acc.Email) {
+				log.Printf("che-console: login denied input=%q resolved_ok=%v pass_len=%d remote=%s ua=%q", strings.TrimSpace(emailInput), ok, len(pass), r.RemoteAddr, r.UserAgent())
 				if strings.Contains(r.Header.Get("Accept"), "application/json") {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusUnauthorized)
@@ -465,6 +467,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 				return
 			}
 			role := a.roleForGroups(acc.Groups)
+			log.Printf("che-console: login ok email=%q role=%s accept=%q dest=%q remote=%s", acc.Email, role, r.Header.Get("Accept"), r.Header.Get("Sec-Fetch-Dest"), r.RemoteAddr)
 			tok := a.signSession(sessionUser{
 				Email:  acc.Email,
 				Groups: acc.Groups,
