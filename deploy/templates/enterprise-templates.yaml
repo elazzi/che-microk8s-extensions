@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: EPL-2.0
+# Sample Enterprise DevWorkspaceTemplates for Ubuntu MicroK8s + Dell PowerStore CSI + Entra ID Group RBAC
+---
+apiVersion: workspace.devfile.io/v1alpha2
+kind: DevWorkspaceTemplate
+metadata:
+  name: java-21-spring
+  namespace: eclipse-che
+  annotations:
+    rbac.che.eclipse.org/allowed-entra-groups: "local-devs,grp-backend"
+    ai.che.eclipse.org/copilot-policy: "group-required"
+    che.eclipse.org/modules: "che-agent-ssh,vscode-dual-ide,copilot-enterprise-guard,powerstore-csi-home,git-enterprise-clone"
+    che.eclipse.org/presets: "standard-4cpu,large-16cpu"
+spec:
+  components:
+    - name: java-21-tooling
+      container:
+        image: eclipse-temurin:21-jdk
+        memoryRequest: 4Gi
+        memoryLimit: 8Gi
+        cpuRequest: "2"
+        cpuLimit: "4"
+        mountSources: true
+        env:
+          - name: MAVEN_OPTS
+            value: "-Xmx2g"
+---
+apiVersion: workspace.devfile.io/v1alpha2
+kind: DevWorkspaceTemplate
+metadata:
+  name: python-data-ml
+  namespace: eclipse-che
+  annotations:
+    rbac.che.eclipse.org/allowed-entra-groups: "local-devs,grp-data"
+    ai.che.eclipse.org/copilot-policy: "group-required"
+    che.eclipse.org/modules: "che-agent-ssh,vscode-dual-ide,copilot-enterprise-guard,powerstore-csi-home,git-enterprise-clone,dotfiles-sync"
+    che.eclipse.org/presets: "cpu-8core,gpu-l4-prebuild"
+spec:
+  components:
+    - name: python-312-ml
+      container:
+        image: python:3.12-slim
+        memoryRequest: 8Gi
+        memoryLimit: 16Gi
+        cpuRequest: "4"
+        cpuLimit: "8"
+        mountSources: true
+---
+apiVersion: workspace.devfile.io/v1alpha2
+kind: DevWorkspaceTemplate
+metadata:
+  name: golang-microk8s
+  namespace: eclipse-che
+  annotations:
+    rbac.che.eclipse.org/allowed-entra-groups: "local-devs,grp-platform"
+    ai.che.eclipse.org/copilot-policy: "allowed"
+    che.eclipse.org/modules: "che-agent-ssh,vscode-dual-ide,copilot-enterprise-guard,powerstore-csi-home,git-enterprise-clone"
+    che.eclipse.org/presets: "standard-4cpu,build-16cpu"
+spec:
+  components:
+    - name: go-126-tooling
+      container:
+        image: golang:1.26-bookworm
+        memoryRequest: 4Gi
+        memoryLimit: 8Gi
+        cpuRequest: "2"
+        cpuLimit: "4"
+        mountSources: true
+---
+apiVersion: workspace.devfile.io/v1alpha2
+kind: DevWorkspaceTemplate
+metadata:
+  name: node-22-react
+  namespace: eclipse-che
+  annotations:
+    rbac.che.eclipse.org/allowed-entra-groups: "local-devs,grp-frontend"
+    ai.che.eclipse.org/copilot-policy: "group-required"
+    che.eclipse.org/modules: "che-agent-ssh,vscode-dual-ide,copilot-enterprise-guard,powerstore-csi-home,dotfiles-sync"
+    che.eclipse.org/presets: "standard-4cpu,fullstack-8cpu"
+spec:
+  components:
+    - name: node-22-tooling
+      container:
+        image: node:22-bookworm
+        memoryRequest: 4Gi
+        memoryLimit: 8Gi
+        cpuRequest: "2"
+        cpuLimit: "4"
+        mountSources: true
+---
+apiVersion: workspace.devfile.io/v1alpha2
+kind: DevWorkspaceTemplate
+metadata:
+  name: regulated-no-ai
+  namespace: eclipse-che
+  annotations:
+    rbac.che.eclipse.org/allowed-entra-groups: "local-devs,grp-secops"
+    ai.che.eclipse.org/copilot-policy: "denied"
+    che.eclipse.org/modules: "che-agent-ssh,vscode-dual-ide,powerstore-csi-home,git-enterprise-clone"
+    che.eclipse.org/presets: "hardened-4cpu"
+spec:
+  components:
+    - name: hardened-ubuntu
+      container:
+        image: ubuntu:24.04
+        memoryRequest: 4Gi
+        memoryLimit: 8Gi
+        cpuRequest: "2"
+        cpuLimit: "4"
+        mountSources: true

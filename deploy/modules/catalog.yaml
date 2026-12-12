@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: EPL-2.0
+# Clean-room reusable MicroK8s DevWorkspace Modules (parity with Coder Registry Modules)
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: che-module-catalog
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+    che.eclipse.org/catalog: modules
+data:
+  modules.yaml: |
+    modules:
+      - name: che-agent-ssh
+        version: v1.0.0
+        category: connectivity
+        description: Embedded RFC 4251-4254 OpenSSH server (Entra Ed25519 User CA), DAG startup scripts, and /telemetry
+        initContainer:
+          image: ghcr.io/elazzi/che-agent:v1.0.0
+          command: ["cp", "/usr/local/bin/che-agent", "/che-agent/che-agent"]
+        ports:
+          - name: ssh
+            port: 2222
+          - name: telemetry
+            port: 3333
+
+      - name: vscode-dual-ide
+        version: v1.0.0
+        category: ide
+        description: Primary Native Windows VS Code (Remote-SSH via wildcard che.* relay) + Secondary Browser che-code/OpenVSCode
+        annotations:
+          ide.che.eclipse.org/primary: windows-vscode-remote-ssh
+          ide.che.eclipse.org/secondary: browser-che-code
+        ports:
+          - name: vscode-web
+            port: 13100
+
+      - name: copilot-enterprise-guard
+        version: v1.0.0
+        category: ai-governance
+        description: Enforces GitHub Copilot Enterprise-only L7 egress proxy and blocks third-party LLMs and personal github.com
+        env:
+          - name: HTTPS_PROXY
+            value: http://che-copilot-egress-proxy.che-extensions.svc.cluster.local:3128
+          - name: NO_PROXY
+            value: localhost,127.0.0.1,.svc,.cluster.local
+
+      - name: powerstore-csi-home
+        version: v1.0.0
+        category: storage
+        description: Per-workspace Dell PowerStore CSI RWO persistent volume with VolumeSnapshot thin-clone prebuild support
+        storageClassName: powerstore-ext4
+        snapshotClassName: powerstore-snapclass
+        defaultSize: 30Gi
+
+      - name: git-enterprise-clone
+        version: v1.0.0
+        category: vcs
+        description: Configures Git credential helper backed by AES-256-GCM encrypted /v1/extauth/git-credential (*.ghe.com only)
+        startupScript:
+          name: git-enterprise-setup
+          start_blocks_login: true
+          command: |
+            git config --global credential.helper '!f() { curl -fsS "http://che-lifecycle-controller.che-extensions.svc:8090/v1/extauth/git-credential?user=${CHE_WORKSPACE_OWNER_UPN}&host=${GIT_ENTERPRISE_HOST:-corp.ghe.com}"; }; f'
+
+      - name: dotfiles-sync
+        version: v1.0.0
+        category: personalization
+        description: Clones and installs developer dotfiles from corporate GitHub Enterprise before first login
+        startupScript:
+          name: dotfiles-install
+          depends_on: ["git-enterprise-setup"]
+          command: |
+            [ -n "${DOTFILES_REPO:-}" ] && git clone --depth 1 "${DOTFILES_REPO}" ~/.dotfiles && [ -x ~/.dotfiles/install.sh ] && ~/.dotfiles/install.sh || true
