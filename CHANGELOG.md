@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.10.0 (2026-12-12)
+
+Coder-exact zero-config wildcard SSH (`Host che.*`) & authenticated HTTP Upgrade socket relay:
+
+- **Authenticated SSH Socket Relay (`pkg/sshrelay`):**
+  - Clean-room workspace SSH endpoint directory (`POST /v1/ssh-endpoints`, `GET /v1/ssh-endpoints/<ws>`, persisted in `ssh_endpoints.json`) and raw TCP HTTP `101 Switching Protocols` (`Upgrade: che-ssh-relay`) tunnel at `/v1/ssh-relay/<ws>` in `che-lifecycle-controller`.
+- **Zero-Config Wildcard `ProxyCommand` (`cmd/che-ssh-auth`):**
+  - Added `che-ssh-auth config-ssh --wildcard --lifecycle-url <url> [--relay]` writing a single `Host che.*` block with `ProxyCommand che-ssh-auth stdio ... %n` (matching `coder config-ssh` + `coder ssh --stdio`).
+  - Supports both **authenticated relay socket** (`--relay=true`, default — zero direct pod SSH port exposure required) and **dynamic routable IPv4 direct dial** (`--relay=false`).
+
 ## v0.9.0 (2026-12-12)
 
 Full Coder-Enterprise-style Developer Console (`cmd/che-console`):

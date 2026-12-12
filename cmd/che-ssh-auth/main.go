@@ -62,6 +62,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runNotify(args[1:], stdout, stderr)
 	case "insights":
 		return runInsights(args[1:], stdout, stderr)
+	case "stdio":
+		return runStdio(args[1:], os.Stdin, stdout, stderr)
 	case "ssh":
 		return runSSH(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
@@ -211,7 +213,10 @@ func runConfigSSH(args []string, stdout io.Writer) error {
 	fs.SetOutput(io.Discard)
 
 	var (
-		workspace    = fs.String("workspace", "", "DevWorkspace name (used for Host alias che.<workspace>)")
+		workspace    = fs.String("workspace", "", "DevWorkspace name (used for Host alias che.<workspace>, omitted when --wildcard is set)")
+		wildcard     = fs.Bool("wildcard", false, "Write a single Coder-style Host che.* ProxyCommand block for zero-config access to all workspaces")
+		lifecycleURL = fs.String("lifecycle-url", strings.TrimSpace(os.Getenv("CHE_LIFECYCLE_URL")), "che-lifecycle-controller base URL (required with --wildcard)")
+		relayMode    = fs.Bool("relay", true, "With --wildcard, tunnel SSH through authenticated HTTP Upgrade relay (/v1/ssh-relay/<ws>)")
 		host         = fs.String("host", "", "Workspace routable IPv4 address or DNS name")
 		port         = fs.Int("port", 2222, "Workspace che-agent SSH port")
 		user         = fs.String("user", "dev", "SSH username inside the workspace")
@@ -224,10 +229,36 @@ func runConfigSSH(args []string, stdout io.Writer) error {
 		return err
 	}
 
+	resolvedKey, err := expandHomePath(strings.TrimSpace(*keyPath))
+	if err != nil {
+		return err
+	}
+	resolvedCfg, err := expandHomePath(strings.TrimSpace(*sshCfgPath))
+	if err != nil {
+		return err
+	}
+
+	if *wildcard {
+		baseURL := strings.TrimRight(strings.TrimSpace(*lifecycleURL), "/")
+		if baseURL == "" {
+			return errors.New("--lifecycle-url (or CHE_LIFECYCLE_URL) is required with --wildcard")
+		}
+		exePath, err := os.Executable()
+		if err != nil {
+			exePath = "che-ssh-auth"
+		}
+		block := renderWildcardSSHBlock(exePath, baseURL, *relayMode, strings.TrimSpace(*user), resolvedKey, resolvedKey+"-cert.pub", strings.TrimSpace(*strictHostKC))
+		if err := upsertManagedBlock(resolvedCfg, "che.*", block); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Updated %s with wildcard Host che.* (ProxyCommand stdio -> %s, relay=%v)\n", resolvedCfg, baseURL, *relayMode)
+		return nil
+	}
+
 	ws := strings.TrimSpace(*workspace)
 	h := strings.TrimSpace(*host)
 	if ws == "" {
-		return errors.New("--workspace is required")
+		return errors.New("--workspace is required (or pass --wildcard)")
 	}
 	if h == "" {
 		return errors.New("--host is required")
@@ -240,15 +271,6 @@ func runConfigSSH(args []string, stdout io.Writer) error {
 	}
 	if strings.ContainsAny(h, " \t\r\n") {
 		return fmt.Errorf("invalid --host %q: must not contain whitespace", h)
-	}
-
-	resolvedKey, err := expandHomePath(strings.TrimSpace(*keyPath))
-	if err != nil {
-		return err
-	}
-	resolvedCfg, err := expandHomePath(strings.TrimSpace(*sshCfgPath))
-	if err != nil {
-		return err
 	}
 
 	hostAlias := "che." + ws
