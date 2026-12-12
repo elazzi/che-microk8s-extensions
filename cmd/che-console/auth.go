@@ -14,6 +14,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -365,6 +366,34 @@ func (a *authConfig) verifySession(cookieVal string) (sessionUser, bool) {
 	return u, true
 }
 
+func (a *authConfig) resolveAccount(input string) (localAccount, bool) {
+	key := strings.ToLower(strings.TrimSpace(input))
+	if key == "" {
+		return localAccount{}, false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if acc, ok := a.Accounts[key]; ok {
+		return acc, true
+	}
+	// Allow convenient short username (e.g. "admin" -> "admin@corp.internal") when unambiguous.
+	if !strings.Contains(key, "@") {
+		prefix := key + "@"
+		var matched localAccount
+		hits := 0
+		for k, acc := range a.Accounts {
+			if strings.HasPrefix(k, prefix) {
+				matched = acc
+				hits++
+			}
+		}
+		if hits == 1 {
+			return matched, true
+		}
+	}
+	return localAccount{}, false
+}
+
 func (a *authConfig) currentUser(r *http.Request) (sessionUser, bool) {
 	// 1. Trust oauth2-proxy / Entra ID ingress headers when present
 	if email := strings.TrimSpace(r.Header.Get("X-Forwarded-Email")); email != "" {
@@ -376,12 +405,21 @@ func (a *authConfig) currentUser(r *http.Request) (sessionUser, bool) {
 		}
 		return sessionUser{Email: email, Groups: groups, Role: a.roleForGroups(groups), Exp: time.Now().Add(time.Hour).Unix()}, true
 	}
-	// 2. Signed HttpOnly session cookie
-	c, err := r.Cookie(sessionCookieName)
-	if err != nil {
+	// 2. Signed HttpOnly session cookie, or signed X-Che-Session / _cs fallback for embedded IDE webviews where cross-site HTTP cookies are blocked
+	var rawTok string
+	if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		rawTok = strings.TrimSpace(c.Value)
+	} else if h := strings.TrimSpace(r.Header.Get("X-Che-Session")); h != "" {
+		rawTok = h
+	} else if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
+		rawTok = strings.TrimSpace(authz[7:])
+	} else if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.TrimSpace(r.URL.Query().Get("_cs")) != "" {
+		rawTok = strings.TrimSpace(r.URL.Query().Get("_cs"))
+	}
+	if rawTok == "" {
 		return sessionUser{}, false
 	}
-	u, ok := a.verifySession(c.Value)
+	u, ok := a.verifySession(rawTok)
 	if !ok || a.isUserRevoked(u.Email) {
 		return sessionUser{}, false
 	}
@@ -406,23 +444,31 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 	})
 
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
 		if r.Method == http.MethodPost {
 			_ = r.ParseForm()
-			email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
+			emailInput := r.FormValue("email")
 			pass := r.FormValue("password")
-			a.mu.RLock()
-			acc, ok := a.Accounts[email]
-			a.mu.RUnlock()
-			if !ok || !acc.Active || subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) != 1 {
+			acc, ok := a.resolveAccount(emailInput)
+			passMatch := ok && (subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) == 1 ||
+				subtle.ConstantTimeCompare([]byte(strings.TrimSpace(pass)), []byte(acc.Password)) == 1)
+			if !ok || !acc.Active || !passMatch || a.isUserRevoked(acc.Email) {
+				if strings.Contains(r.Header.Get("Accept"), "application/json") {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "Invalid or disabled corporate credentials. Please try again."})
+					return
+				}
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = io.WriteString(w, a.renderLoginPage("Invalid or disabled corporate credentials. Please try again."))
 				return
 			}
+			role := a.roleForGroups(acc.Groups)
 			tok := a.signSession(sessionUser{
 				Email:  acc.Email,
 				Groups: acc.Groups,
-				Role:   a.roleForGroups(acc.Groups),
+				Role:   role,
 				Exp:    time.Now().Add(8 * time.Hour).Unix(),
 			})
 			http.SetCookie(w, &http.Cookie{
@@ -434,7 +480,21 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 				SameSite: http.SameSiteLaxMode,
 				MaxAge:   8 * 3600,
 			})
-			http.Redirect(w, r, "/", http.StatusSeeOther)
+			if strings.Contains(r.Header.Get("Accept"), "application/json") {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"status":        "ok",
+					"email":         acc.Email,
+					"role":          role,
+					"session_token": tok,
+				})
+				return
+			}
+			target := "/"
+			if strings.EqualFold(r.Header.Get("Sec-Fetch-Dest"), "iframe") || strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+				target = "/?_cs=" + url.QueryEscape(tok)
+			}
+			http.Redirect(w, r, target, http.StatusSeeOther)
 			return
 		}
 		if r.URL.Query().Get("provider") == "entra" {
@@ -642,16 +702,54 @@ const loginPageHTML = `<!doctype html>
       <p class="lead">Sign in to access your workspaces, templates and GitHub Copilot Enterprise.</p>
       __LOGIN_BANNER__
       __LOGIN_ERROR__
+      <div id="js-err" class="err" role="alert" style="display:none"></div>
       __ENTRA_SSO_BUTTON__
-      <form method="POST" action="/login">
-        <label for="email">Corporate email (UPN)</label>
-        <input id="email" name="email" type="email" required autofocus autocomplete="username" placeholder="ubuntu@corp.internal"/>
+      <form id="login-form" method="POST" action="/login">
+        <label for="email">Corporate email (UPN) or username</label>
+        <input id="email" name="email" type="text" required autofocus autocomplete="username" placeholder="admin@corp.internal"/>
         <label for="password">Password</label>
         <input id="password" name="password" type="password" required autocomplete="current-password" placeholder="••••••••••••"/>
-        <button type="submit">Sign in</button>
+        <button id="login-btn" type="submit">Sign in</button>
       </form>
     </div>
     <div class="foot"><span>Secured by Entra ID OIDC &amp; signed HttpOnly sessions</span><span class="ver">__CONSOLE_VERSION__</span></div>
   </div>
+  <script>
+  document.getElementById('login-form').addEventListener('submit', async function(ev) {
+    ev.preventDefault();
+    const errEl = document.getElementById('js-err');
+    const btn = document.getElementById('login-btn');
+    errEl.style.display = 'none';
+    btn.disabled = true; btn.textContent = 'Signing in…';
+    try {
+      const body = new URLSearchParams({
+        email: document.getElementById('email').value,
+        password: document.getElementById('password').value
+      });
+      const res = await fetch('/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+        body,
+        credentials: 'include'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.session_token) {
+        errEl.textContent = data.error || 'Invalid or disabled corporate credentials. Please try again.';
+        errEl.style.display = 'block';
+        btn.disabled = false; btn.textContent = 'Sign in';
+        return;
+      }
+      try { sessionStorage.setItem('che_session_token', data.session_token); } catch {}
+      const chk = await fetch('/auth/me', { credentials: 'include' }).catch(() => ({ ok: false }));
+      if (chk && chk.ok) {
+        window.location.replace('/');
+      } else {
+        window.location.replace('/?_cs=' + encodeURIComponent(data.session_token));
+      }
+    } catch (e) {
+      this.submit();
+    }
+  });
+  </script>
 </body>
 </html>`

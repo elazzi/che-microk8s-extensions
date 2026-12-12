@@ -32,6 +32,14 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 
 	if u, err := url.Parse(strings.TrimRight(lifecycleURL, "/")); err == nil && u.Host != "" {
 		lp := httputil.NewSingleHostReverseProxy(u)
+		origDirector := lp.Director
+		scimTok := strings.TrimSpace(os.Getenv("SCIM_BEARER_TOKEN"))
+		lp.Director = func(req *http.Request) {
+			origDirector(req)
+			if scimTok != "" && strings.HasPrefix(req.URL.Path, "/scim/v2/") && req.Header.Get("Authorization") == "" {
+				req.Header.Set("Authorization", "Bearer "+scimTok)
+			}
+		}
 		mux.Handle("/api/lifecycle/", http.StripPrefix("/api/lifecycle", lp))
 	}
 	if u, err := url.Parse(strings.TrimRight(agentURL, "/")); err == nil && u.Host != "" {
