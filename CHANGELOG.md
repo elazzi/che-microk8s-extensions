@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.0 (2026-12-12)
+
+Full standalone Microsoft Entra ID OIDC Authorization Code flow & Admin SSO UI (`cmd/che-console`):
+
+- **Complete OIDC SSO Implementation (`cmd/che-console/oidc.go`):**
+  - Hot-reloadable Admin UI & API (`/admin/oidc`, persisted AES-256-GCM encrypted in `oidc.enc` via `--oidc-file`), live `.well-known/openid-configuration` + JWKS tester (`POST /admin/oidc/test`), `"Sign in with Microsoft Entra ID"` button on `/login`, CSRF `state`-protected `/auth/oidc/login` → `/auth/oidc/callback`, RS256 `id_token` JWKS verification (`pkg/sshca.OIDCVerifier`), and automatic Entra group → `admin`/`user` role mapping.
+  - Verified end-to-end in `cmd/che-console/oidc_test.go` against a live RS256 OIDC Identity Provider (including CSRF state rejection).
+
 ## v1.1.0 (2026-12-12)
 
 Full Platform Administration Suite for `che-admins`:

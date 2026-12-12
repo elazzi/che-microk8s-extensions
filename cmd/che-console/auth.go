@@ -13,7 +13,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,6 +43,9 @@ type authConfig struct {
 	SigningSecret []byte
 	Accounts      map[string]localAccount // lowercase email -> account
 	UsersFile     string
+	OIDCFile      string
+	OIDC          OIDCConfig
+	HTTPClient    *http.Client
 	AdminGroups   []string
 	OIDCIssuer    string
 	OIDCClientID  string
@@ -229,6 +231,10 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 	})
 
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		ssoBtn := ""
+		if a.getOIDC().Enabled {
+			ssoBtn = `<a href="/auth/oidc/login" style="display:block;text-align:center;margin-bottom:16px;padding:10px;border-radius:6px;background:#2f2f2f;border:1px solid #3b82f6;color:#fff;text-decoration:none;font-size:14px;font-weight:600">Sign in with Microsoft Entra ID</a>`
+		}
 		if r.Method == http.MethodPost {
 			_ = r.ParseForm()
 			email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
@@ -239,7 +245,9 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			if !ok || !acc.Active || subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) != 1 {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = io.WriteString(w, strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", "Invalid or disabled corporate credentials. Please try again."))
+				page := strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", "Invalid or disabled corporate credentials. Please try again.")
+				page = strings.ReplaceAll(page, "__ENTRA_SSO_BUTTON__", ssoBtn)
+				_, _ = io.WriteString(w, page)
 				return
 			}
 			tok := a.signSession(sessionUser{
@@ -259,19 +267,17 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		// Optional redirect to Azure Entra ID OIDC authorize endpoint if configured
-		if r.URL.Query().Get("provider") == "entra" && a.OIDCIssuer != "" && a.OIDCClientID != "" {
-			q := url.Values{}
-			q.Set("client_id", a.OIDCClientID)
-			q.Set("response_type", "code")
-			q.Set("scope", "openid profile email")
-			q.Set("redirect_uri", a.RedirectURL)
-			http.Redirect(w, r, strings.TrimRight(a.OIDCIssuer, "/")+"/oauth2/v2.0/authorize?"+q.Encode(), http.StatusFound)
+		if r.URL.Query().Get("provider") == "entra" {
+			http.Redirect(w, r, "/auth/oidc/login", http.StatusFound)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", ""))
+		page := strings.ReplaceAll(loginPageHTML, "__LOGIN_ERROR__", "")
+		page = strings.ReplaceAll(page, "__ENTRA_SSO_BUTTON__", ssoBtn)
+		_, _ = io.WriteString(w, page)
 	})
+
+	a.registerOIDCRoutes(mux)
 
 	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{
@@ -422,6 +428,7 @@ const loginPageHTML = `<!doctype html>
     <h1>Eclipse Che Enterprise</h1>
     <p>Sign in with your corporate Entra ID credentials to access workspaces, templates, and Copilot Enterprise MCP.</p>
     <div class="err">__LOGIN_ERROR__</div>
+    __ENTRA_SSO_BUTTON__
     <form method="POST" action="/login">
       <label>Corporate Email (UPN)</label>
       <input name="email" type="email" required autofocus placeholder="ubuntu@corp.internal"/>
