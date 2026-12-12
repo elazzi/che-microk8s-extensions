@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.13.0 (2026-12-12)
+
+Strict Admin Panel vs. User Panel RBAC separation (`cmd/che-console`):
+
+- **Server-Side Admin RBAC Enforcement (`cmd/che-console/auth.go`):**
+  - Maps Entra ID `--admin-groups` (default `che-admins`) to `role: "admin"` and all other users to `role: "user"`.
+  - Rejects non-admin API calls with `HTTP 403 Forbidden` on `/v1/audit`, `/v1/quotas`, `/v1/notifications/*`, `/v1/insights/*`, `/scim/v2/*`, and mutating `/v1/templates/*` & `/v1/prebuilds` endpoints.
+- **Role-Scoped UI (`cmd/che-console/ui/index.html`):**
+  - **Admin Panel (`ADMIN PANEL` badge):** full access to all users' workspaces, template publishing/promotion, FinOps Insights, SIEM Audit Logs, Entra Quotas, Notifications, and SCIM 2.0 Directory.
+  - **User Panel (`USER PANEL` badge):** hides all Admin tabs & template publish forms, scopes Workspaces strictly to the logged-in user's own workspaces, and filters Templates strictly to the user's authorized Entra ID groups.
+
 ## v0.12.0 (2026-12-12)
 
 Full end-to-end Workspace Creation, Start, Stop, and Delete lifecycle (`pkg/workspaces` + `che-console` UI):

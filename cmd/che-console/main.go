@@ -67,17 +67,25 @@ func main() {
 	vscodeWebURL := flag.String("vscode-web-url", envOr("CHE_VSCODE_WEB_URL", "http://127.0.0.1:13100/?folder=/home/user/Projects/elazzi-che/local-deploy/storage/workspaces/local-dev/projects"), "Browser VS Code Web URL")
 	vscodeSSHURI := flag.String("vscode-ssh-uri", envOr("CHE_VSCODE_SSH_URI", "vscode://vscode-remote/ssh-remote+che.local-dev/home/user/Projects/elazzi-che/local-deploy/storage/workspaces/local-dev/projects"), "Native Windows VS Code Remote-SSH URI")
 	requireAuth := flag.Bool("require-auth", envOr("CHE_CONSOLE_REQUIRE_AUTH", "true") != "false", "Require OIDC/session authentication for Console UI and APIs")
-	authUsers := flag.String("auth-users", envOr("CHE_CONSOLE_AUTH_USERS", "ubuntu@corp.internal:CheMicroK8s!2026:local-devs,local-copilot;guest@corp.internal:Guest!2026:guests"), "Semicolon-separated email:password:group1,group2 entries for standalone login")
+	authUsers := flag.String("auth-users", envOr("CHE_CONSOLE_AUTH_USERS", "admin@corp.internal:AdminMicroK8s!2026:che-admins,local-devs,local-copilot;ubuntu@corp.internal:CheMicroK8s!2026:local-devs,local-copilot;guest@corp.internal:Guest!2026:guests"), "Semicolon-separated email:password:group1,group2 entries for standalone login")
+	adminGroups := flag.String("admin-groups", envOr("CHE_CONSOLE_ADMIN_GROUPS", "che-admins"), "Comma-separated Entra ID groups granted Platform Admin panel access")
 	authSecret := flag.String("auth-secret", os.Getenv("CHE_CONSOLE_AUTH_SECRET"), "HMAC secret for signing HttpOnly session cookies (random if omitted)")
 	oidcIssuer := flag.String("oidc-issuer", os.Getenv("ENTRA_OIDC_ISSUER"), "Optional Azure Entra ID OIDC issuer URL")
 	oidcClientID := flag.String("oidc-client-id", os.Getenv("ENTRA_CLIENT_ID"), "Optional Azure Entra ID OIDC client ID")
 	flag.Parse()
 
 	baseHandler := newConsoleHandler(*lifecycleURL, *agentURL, *vscodeWebURL, *vscodeSSHURI)
+	var admList []string
+	for _, g := range strings.Split(*adminGroups, ",") {
+		if t := strings.TrimSpace(g); t != "" {
+			admList = append(admList, t)
+		}
+	}
 	authCfg := &authConfig{
 		Enabled:       *requireAuth,
 		SigningSecret: []byte(*authSecret),
 		Accounts:      parseAccounts(*authUsers),
+		AdminGroups:   admList,
 		OIDCIssuer:    *oidcIssuer,
 		OIDCClientID:  *oidcClientID,
 	}

@@ -26,7 +26,8 @@ func TestConsoleHandler_AuthGateLoginAndProxiedAPI(t *testing.T) {
 	auth := &authConfig{
 		Enabled:       true,
 		SigningSecret: []byte("test-secret-key"),
-		Accounts:      parseAccounts("alice@corp.internal:Pass123!:local-devs"),
+		AdminGroups:   []string{"che-admins"},
+		Accounts:      parseAccounts("admin@corp.internal:Admin123!:che-admins,local-devs;dev@corp.internal:Dev123!:local-devs"),
 	}
 	srv := httptest.NewServer(auth.wrap(base))
 	defer srv.Close()
@@ -46,23 +47,35 @@ func TestConsoleHandler_AuthGateLoginAndProxiedAPI(t *testing.T) {
 	}
 	_ = redirResp.Body.Close()
 
-	// 3. POST /login -> sets signed HttpOnly cookie, then GET / and API succeed
-	form := url.Values{"email": {"alice@corp.internal"}, "password": {"Pass123!"}}
-	loginResp, err := noRedir.PostForm(srv.URL+"/login", form)
-	if err != nil || loginResp.StatusCode != http.StatusSeeOther {
-		t.Fatalf("login failed: status=%v err=%v", loginResp, err)
+	// 3. Standard Developer login -> 403 Forbidden on admin API (/v1/quotas)
+	devLogin, err := noRedir.PostForm(srv.URL+"/login", url.Values{"email": {"dev@corp.internal"}, "password": {"Dev123!"}})
+	if err != nil || devLogin.StatusCode != http.StatusSeeOther || len(devLogin.Cookies()) == 0 {
+		t.Fatalf("dev login failed: status=%v err=%v", devLogin, err)
 	}
-	cookies := loginResp.Cookies()
-	_ = loginResp.Body.Close()
-	if len(cookies) == 0 {
-		t.Fatal("expected signed session cookie from /login")
-	}
+	devCookie := devLogin.Cookies()[0]
+	_ = devLogin.Body.Close()
 
-	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/lifecycle/v1/quotas", nil)
-	req.AddCookie(cookies[0])
-	apiResp, err := http.DefaultClient.Do(req)
+	devReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/lifecycle/v1/quotas", nil)
+	devReq.AddCookie(devCookie)
+	devResp, err := http.DefaultClient.Do(devReq)
+	if err != nil || devResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for standard dev on admin API, got status=%v err=%v", devResp, err)
+	}
+	_ = devResp.Body.Close()
+
+	// 4. Platform Admin login -> 200 OK on admin API (/v1/quotas)
+	admLogin, err := noRedir.PostForm(srv.URL+"/login", url.Values{"email": {"admin@corp.internal"}, "password": {"Admin123!"}})
+	if err != nil || admLogin.StatusCode != http.StatusSeeOther || len(admLogin.Cookies()) == 0 {
+		t.Fatalf("admin login failed: status=%v err=%v", admLogin, err)
+	}
+	admCookie := admLogin.Cookies()[0]
+	_ = admLogin.Body.Close()
+
+	admReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/lifecycle/v1/quotas", nil)
+	admReq.AddCookie(admCookie)
+	apiResp, err := http.DefaultClient.Do(admReq)
 	if err != nil || apiResp.StatusCode != http.StatusOK {
-		t.Fatalf("authenticated API failed: status=%v err=%v", apiResp, err)
+		t.Fatalf("admin API failed: status=%v err=%v", apiResp, err)
 	}
 	apiBody, _ := io.ReadAll(apiResp.Body)
 	_ = apiResp.Body.Close()
