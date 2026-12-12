@@ -744,11 +744,25 @@ const loginPageHTML = `<!doctype html>
       }
       try { sessionStorage.setItem('che_session_token', data.session_token); } catch {}
       const chk = await fetch('/auth/me', { credentials: 'include' }).catch(() => ({ ok: false }));
-      if (chk && chk.ok) {
-        window.location.replace('/');
-      } else {
-        window.location.replace('/?_cs=' + encodeURIComponent(data.session_token));
-      }
+      const target = (chk && chk.ok) ? '/#/workspaces' : ('/?_cs=' + encodeURIComponent(data.session_token) + '#/workspaces');
+      try { window.location.assign(target); } catch {}
+      setTimeout(async function() {
+        if (window.location.pathname.indexOf('/login') === 0) {
+          try {
+            const htmlRes = await fetch('/', {
+              headers: { 'X-Che-Session': data.session_token },
+              credentials: 'include'
+            });
+            if (htmlRes.ok) {
+              const html = await htmlRes.text();
+              try { history.replaceState(null, '', target); } catch {}
+              document.open();
+              document.write(html);
+              document.close();
+            }
+          } catch {}
+        }
+      }, 250);
     } catch (e) {
       this.submit();
     }
