@@ -2,7 +2,16 @@
 
 # Enterprise Administrator Manual — Full-Scale On-Premises Deployment (`300` Users × `50M-LOC`, `v2.0.1`)
 
+![On-Premises Datacenter Topology & Hardware BOM (300 Users x 50M-LOC)](assets/onprem-1-datacenter-bom.jpg)
+
+![7-Phase Enterprise Administrator Rollout Roadmap & 12-Point Site Acceptance Gate](assets/onprem-2-rollout-roadmap.jpg)
+
+<details>
+<summary><strong>Vector VLAN & Port Blueprint (SVG)</strong></summary>
+
 ![On-Premises Full-Scale Datacenter Topology (300 Developers x 50M-LOC)](assets/onprem-fullscale-300-datacenter.svg)
+
+</details>
 
 **Target Audience:** Enterprise Infrastructure, Storage (SAN), Network (BGP/Firewall), Identity (Entra ID / SAML / PKI), and Kubernetes Platform Administrators.  
 **Target Scale:** **300 named developers (`~180–210` concurrent active workspaces)** working on **50-million-line-of-code (`50M-LOC`) monorepos** on an on-premises bare-metal Ubuntu 24.04 + MicroK8s ecosystem with zero single points of failure (`v2.0.1`, 100% clean-room `EPL-2.0`).
@@ -25,6 +34,8 @@ Sizing assumes **300 named developers**, **65–70% peak concurrency (`~200` act
 ---
 
 ## 2. Network Subnets, DNS Records & Firewall Port Matrix
+
+![Zero-Trust Network, Firewall Matrix, Loopback Control-Plane & 4-Layer AI Governance](assets/onprem-3-zerotrust-security.jpg)
 
 ### 2.1 Reference IPAM & Required Corporate DNS Records
 
@@ -256,6 +267,8 @@ sudo microk8s kubectl apply -f rendered/networking/coredns-workspace-zone.yaml
 ---
 
 ## 8. Phase 4 — Integrate Physical Dell PowerStore CSM CSI & Snapshot Pool
+
+![50M-LOC Monorepo Storage, PowerStore Thin-Clone Prebuild Pool (MaxClones: 32) & Unique Kernel UID Isolation](assets/onprem-4-50mloc-storage.jpg)
 
 **Critical MicroK8s Kubelet Path:** Always pass `deploy/storage/powerstore-csi-microk8s-values.yaml`, which sets `kubeletConfigDir: /var/snap/microk8s/common/var/lib/kubelet` on both CSI controller and node DaemonSets.
 

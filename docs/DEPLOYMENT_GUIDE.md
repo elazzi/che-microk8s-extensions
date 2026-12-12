@@ -1,8 +1,10 @@
 <!-- SPDX-License-Identifier: EPL-2.0 -->
 
-# Deployment Catalog & Step-by-Step Guide (`v2.0.0`)
+# Deployment Catalog & Step-by-Step Guide (`v2.0.1`)
 
-This guide documents **everything that can be deployed** from `elazzi/che-microk8s-extensions` (`v2.0.0`) and **how to deploy it** across all four supported topologies—from a 30-second laptop sandbox without Kubernetes up to a 300-developer × 50-million-LOC high-availability enterprise cluster.
+This guide documents **everything that can be deployed** from `elazzi/che-microk8s-extensions` (`v2.0.1`) and **how to deploy it** across all four supported topologies—from a 30-second laptop sandbox without Kubernetes up to a 300-developer × 50-million-LOC high-availability enterprise cluster.
+
+> **Deploying Full-Scale On-Premises (`300` Users × `50M-LOC`)?** Follow the dedicated **[On-Premises Enterprise Administrator Deployment Manual (`ONPREM_ENTERPRISE_ADMIN_GUIDE.md`)](ONPREM_ENTERPRISE_ADMIN_GUIDE.md)** for the bare-metal hardware BOM, firewall matrix, external NVMe `etcd` quorum, Calico eBGP, Dell PowerStore CSI thin-clones, and 12-point Site Acceptance Test (SAT).
 
 ---
 
@@ -15,6 +17,16 @@ This guide documents **everything that can be deployed** from `elazzi/che-microk
 ### 2. How to Deploy — 4 Supported Topologies & 5-Step Rollout Pipeline
 
 ![How to Deploy — 4 Supported Deployment Topologies](assets/deployment-topologies-v200.svg)
+
+### 3. On-Premises Full-Scale Datacenter Topology, Rollout Roadmap, Zero-Trust Firewall & `50M-LOC` Storage (`v2.0.1`)
+
+![On-Premises Datacenter Topology & Hardware BOM](assets/onprem-1-datacenter-bom.jpg)
+
+![7-Phase Enterprise Administrator Rollout Roadmap & 12-Point SAT Gate](assets/onprem-2-rollout-roadmap.jpg)
+
+![Zero-Trust Network, Firewall Matrix & 4-Layer AI Governance](assets/onprem-3-zerotrust-security.jpg)
+
+![50M-LOC Monorepo Storage, Thin-Clone Prebuild Pool & Unique Kernel UID Isolation](assets/onprem-4-50mloc-storage.jpg)
 
 ---
 
