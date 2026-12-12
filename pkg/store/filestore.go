@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: EPL-2.0
+
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+type versionedEnvelope struct {
+	Revision  uint64          `json:"revision"`
+	UpdatedAt time.Time       `json:"updated_at"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+type leaseRecord struct {
+	HolderID  string    `json:"holder_id"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// FileStore implements Store using atomic local filesystem renames and in-memory/file locks.
+type FileStore struct {
+	mu     sync.RWMutex
+	dir    string
+	mem    map[string]versionedEnvelope
+	leases map[string]leaseRecord
+}
+
+// NewFileStore constructs a FileStore rooted at stateDir (or purely in-memory if stateDir is empty).
+func NewFileStore(stateDir string) (*FileStore, error) {
+	clean := strings.TrimSpace(stateDir)
+	if clean != "" {
+		if err := os.MkdirAll(filepath.Join(clean, "kv"), 0o750); err != nil {
+			return nil, fmt.Errorf("init filestore dir %q: %w", clean, err)
+		}
+	}
+	return &FileStore{
+		dir:    clean,
+		mem:    make(map[string]versionedEnvelope),
+		leases: make(map[string]leaseRecord),
+	}, nil
+}
+
+func (f *FileStore) Mode() string { return "file" }
+
+func (f *FileStore) kvPath(key string) string {
+	safe := strings.ReplaceAll(strings.TrimSpace(key), "/", "_")
+	return filepath.Join(f.dir, "kv", safe+".json")
+}
+
+func (f *FileStore) LoadVersionedJSON(key string, dst any) (uint64, bool, error) {
+	f.mu.RLock()
+	env, ok := f.mem[key]
+	f.mu.RUnlock()
+
+	if !ok && f.dir != "" {
+		raw, err := os.ReadFile(f.kvPath(key))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return 0, false, err
+		}
+		f.mu.Lock()
+		f.mem[key] = env
+		f.mu.Unlock()
+		ok = true
+	}
+	if !ok {
+		return 0, false, nil
+	}
+	if dst != nil {
+		if err := json.Unmarshal(env.Payload, dst); err != nil {
+			return 0, false, err
+		}
+	}
+	return env.Revision, true, nil
+}
+
+func (f *FileStore) LoadJSON(key string, dst any) (bool, error) {
+	_, ok, err := f.LoadVersionedJSON(key, dst)
+	return ok, err
+}
+
+func (f *FileStore) SaveJSON(key string, val any) error {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur := f.mem[key]
+	next := versionedEnvelope{
+		Revision:  cur.Revision + 1,
+		UpdatedAt: time.Now().UTC(),
+		Payload:   raw,
+	}
+	f.mem[key] = next
+	return f.writeDiskLocked(key, next)
+}
+
+func (f *FileStore) CompareAndSwapJSON(key string, expectedRev uint64, val any) (uint64, error) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.mem[key]
+	if !ok && f.dir != "" {
+		if diskRaw, err := os.ReadFile(f.kvPath(key)); err == nil {
+			_ = json.Unmarshal(diskRaw, &cur)
+		}
+	}
+	if cur.Revision != expectedRev {
+		return cur.Revision, ErrConflict
+	}
+	next := versionedEnvelope{
+		Revision:  expectedRev + 1,
+		UpdatedAt: time.Now().UTC(),
+		Payload:   raw,
+	}
+	f.mem[key] = next
+	if err := f.writeDiskLocked(key, next); err != nil {
+		return cur.Revision, err
+	}
+	return next.Revision, nil
+}
+
+func (f *FileStore) writeDiskLocked(key string, env versionedEnvelope) error {
+	if f.dir == "" {
+		return nil
+	}
+	out, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return err
+	}
+	p := f.kvPath(key)
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o640); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+func (f *FileStore) TryAcquireLease(_ context.Context, leaseName, holderID string, ttl time.Duration) (bool, error) {
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+	now := time.Now().UTC()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.leases[leaseName]
+	if ok && rec.HolderID != holderID && now.Before(rec.ExpiresAt) {
+		return false, nil
+	}
+	f.leases[leaseName] = leaseRecord{
+		HolderID:  holderID,
+		ExpiresAt: now.Add(ttl),
+	}
+	return true, nil
+}
+
+func (f *FileStore) AppendAudit(_, _, _, _, _ string, _ []byte) error {
+	// File-backed audit JSONL is already appended directly by pkg/audit.Logger.
+	return nil
+}
+
+func (f *FileStore) Close() error { return nil }

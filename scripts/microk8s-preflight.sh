@@ -16,7 +16,26 @@ ok()   { echo "[PASS] $*"; PASS=$((PASS + 1)); }
 warn() { echo "[WARN] $*"; WARN=$((WARN + 1)); }
 fail() { echo "[FAIL] $*"; FAIL=$((FAIL + 1)); }
 
-echo "=== Ubuntu MicroK8s Eclipse Che Pre-Flight Doctor ==="
+SCALE_300=false
+if [ "${1:-}" = "--scale-300" ]; then
+  SCALE_300=true
+fi
+
+echo "=== Ubuntu MicroK8s Eclipse Che Pre-Flight Doctor (scale-300=${SCALE_300}) ==="
+
+if [ "${SCALE_300}" = "true" ]; then
+  WATCHES=$(sysctl -n fs.inotify.max_user_watches 2>/dev/null || echo 0)
+  if [ "${WATCHES}" -ge 1048576 ]; then
+    ok "50M-LOC kernel fs.inotify.max_user_watches=${WATCHES} (>= 1,048,576)"
+  else
+    warn "fs.inotify.max_user_watches=${WATCHES} (< 1,048,576; apply deploy/microk8s/99-che-50mloc-sysctl.yaml)"
+  fi
+  if [ -f "${APISERVER_ARGS}" ] && grep -q -- "--etcd-servers=" "${APISERVER_ARGS}"; then
+    ok "External 3-node etcd configured in ${APISERVER_ARGS} (dqlite bypassed for 300-user scale)"
+  else
+    warn "External --etcd-servers not detected in ${APISERVER_ARGS} (see deploy/microk8s/external-etcd-ha.md for 300-user clusters)"
+  fi
+fi
 
 if command -v microk8s >/dev/null 2>&1; then
   ok "microk8s binary installed"

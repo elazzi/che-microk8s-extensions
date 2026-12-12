@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: EPL-2.0
+
+// Package store provides a dual-backend persistence and HA coordination boundary
+// supporting zero-setup atomic file storage (--database-mode file) for local/lab
+// deployments and multi-replica PostgreSQL HA storage (--database-mode postgres)
+// with optimistic CompareAndSwap revisions, distributed TTL leader leases, and
+// non-blocking SSE delta fan-out for 300+ concurrent developer browser sessions.
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// ErrConflict is returned by CompareAndSwapJSON when expectedRev does not match the current record revision.
+var ErrConflict = errors.New("store: optimistic concurrency revision conflict")
+
+// Store defines the HA control-plane persistence and leader-lease contract.
+type Store interface {
+	Mode() string
+	LoadJSON(key string, dst any) (bool, error)
+	SaveJSON(key string, val any) error
+	LoadVersionedJSON(key string, dst any) (rev uint64, found bool, err error)
+	CompareAndSwapJSON(key string, expectedRev uint64, val any) (newRev uint64, err error)
+	TryAcquireLease(ctx context.Context, leaseName, holderID string, ttl time.Duration) (bool, error)
+	AppendAudit(actor, action, workspace, outcome, reason string, rawJSON []byte) error
+	Close() error
+}
+
+// Config configures Open(). When Mode is "postgres", DSN is mandatory and Open
+// fails closed without falling back to local files.
+type Config struct {
+	Mode     string // "file" (default) | "postgres"
+	StateDir string
+	DSN      string
+}
+
+// Open initializes the requested Store implementation, failing closed if PostgreSQL
+// mode is explicitly requested and unreachable.
+func Open(cfg Config) (Store, error) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
+	switch mode {
+	case "", "file":
+		return NewFileStore(cfg.StateDir)
+	case "postgres", "postgresql":
+		if strings.TrimSpace(cfg.DSN) == "" {
+			return nil, fmt.Errorf("database-mode=postgres requires --database-url / CHE_DATABASE_URL (fail-closed)")
+		}
+		return NewPostgresStore(cfg.DSN)
+	default:
+		return nil, fmt.Errorf("unsupported database mode %q (expected file or postgres)", cfg.Mode)
+	}
+}

@@ -80,3 +80,59 @@ func TestPool_AtomicClaimAndPowerStorePVCManifest(t *testing.T) {
 		t.Fatalf("double-claimed snapshot: %v", claimed)
 	}
 }
+
+
+func TestPool_300ConcurrentThinClonesAcrossBoundedLineages(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	pool := NewPool(nil, func() time.Time { return now })
+
+	// Register 10 golden 50M-LOC snapshots, each allowing up to 32 PowerStore thin clones (320 total capacity).
+	for i := 0; i < 10; i++ {
+		if err := pool.Register(GoldenSnapshot{
+			TemplateName:          "monorepo-50mloc",
+			SnapshotName:          "monorepo-golden-" + time.Duration(i).String(),
+			SnapshotContentHandle: "vol-50m/snap-" + time.Duration(i).String(),
+			MaxClones:             32,
+			CreatedAt:             now.Add(time.Duration(i) * time.Minute),
+			ExpiresAt:             now.Add(12 * time.Hour),
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 300)
+	ids := make(chan string, 300)
+	for u := 0; u < 300; u++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := pool.Claim(context.Background(), ClaimRequest{
+				TemplateName:    "monorepo-50mloc",
+				TargetNamespace: "user-che",
+				TargetPVCName:   "ws-pvc",
+				Actor:           "dev@corp.internal",
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			ids <- res.Snapshot.ID
+		}(u)
+	}
+	wg.Wait()
+	close(errs)
+	close(ids)
+
+	for err := range errs {
+		t.Fatalf("unexpected thin-clone claim failure under 300-user load: %v", err)
+	}
+	count := 0
+	for id := range ids {
+		count++
+		pool.ReleaseClone(id)
+	}
+	if count != 300 {
+		t.Fatalf("expected 300 thin-clone claims, got %d", count)
+	}
+}

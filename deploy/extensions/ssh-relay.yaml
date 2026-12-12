@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# Stateless 3-replica horizontally scalable SSH Relay Gateway (`che-ssh-relay`)
+# decoupling 300-user high-bandwidth VS Code Remote-SSH & SFTP streams from
+# che-lifecycle-controller when clients connect off-VPN.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-ssh-relay
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-relay
+    app.kubernetes.io/component: ssh-relay
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-ssh-relay
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: che-ssh-relay
+        app.kubernetes.io/component: ssh-relay
+        app.kubernetes.io/part-of: che-microk8s-extensions
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: che-ssh-relay
+          image: ghcr.io/elazzi/che-ssh-relay:v2.0.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CHE_SSH_RELAY_ADDR
+              value: ":8092"
+            - name: CHE_LIFECYCLE_URL
+              value: "http://che-lifecycle-controller.che-extensions.svc:8090"
+          ports:
+            - name: http
+              containerPort: 8092
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 200m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: che-ssh-relay
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-relay
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-ssh-relay
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-ssh-relay
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-ssh-relay
+    app.kubernetes.io/component: ssh-relay
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: che-ssh-relay
+  ports:
+    - name: http
+      port: 8092
+      targetPort: http
+      protocol: TCP

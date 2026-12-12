@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: EPL-2.0
+#
+# O(1) Cluster-Wide Calico GlobalNetworkPolicy for 300+ User Namespaces (<user>-che):
+# Replaces 300 x 4 per-namespace NetworkPolicy objects (1,200+ rule reconciliations)
+# with 2 cluster-wide label-matched rules enforcing:
+#   1. Zero lateral cross-workspace traffic; SSH (:2222) allowed only from corporate/VPN
+#      CIDRs & che-ssh-relay; Browser IDE (:3100) allowed only from che-console.
+#   2. Outbound AI/LLM internet egress blocked directly; TCP/3128 to che-copilot-egress-proxy
+#      permitted strictly for workspace pods stamped ai.che.eclipse.org/copilot-access="true".
+---
+apiVersion: crd.projectcalico.org/v1
+kind: GlobalNetworkPolicy
+metadata:
+  name: che-workspace-zero-trust-baseline
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  order: 100
+  selector: app == 'che-workspace'
+  types:
+    - Ingress
+    - Egress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        nets:
+          - 10.0.0.0/8
+          - 172.16.0.0/12
+          - 192.168.0.0/16
+      destination:
+        ports:
+          - 2222
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == 'che-extensions'
+      destination:
+        ports:
+          - 2222
+          - 3100
+  egress:
+    - action: Allow
+      protocol: UDP
+      destination:
+        ports:
+          - 53
+    - action: Allow
+      protocol: TCP
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == 'che-extensions'
+        ports:
+          - 8090
+    - action: Allow
+      protocol: TCP
+      destination:
+        nets:
+          - 10.0.0.0/8
+        ports:
+          - 22
+          - 443
+---
+apiVersion: crd.projectcalico.org/v1
+kind: GlobalNetworkPolicy
+metadata:
+  name: che-workspace-copilot-enterprise-egress
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  order: 90
+  selector: app == 'che-workspace' && ai.che.eclipse.org/copilot-access == 'true'
+  types:
+    - Egress
+  egress:
+    - action: Allow
+      protocol: TCP
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == 'che-extensions'
+        selector: app.kubernetes.io/name == 'che-copilot-egress-proxy'
+        ports:
+          - 3128

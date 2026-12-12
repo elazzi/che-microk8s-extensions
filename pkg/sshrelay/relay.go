@@ -71,6 +71,7 @@ type Relay struct {
 	stateFile      string
 	onClose        ConnectionHook
 	validateToken  func(token string) bool
+	dynamicResolve func(workspace string) (Endpoint, bool)
 
 	activeSessions atomic.Int64
 	totalSessions  atomic.Int64
@@ -175,12 +176,29 @@ func (r *Relay) Register(ep Endpoint) error {
 	return nil
 }
 
-// Lookup retrieves the SSH endpoint for workspace.
+// SetDynamicResolver configures an optional stateless endpoint resolver invoked on cache
+// misses (e.g. querying che-lifecycle-controller /v1/ws/<ws> or PostgreSQL across 3+
+// horizontally scaled che-ssh-relay replicas).
+func (r *Relay) SetDynamicResolver(fn func(workspace string) (Endpoint, bool)) {
+	r.mu.Lock()
+	r.dynamicResolve = fn
+	r.mu.Unlock()
+}
+
+// Lookup retrieves the SSH endpoint for workspace (checking local registry first, then dynamic resolver).
 func (r *Relay) Lookup(workspace string) (Endpoint, bool) {
+	key := strings.TrimSpace(workspace)
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	ep, ok := r.endpoints[strings.TrimSpace(workspace)]
-	return ep, ok
+	ep, ok := r.endpoints[key]
+	resolver := r.dynamicResolve
+	r.mu.RUnlock()
+	if ok {
+		return ep, true
+	}
+	if resolver != nil {
+		return resolver(key)
+	}
+	return Endpoint{}, false
 }
 
 // HTTPHandler serves:

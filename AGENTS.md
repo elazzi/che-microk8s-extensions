@@ -9,7 +9,7 @@ Source files, `go.mod`, `Makefile`, and `charts/che-microk8s-extensions/Chart.ya
 ## Golden Rules
 
 1. **Strict Clean-Room `EPL-2.0` License Firewall:** Every source file, script, HTML template, and manifest must remain 100% clean-room `EPL-2.0` (`SPDX-License-Identifier: EPL-2.0`). Never copy, translate, or vendor AGPL code from `coder/coder` or any copyleft-incompatible repository.
-2. **Minimal External Dependency Surface:** Keep `go.mod` limited to `golang.org/x/crypto` and `golang.org/x/sys` plus the Go standard library (`net/http`, `crypto/*`, `encoding/*`). Implement Kubernetes REST calls, SAML 2.0 XMLDSig, OIDC PKCE/JWKS, SCIM 2.0, MCP JSON-RPC 2.0, and Prometheus exposition directly on Go stdlib so air-gapped offline builds (`GOPROXY=off`) always succeed with zero CVE churn.
+2. **Minimal External Dependency Surface:** Keep `go.mod` limited to `golang.org/x/crypto`, `golang.org/x/sys`, and pure-Go `github.com/lib/pq` (PostgreSQL HA driver) plus the Go standard library (`net/http`, `database/sql`, `crypto/*`, `encoding/*`). Implement Kubernetes REST calls, SAML 2.0 XMLDSig, OIDC PKCE/JWKS, SCIM 2.0, MCP JSON-RPC 2.0, and Prometheus exposition directly on Go stdlib so air-gapped offline builds (`GOPROXY=off`) always succeed with zero CVE churn.
 3. **Never Leak Secrets or Credentials:** Never write AWS access keys, Entra client secrets, SCIM bearer tokens, SSH private keys, `.signing.key`, or session cookies into Git, logs, URL query parameters, CLI output, or Markdown docs. Store runtime secrets with `0600` permissions (`oidc.enc`, `saml.enc`, `.signing.key`, `secrets.env`).
 4. **Check Matching `.agents/skills/che-*` Before Modifying Subsystems:**
    - Architecture & adding endpoints/UI: [.agents/skills/che-enterprise-architecture/SKILL.md](.agents/skills/che-enterprise-architecture/SKILL.md)
@@ -25,9 +25,9 @@ Source files, `go.mod`, `Makefile`, and `charts/che-microk8s-extensions/Chart.ya
 | Item | Value (`2026-12-12`) |
 | :--- | :--- |
 | **Remote** | `https://github.com/elazzi/che-microk8s-extensions.git` (`main`) |
-| **Release Baseline** | `v1.6.0` (Chart `1.6.0`, `consoleVersion = "v1.6.0"`) |
-| **Go Binaries (`cmd/`)** | 9 (`che-agent`, `che-console`, `che-copilot-egress-proxy`, `che-lifecycle-controller`, `che-local-oidc`, `che-pod-sync`, `che-policy-webhook`, `che-ssh-auth` + `.exe`, `che-ssh-ca`) |
-| **Go Packages (`pkg/`)** | 25 (`26/26` packages tested under `go test -race` including `cmd/che-console`) |
+| **Release Baseline** | `v2.0.0` (Chart `2.0.0`, `consoleVersion = "v2.0.0"`, 300-User × 50M-LOC Scale Architecture) |
+| **Go Binaries (`cmd/`)** | 10 (`che-agent`, `che-console`, `che-copilot-egress-proxy`, `che-lifecycle-controller`, `che-local-oidc`, `che-pod-sync`, `che-policy-webhook`, `che-ssh-auth` + `.exe`, `che-ssh-ca`, `che-ssh-relay`) |
+| **Go Packages (`pkg/`)** | 27 (`28/28` packages tested under `go test -race` including `cmd/che-console`, `pkg/store`, `pkg/scalebench`) |
 | **Companion Repos (`elazzi/*`)** | `che-dashboard`, `che-operator`, `devworkspace-operator`, `che` |
 
 ---
