@@ -26,7 +26,11 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 	lifecycleURL := fs.String("lifecycle-url", "", "che-lifecycle-controller base URL (or CHE_LIFECYCLE_URL)")
 	relayMode := fs.Bool("relay", true, "Tunnel SSH through authenticated HTTP Upgrade relay (/v1/ssh-relay/<ws>) instead of direct pod TCP")
-	token := fs.String("token", strings.TrimSpace(os.Getenv("ENTRA_ID_TOKEN")), "Optional Entra ID bearer token")
+	defaultTok := strings.TrimSpace(os.Getenv("CHE_SSH_RELAY_TOKEN"))
+	if defaultTok == "" {
+		defaultTok = strings.TrimSpace(os.Getenv("ENTRA_ID_TOKEN"))
+	}
+	token := fs.String("token", defaultTok, "Optional SSH relay / Entra ID / service account bearer token")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

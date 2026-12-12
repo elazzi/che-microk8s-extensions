@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.5.0 (2026-12-12)
+
+Corporate Readiness Pre-GA Hardening Release (closing P0–P2 audit findings):
+
+- **P0-1 — Authenticated Browser IDE Reverse Proxy (`/ide/<workspace>/`)**: `che-console` now gates OpenVSCode Server behind session authentication and workspace-owner / Platform Admin RBAC (`cmd/che-console/ide_proxy.go`), forwarding HTTP + WebSocket traffic to loopback `127.0.0.1:13100` so Browser VS Code never binds unauthenticated on VPC interfaces.
+- **P1-1 — Default-Deny Unlabeled `DevWorkspace` CRs**: `che-policy-webhook` now defaults `--require-catalog-template=true` (`WithRequireCatalogTemplate`) and recognizes `che.microk8s.io/template`, rejecting unlabeled or unknown templates with `403 Forbidden` + SIEM audit events.
+- **P1-2 — OIDC PKCE (`S256`), TLS 1.3, `Secure` Cookies & Immediate SCIM Session Revocation**: added RFC 7636 PKCE (`code_challenge` / `code_verifier`) on OIDC login/callback, TLS 1.3 (`--tls-cert` / `--tls-key`) on `che-console` and `che-lifecycle-controller`, automatic `Secure` cookies over HTTPS, and instant active-session revocation via `GET /v1/scim/revoked` + `POST /admin/revoke-user` whenever SCIM or an admin deactivates an account.
+- **P2-1 — SSH Relay Edge Bearer Token Verification**: added `Relay.SetTokenValidator` (`--relay-token` + active `che_sa_*` Service Account token support and `CHE_SSH_RELAY_TOKEN` in `che-ssh-auth stdio`) rejecting unauthorized HTTP `101 Upgrade: che-ssh-relay` attempts with `401 Unauthorized` prior to TCP dial.
+- **P2-2 — Persistent Build Logs**: added atomic disk persistence (`buildlogs.json`) to `pkg/buildlog` alongside persisted SSH connection logs in `enterprise.json`.
+
 ## v1.4.0 (2026-12-12)
 
 Enterprise capabilities inherited from `elazzi/rsTerminal` and `elazzi/cube0ps`:

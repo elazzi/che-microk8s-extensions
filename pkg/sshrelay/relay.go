@@ -66,15 +66,24 @@ type ConnectionHook func(workspace, ownerUPN, sourceIP string, startedAt time.Ti
 // Relay maintains registered workspace SSH endpoints and upgrades authenticated
 // HTTP connections into bidirectional raw TCP streams to the workspace's che-agent.
 type Relay struct {
-	mu        sync.RWMutex
-	endpoints map[string]Endpoint
-	stateFile string
-	onClose   ConnectionHook
+	mu             sync.RWMutex
+	endpoints      map[string]Endpoint
+	stateFile      string
+	onClose        ConnectionHook
+	validateToken  func(token string) bool
 
 	activeSessions atomic.Int64
 	totalSessions  atomic.Int64
 	totalBytesIn   atomic.Int64
 	totalBytesOut  atomic.Int64
+}
+
+// SetTokenValidator configures an optional bearer-token validator enforced at the
+// HTTP 101 Upgrade edge before dialing any workspace che-agent TCP port (closing P2-1).
+func (r *Relay) SetTokenValidator(fn func(token string) bool) {
+	r.mu.Lock()
+	r.validateToken = fn
+	r.mu.Unlock()
 }
 
 // Stats returns live SSH relay throughput and transport tuning telemetry.
@@ -221,6 +230,20 @@ func (r *Relay) HTTPHandler() http.Handler {
 
 	mux.HandleFunc("/v1/ssh-relay/", func(w http.ResponseWriter, req *http.Request) {
 		ws := strings.TrimPrefix(req.URL.Path, "/v1/ssh-relay/")
+		r.mu.RLock()
+		validator := r.validateToken
+		r.mu.RUnlock()
+		if validator != nil {
+			authHdr := strings.TrimSpace(req.Header.Get("Authorization"))
+			tok := ""
+			if strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+				tok = strings.TrimSpace(authHdr[7:])
+			}
+			if tok == "" || !validator(tok) {
+				http.Error(w, "unauthorized: valid relay bearer token required", http.StatusUnauthorized)
+				return
+			}
+		}
 		ep, ok := r.Lookup(ws)
 		if !ok {
 			http.Error(w, "workspace ssh endpoint not found", http.StatusNotFound)

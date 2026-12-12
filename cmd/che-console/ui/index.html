@@ -780,7 +780,8 @@ function mergeWorkspaces(heartbeats, managed) {
 }
 
 function renderWorkspaceRow(w) {
-  const webOrigin = VSCODE_WEB.split('?')[0];
+  const rawWeb = VSCODE_WEB.split('?')[0];
+  const webOrigin = rawWeb.startsWith('/ide') ? `/ide/${encodeURIComponent(w.name)}/` : rawWeb;
   const running = w.status !== 'stopped';
   const tplLabel = w.template ? `<code>${esc(w.template)}${w.version ? '@' + esc(w.version) : ''}</code>` : '<span>unmanaged</span>';
   const res = w.cpu ? ` · ${esc(w.cpu)} vCPU / ${esc(w.mem)} GiB / ${esc(w.storage)} GiB` : '';

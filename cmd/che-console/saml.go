@@ -313,6 +313,7 @@ func (a *authConfig) registerSAMLRoutes(mux *http.ServeMux) {
 			Value:    tok,
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   isHTTPS(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   8 * 3600,
 		})

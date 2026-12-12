@@ -21,13 +21,22 @@ import (
 // enforcing Entra ID template RBAC, GitHub Copilot Enterprise-only AI controls,
 // anti-spoofing checks, BYO AI key blocking, and typed parameter validation.
 type Engine struct {
-	store       *ConfigStore
-	audit       audit.Recorder
-	stampSecret []byte
+	store                  *ConfigStore
+	audit                  audit.Recorder
+	stampSecret            []byte
+	requireCatalogTemplate bool
 }
 
 // EngineOption customizes Engine construction.
 type EngineOption func(*Engine)
+
+// WithRequireCatalogTemplate enforces default-deny for DevWorkspaces missing a
+// recognized enterprise catalog template annotation/label even if omitted in YAML.
+func WithRequireCatalogTemplate(require bool) EngineOption {
+	return func(e *Engine) {
+		e.requireCatalogTemplate = require
+	}
+}
 
 // WithAuditRecorder attaches a structured audit logger to the policy engine.
 func WithAuditRecorder(rec audit.Recorder) EngineOption {
@@ -121,7 +130,7 @@ func (e *Engine) evaluate(req *AdmissionRequest, mutate bool) *AdmissionResponse
 	templateName := resolveTemplateName(&dw, cfg.TemplateAnnotationKey)
 	rule, hasRule := cfg.Templates[templateName]
 	if templateName == "" || !hasRule {
-		if cfg.RequireCatalogTemplate {
+		if cfg.RequireCatalogTemplate || e.requireCatalogTemplate {
 			reason := fmt.Sprintf("template %q is not registered in the enterprise catalog", templateName)
 			if templateName == "" {
 				reason = fmt.Sprintf("missing required catalog template annotation %q", cfg.TemplateAnnotationKey)
@@ -694,6 +703,12 @@ func resolveTemplateName(dw *DevWorkspace, primaryKey string) string {
 		return v
 	}
 	if v := strings.TrimSpace(dw.Metadata.Labels[AnnotationTemplateName]); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(dw.Metadata.Labels["che.microk8s.io/template"]); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(dw.Metadata.Annotations["che.microk8s.io/template"]); v != "" {
 		return v
 	}
 	return ""
