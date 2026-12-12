@@ -34,3 +34,13 @@ Thumbs.db
 /rendered/
 cluster.env
 *.env.local
+
+# Terraform / OpenTofu state, provider caches, variables, and generated lab credentials
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+*.ovpn
+terraform/**/generated/

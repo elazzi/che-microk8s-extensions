@@ -111,7 +111,7 @@ spec:
     resourceRules:
       - apiGroups: ["", "rbac.authorization.k8s.io", "snapshot.storage.k8s.io"]
         apiVersions: ["v1"]
-        operations: ["CREATE", "UPDATE", "PATCH", "DELETE"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["pods", "persistentvolumeclaims", "resourcequotas", "rolebindings", "volumesnapshots"]
         scope: Namespaced
   validations:

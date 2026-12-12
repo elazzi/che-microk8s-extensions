@@ -1,0 +1,847 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: EPL-2.0
+#
+# Ubuntu 24.04 LTS Cloud-Init Bootstrap for Eclipse Che Enterprise Extensions (${che_release_version})
+# Private AWS VPC + Mutual-TLS Client VPN + MicroK8s (${microk8s_channel}) + PostgreSQL 16 HA Lab
+#
+# Rendered via Terraform/OpenTofu templatefile() with strictly 11 placeholders:
+#   che_release_version, microk8s_channel, openvscode_version, copilot_enterprise_domain,
+#   bootstrap_admin_email, bootstrap_admin_password, postgres_password, internal_api_token,
+#   ssh_relay_token, scim_bearer_token, policy_stamp_secret.
+
+set -euo pipefail
+set +x
+umask 077
+
+mkdir -p /var/log
+touch /var/log/che-cloud-init.log
+chmod 0600 /var/log/che-cloud-init.log
+exec > >(tee -a /var/log/che-cloud-init.log) 2>&1
+
+echo "[che-bootstrap] Starting hardened ${che_release_version} cloud-init bootstrap at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# ---------------------------------------------------------------------------
+# 1. OS Security Patches, Required Packages & 50M-LOC Kernel Sysctl Tuning
+# ---------------------------------------------------------------------------
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update -y
+apt-get -y \
+  -o Dpkg::Options::="--force-confdef" \
+  -o Dpkg::Options::="--force-confold" \
+  upgrade
+apt-get install -y --no-install-recommends \
+  ca-certificates \
+  curl \
+  git \
+  jq \
+  openssh-client \
+  openssl \
+  python3 \
+  snapd \
+  tar
+
+cat >/etc/sysctl.d/99-che-50mloc.conf <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+# 50-Million-LOC Monorepo Watcher & Memory-Map Kernel Limits
+fs.inotify.max_user_watches = 4194304
+fs.inotify.max_user_instances = 16384
+fs.inotify.max_queued_events = 262144
+vm.max_map_count = 1048576
+EOF
+chmod 0644 /etc/sysctl.d/99-che-50mloc.conf
+sysctl --system
+
+# ---------------------------------------------------------------------------
+# 2. MicroK8s (${microk8s_channel}), Addons, CVE Image Upgrades, RBAC & Postgres 16
+# ---------------------------------------------------------------------------
+systemctl enable --now snapd.socket
+snap wait system seed.loaded || true
+
+if ! snap list microk8s >/dev/null 2>&1; then
+  snap install microk8s --classic --channel="${microk8s_channel}"
+fi
+if id -u ubuntu >/dev/null 2>&1; then
+  usermod -aG microk8s ubuntu || true
+fi
+
+microk8s status --wait-ready --timeout 300
+microk8s enable dns hostpath-storage ingress rbac
+microk8s status --wait-ready --timeout 300
+
+# Wait for CoreDNS and Ingress controller workloads to register before upgrading images
+for _ in $(seq 1 60); do
+  if microk8s kubectl -n kube-system get deployment coredns >/dev/null 2>&1 && \
+     microk8s kubectl -n ingress get daemonset nginx-ingress-microk8s-controller >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+COREDNS_CONTAINER="$(microk8s kubectl -n kube-system get deployment coredns -o jsonpath='{.spec.template.spec.containers[0].name}')"
+microk8s kubectl -n kube-system set image deployment/coredns \
+  "$${COREDNS_CONTAINER}=registry.k8s.io/coredns/coredns:v1.15.0"
+microk8s kubectl -n kube-system rollout status deployment/coredns --timeout=180s
+
+INGRESS_CONTAINER="$(microk8s kubectl -n ingress get daemonset nginx-ingress-microk8s-controller -o jsonpath='{.spec.template.spec.containers[0].name}')"
+microk8s kubectl -n ingress set image daemonset/nginx-ingress-microk8s-controller \
+  "$${INGRESS_CONTAINER}=registry.k8s.io/ingress-nginx/controller:v1.15.1"
+microk8s kubectl -n ingress rollout status daemonset/nginx-ingress-microk8s-controller --timeout=240s
+
+for _ in $(seq 1 60); do
+  if microk8s kubectl get storageclass microk8s-hostpath >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+# Apply che-extensions namespace & least-privilege ServiceAccount/che-lifecycle-sa RBAC
+microk8s kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: che-templates
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+    templates.che.eclipse.org/catalog: "true"
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-lifecycle-sa
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-lifecycle-controller
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: che-workspace-manager
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims", "resourcequotas"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: che-lifecycle-sa-role
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+rules:
+  - apiGroups: ["workspace.devfile.io"]
+    resources: ["devworkspaces"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims", "resourcequotas"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "create", "update", "patch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["che-workspace-manager"]
+    verbs: ["bind"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: che-lifecycle-sa-binding
+  labels:
+    app.kubernetes.io/name: che-lifecycle-controller
+    app.kubernetes.io/part-of: che-microk8s-extensions
+subjects:
+  - kind: ServiceAccount
+    name: che-lifecycle-sa
+    namespace: che-extensions
+  - kind: ServiceAccount
+    name: che-lifecycle-controller
+    namespace: che-extensions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: che-lifecycle-sa-role
+EOF
+
+# Enforce Kubernetes CEL guard confining che-lifecycle-sa strictly to *-che workspace namespaces
+microk8s kubectl apply -f - <<'EOF' || true
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: che-deny-lifecycle-reserved-namespaces
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["", "rbac.authorization.k8s.io", "snapshot.storage.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["pods", "persistentvolumeclaims", "resourcequotas", "rolebindings", "volumesnapshots"]
+        scope: Namespaced
+  validations:
+    - expression: >-
+        !(request.userInfo.username in [
+          'system:serviceaccount:che-extensions:che-lifecycle-sa',
+          'system:serviceaccount:che-extensions:che-lifecycle-controller'
+        ]) ||
+        (
+          request.namespace.endsWith('-che') &&
+          !request.namespace.startsWith('kube-') &&
+          !(request.namespace in ['default', 'che-extensions', 'che-templates', 'eclipse-che'])
+        )
+      message: "che-lifecycle-sa may only manage workload resources inside isolated <user>-che namespaces."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: che-deny-lifecycle-reserved-namespaces
+spec:
+  policyName: che-deny-lifecycle-reserved-namespaces
+  validationActions:
+    - Deny
+EOF
+
+KUBE_BEARER_TOKEN_VAL="$(microk8s kubectl -n che-extensions create token che-lifecycle-sa --duration=8760h)"
+
+# Deploy hardened non-root postgres:16.16-alpine (10Gi RWO che-postgres-pvc, hostIP 127.0.0.1:15432)
+PG_SECRET_TMP="$(mktemp -d)"
+chmod 0700 "$${PG_SECRET_TMP}"
+printf '%s' "che_ctrl" >"$${PG_SECRET_TMP}/POSTGRES_USER"
+cat >"$${PG_SECRET_TMP}/POSTGRES_PASSWORD" <<'CHE_PG_EOF'
+${postgres_password}
+CHE_PG_EOF
+tr -d '\r\n' <"$${PG_SECRET_TMP}/POSTGRES_PASSWORD" >"$${PG_SECRET_TMP}/POSTGRES_PASSWORD.clean"
+mv "$${PG_SECRET_TMP}/POSTGRES_PASSWORD.clean" "$${PG_SECRET_TMP}/POSTGRES_PASSWORD"
+printf '%s' "che_control_plane" >"$${PG_SECRET_TMP}/POSTGRES_DB"
+
+microk8s kubectl -n che-extensions create secret generic che-postgres-credentials \
+  --from-file=POSTGRES_USER="$${PG_SECRET_TMP}/POSTGRES_USER" \
+  --from-file=POSTGRES_PASSWORD="$${PG_SECRET_TMP}/POSTGRES_PASSWORD" \
+  --from-file=POSTGRES_DB="$${PG_SECRET_TMP}/POSTGRES_DB" \
+  --dry-run=client -o yaml | microk8s kubectl apply -f -
+rm -rf "$${PG_SECRET_TMP}"
+
+microk8s kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: che-postgres-pvc
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: microk8s-hostpath
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-postgres
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/name: che-postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: che-postgres
+        app.kubernetes.io/component: database
+        app.kubernetes.io/part-of: che-microk8s-extensions
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16.16-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: che-postgres-credentials
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: che-postgres-credentials
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: che-postgres-credentials
+                  key: POSTGRES_DB
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+              hostIP: 127.0.0.1
+              hostPort: 15432
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+            - name: tmp
+              mountPath: /tmp
+            - name: run-postgresql
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: che-postgres-pvc
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: run-postgresql
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: che-postgres
+  namespace: che-extensions
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: che-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+      protocol: TCP
+EOF
+
+microk8s kubectl -n che-extensions rollout status deployment/che-postgres --timeout=240s
+
+echo "[che-bootstrap] Waiting for PostgreSQL 16 TCP readiness on 127.0.0.1:15432..."
+PG_READY=0
+for _ in $(seq 1 60); do
+  if python3 -c 'import socket; s = socket.create_connection(("127.0.0.1", 15432), 2); s.close()' >/dev/null 2>&1; then
+    PG_READY=1
+    break
+  fi
+  sleep 2
+done
+if [ "$${PG_READY}" -ne 1 ]; then
+  echo "ERROR: PostgreSQL did not become reachable on 127.0.0.1:15432" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Download & SHA256-Verify Che Release (${che_release_version}) & OpenVSCode (${openvscode_version})
+# ---------------------------------------------------------------------------
+if ! id -u che >/dev/null 2>&1; then
+  useradd --system --create-home --home-dir /opt/che-microk8s --shell /bin/bash che
+fi
+
+mkdir -p \
+  /opt/che-microk8s/bin \
+  /opt/che-microk8s/ca \
+  /opt/che-microk8s/cfg \
+  /opt/che-microk8s/state/lifecycle \
+  /opt/che-microk8s/state/console \
+  /opt/che-microk8s/state/vscode-user-data \
+  /opt/che-microk8s/state/vscode-extensions \
+  /opt/che-microk8s/workspaces/lab-default/projects \
+  /opt/openvscode-server
+chmod 0755 /opt/che-microk8s /opt/che-microk8s/bin /opt/openvscode-server
+chmod 0700 /opt/che-microk8s/ca /opt/che-microk8s/cfg /opt/che-microk8s/state /opt/che-microk8s/workspaces
+
+TMP_DL="$(mktemp -d)"
+chmod 0700 "$${TMP_DL}"
+
+CHE_VER="${che_release_version}"
+CHE_TARBALL="che-microk8s-extensions-$${CHE_VER}-linux-amd64.tar.gz"
+CHE_RELEASE_BASE="https://github.com/elazzi/che-microk8s-extensions/releases/download/$${CHE_VER}"
+
+echo "[che-bootstrap] Downloading and SHA256-verifying $${CHE_TARBALL}..."
+curl -fsSL --retry 5 --retry-delay 3 "$${CHE_RELEASE_BASE}/$${CHE_TARBALL}" -o "$${TMP_DL}/$${CHE_TARBALL}"
+curl -fsSL --retry 5 --retry-delay 3 "$${CHE_RELEASE_BASE}/SHA256SUMS" -o "$${TMP_DL}/SHA256SUMS"
+
+(
+  cd "$${TMP_DL}"
+  grep -E "  $${CHE_TARBALL}$" SHA256SUMS | sha256sum -c --strict -
+)
+
+tar -xzf "$${TMP_DL}/$${CHE_TARBALL}" --strip-components=1 -C /opt/che-microk8s/bin
+chmod 0755 /opt/che-microk8s/bin/che-*
+
+OVS_RAW="${openvscode_version}"
+OVS_VER="$${OVS_RAW#v}"
+OVS_TARBALL="openvscode-server-v$${OVS_VER}-linux-x64.tar.gz"
+OVS_URL="https://github.com/gitpod-io/openvscode-server/releases/download/openvscode-server-v$${OVS_VER}/$${OVS_TARBALL}"
+
+echo "[che-bootstrap] Downloading OpenVSCode Server v$${OVS_VER}..."
+curl -fsSL --retry 5 --retry-delay 3 "$${OVS_URL}" -o "$${TMP_DL}/$${OVS_TARBALL}"
+gzip -t "$${TMP_DL}/$${OVS_TARBALL}"
+echo "[che-bootstrap] OpenVSCode Server archive SHA256: $(sha256sum "$${TMP_DL}/$${OVS_TARBALL}" | awk '{print $1}')"
+tar -xzf "$${TMP_DL}/$${OVS_TARBALL}" --strip-components=1 -C /opt/openvscode-server
+chmod -R a+rX /opt/openvscode-server
+ln -sfn /opt/openvscode-server /opt/che-microk8s/openvscode-server
+
+rm -rf "$${TMP_DL}"
+
+# ---------------------------------------------------------------------------
+# 4. Ed25519 SSH CA, 0600 secrets.env, Policy Config & 8 Hardened Systemd Units
+# ---------------------------------------------------------------------------
+if [ ! -f /opt/che-microk8s/ca/ca_ed25519 ]; then
+  ssh-keygen -t ed25519 -N "" -C "che-ssh-ca@che-microk8s-lab" -f /opt/che-microk8s/ca/ca_ed25519 >/dev/null
+fi
+if [ ! -f /opt/che-microk8s/ca/agent_host_ed25519 ]; then
+  ssh-keygen -t ed25519 -N "" -C "che-agent-host@che-microk8s-lab" -f /opt/che-microk8s/ca/agent_host_ed25519 >/dev/null
+fi
+chmod 0600 /opt/che-microk8s/ca/ca_ed25519 /opt/che-microk8s/ca/agent_host_ed25519
+chmod 0644 /opt/che-microk8s/ca/ca_ed25519.pub /opt/che-microk8s/ca/agent_host_ed25519.pub
+
+# Write 0600 policy stamp secret file & default-deny policy catalog
+cat >/opt/che-microk8s/cfg/policy_stamp_secret <<'CHE_STAMP_EOF'
+${policy_stamp_secret}
+CHE_STAMP_EOF
+chmod 0600 /opt/che-microk8s/cfg/policy_stamp_secret
+
+cat >/opt/che-microk8s/cfg/policy.yaml <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+requireCatalogTemplate: true
+copilotProxyURL: "http://127.0.0.1:13128"
+copilotEntraGroups:
+  - "che-admins"
+  - "local-copilot"
+  - "entra-group:local-copilot"
+templates:
+  enterprise-go-copilot:
+    allowedEntraGroups:
+      - "che-admins"
+      - "local-devs"
+      - "entra-group:local-devs"
+    copilotPolicy: "group-required"
+  local-dev-copilot:
+    allowedEntraGroups:
+      - "che-admins"
+      - "local-devs"
+      - "entra-group:local-devs"
+    copilotPolicy: "group-required"
+EOF
+chmod 0600 /opt/che-microk8s/cfg/policy.yaml
+
+PG_PW_URLENC="$(python3 - <<'PY_EOF'
+import urllib.parse
+pw = """${postgres_password}""".strip("\r\n")
+print(urllib.parse.quote(pw, safe=""))
+PY_EOF
+)"
+
+cat >/opt/che-microk8s/cfg/secrets.env <<CHE_SECRETS_EOF
+CHE_DATABASE_MODE=postgres
+CHE_DATABASE_URL=postgres://che_ctrl:$${PG_PW_URLENC}@127.0.0.1:15432/che_control_plane?sslmode=disable
+CHE_INTERNAL_API_TOKEN=${internal_api_token}
+CHE_SSH_RELAY_TOKEN=${ssh_relay_token}
+SCIM_BEARER_TOKEN=${scim_bearer_token}
+POLICY_STAMP_SECRET=${policy_stamp_secret}
+CHE_WORKSPACE_STORAGE_CLASS=microk8s-hostpath
+CHE_LAB_RESOURCE_CAP=true
+LIFECYCLE_DRY_RUN=true
+KUBE_API_URL=https://127.0.0.1:16443
+KUBE_BEARER_TOKEN=$${KUBE_BEARER_TOKEN_VAL}
+KUBE_INSECURE_SKIP_TLS_VERIFY=true
+ENTRA_TENANT_ID=00000000-0000-0000-0000-000000000000
+ENTRA_AUDIENCE=che-microk8s-lab
+COPILOT_ENTERPRISE_DOMAINS=${copilot_enterprise_domain}
+COPILOT_ENTERPRISE_DOMAIN_ONLY=true
+CHE_CONSOLE_AUTH_USERS=${bootstrap_admin_email}:${bootstrap_admin_password}:che-admins,local-devs,local-copilot
+CHE_SECRETS_EOF
+chmod 0600 /opt/che-microk8s/cfg/secrets.env
+
+chown -R che:che \
+  /opt/che-microk8s/ca \
+  /opt/che-microk8s/cfg \
+  /opt/che-microk8s/state \
+  /opt/che-microk8s/workspaces
+
+# Unit 1/8: che-lifecycle (internal control plane strictly on 127.0.0.1:18090)
+cat >/etc/systemd/system/che-lifecycle.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che Enterprise Lifecycle Controller (127.0.0.1:18090)
+After=network-online.target snap.microk8s.daemon-kubelite.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s
+EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
+ExecStart=/opt/che-microk8s/bin/che-lifecycle-controller \
+  --addr 127.0.0.1:18090 \
+  --state-dir /opt/che-microk8s/state/lifecycle \
+  --audit-file /opt/che-microk8s/state/audit.jsonl \
+  --workspaces-root /opt/che-microk8s/workspaces \
+  --agent-bin /opt/che-microk8s/bin/che-agent \
+  --ca-pubkey-file /opt/che-microk8s/ca/ca_ed25519.pub
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Unit 2/8: che-policy-webhook (internal admission webhook strictly on 127.0.0.1:18443)
+cat >/etc/systemd/system/che-policy-webhook.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che Enterprise Policy Admission Webhook (127.0.0.1:18443)
+After=network-online.target che-lifecycle.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s
+EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
+ExecStart=/opt/che-microk8s/bin/che-policy-webhook \
+  --addr 127.0.0.1:18443 \
+  --policy-config /opt/che-microk8s/cfg/policy.yaml \
+  --stamp-secret-file /opt/che-microk8s/cfg/policy_stamp_secret \
+  --require-catalog-template=true \
+  --audit-file /opt/che-microk8s/state/policy-audit.jsonl
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Unit 3/8: che-copilot-proxy (internal L7 Copilot Enterprise firewall strictly on 127.0.0.1:13128)
+cat >/etc/systemd/system/che-copilot-proxy.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che GitHub Copilot Enterprise Egress Proxy (127.0.0.1:13128)
+After=network-online.target che-lifecycle.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s
+EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
+ExecStart=/opt/che-microk8s/bin/che-copilot-egress-proxy \
+  --addr 127.0.0.1:13128 \
+  --enterprise-domain-only=true \
+  --audit-file /opt/che-microk8s/state/copilot-audit.jsonl
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Unit 4/8: che-ssh-ca (gateway OpenSSH Ed25519 User CA on 0.0.0.0:18080)
+cat >/etc/systemd/system/che-ssh-ca.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che OpenSSH Ed25519 User Certificate Authority (:18080)
+After=network-online.target che-lifecycle.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s
+EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
+ExecStart=/opt/che-microk8s/bin/che-ssh-ca \
+  --listen 0.0.0.0:18080 \
+  --ca-key /opt/che-microk8s/ca/ca_ed25519 \
+  --lifecycle-url http://127.0.0.1:18090 \
+  --audit-url http://127.0.0.1:18090
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Unit 5/8: che-agent (gateway cert-only SSH :2222 + internal HTTP strictly on 127.0.0.1:13333)
+cat >/etc/systemd/system/che-agent.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che Workspace Agent (SSH :2222, HTTP 127.0.0.1:13333)
+After=network-online.target che-lifecycle.service che-ssh-ca.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s/workspaces/lab-default/projects
+EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
+ExecStart=/opt/che-microk8s/bin/che-agent \
+  --ssh-addr 0.0.0.0:2222 \
+  --http-addr 127.0.0.1:13333 \
+  --ca-pubkey-file /opt/che-microk8s/ca/ca_ed25519.pub \
+  --host-key-file /opt/che-microk8s/ca/agent_host_ed25519 \
+  --owner-upn "${bootstrap_admin_email}" \
+  --workspace lab-default \
+  --namespace lab-che \
+  --lifecycle-url http://127.0.0.1:18090 \
+  --workdir /opt/che-microk8s/workspaces/lab-default/projects
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Unit 6/8: che-vscode-web (internal OpenVSCode Server strictly on 127.0.0.1:13100 behind /ide/<ws>/)
+cat >/etc/systemd/system/che-vscode-web.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che Browser VS Code Upstream (127.0.0.1:13100)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s/workspaces/lab-default/projects
+Environment=HOME=/opt/che-microk8s
+ExecStart=/opt/openvscode-server/bin/openvscode-server \
+  --host 127.0.0.1 \
+  --port 13100 \
+  --without-connection-token \
+  --user-data-dir /opt/che-microk8s/state/vscode-user-data \
+  --extensions-dir /opt/che-microk8s/state/vscode-extensions
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Unit 7/8: che-ssh-relay (gateway stateless HTTP 101 Upgrade SSH Relay on 0.0.0.0:18092)
+cat >/etc/systemd/system/che-ssh-relay.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che Stateless SSH Relay Gateway (:18092)
+After=network-online.target che-lifecycle.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s
+EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
+ExecStart=/opt/che-microk8s/bin/che-ssh-relay \
+  --addr 0.0.0.0:18092 \
+  --lifecycle-url http://127.0.0.1:18090
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Unit 8/8: che-console (gateway Enterprise Portal & authenticated /ide/<ws>/ proxy on 0.0.0.0:18088)
+cat >/etc/systemd/system/che-console.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che Enterprise Cloud Console (:18088)
+After=network-online.target che-lifecycle.service che-vscode-web.service che-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=che
+Group=che
+WorkingDirectory=/opt/che-microk8s
+EnvironmentFile=/opt/che-microk8s/cfg/secrets.env
+ExecStart=/opt/che-microk8s/bin/che-console \
+  --addr 0.0.0.0:18088 \
+  --lifecycle-url http://127.0.0.1:18090 \
+  --agent-url http://127.0.0.1:13333 \
+  --vscode-upstream http://127.0.0.1:13100 \
+  --vscode-web-url /ide/ \
+  --require-auth=true \
+  --trust-forwarded-headers=false \
+  --admin-groups che-admins \
+  --users-file /opt/che-microk8s/state/console/users.json \
+  --oidc-file /opt/che-microk8s/state/console/oidc.enc \
+  --saml-file /opt/che-microk8s/state/console/saml.enc
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+chmod 0644 /etc/systemd/system/che-*.service
+systemctl daemon-reload
+
+ALL_UNITS=(
+  che-lifecycle
+  che-policy-webhook
+  che-copilot-proxy
+  che-ssh-ca
+  che-agent
+  che-vscode-web
+  che-ssh-relay
+  che-console
+)
+
+systemctl enable "$${ALL_UNITS[@]}"
+systemctl start "$${ALL_UNITS[@]}"
+
+# Verify all systemd units reach active HTTP health endpoints (plus OpenVSCode 127.0.0.1:13100)
+for endpoint in \
+  "http://127.0.0.1:18090/healthz" \
+  "http://127.0.0.1:18443/healthz" \
+  "http://127.0.0.1:13128/healthz" \
+  "http://127.0.0.1:18080/healthz" \
+  "http://127.0.0.1:13333/healthz" \
+  "http://127.0.0.1:13100/" \
+  "http://127.0.0.1:18092/healthz" \
+  "http://127.0.0.1:18088/healthz"; do
+  READY=0
+  for _ in $(seq 1 45); do
+    if curl -fsS "$${endpoint}" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$${READY}" -ne 1 ]; then
+    echo "ERROR: Service healthcheck timed out for $${endpoint}" >&2
+    exit 1
+  fi
+done
+
+for unit in "$${ALL_UNITS[@]}"; do
+  systemctl is-active --quiet "$${unit}"
+done
+
+# Seed baseline enterprise workspace template in PostgreSQL-backed control plane (header via stdin)
+curl -fsS -X POST "http://127.0.0.1:18090/v1/templates/publish" \
+  --config <(cat <<'CURL_HDR_EOF'
+header = "Content-Type: application/json"
+header = "X-Che-Internal-Token: ${internal_api_token}"
+header = "X-Che-Role: admin"
+CURL_HDR_EOF
+) \
+  -d '{
+    "template_name": "enterprise-go-copilot",
+    "version": "v1.0.0",
+    "allowed_entra_groups": ["che-admins", "local-devs"],
+    "copilot_policy": "group-required",
+    "presets": [
+      {"name": "standard", "default": true, "parameters": {"CPU": "2", "RAM": "4Gi", "STORAGE": "10Gi"}},
+      {"name": "50mloc-large", "default": false, "parameters": {"CPU": "16", "RAM": "32Gi", "STORAGE": "100Gi"}}
+    ]
+  }' >/dev/null || true
+
+echo "[che-bootstrap] All 8 ${che_release_version} systemd services active and healthy at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

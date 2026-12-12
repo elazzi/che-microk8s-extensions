@@ -85,6 +85,23 @@ Stop cleanly when done via `./scripts/deploy-local.sh stop`.
 
 ### 2. Tier 2 — Single-Node Private VPC + Client VPN MicroK8s Lab
 
+#### Option A — Turnkey AWS Terraform / OpenTofu Module (Recommended)
+
+Provision the entire isolated AWS VPC (`10.50.0.0/16`), pure-Terraform mutual-TLS PKI + AWS Client VPN (`UDP 443`, ready-to-connect `.ovpn`), IMDSv2 hop-limit `1` Ubuntu 24.04 node (`PublicIP: None`), MicroK8s `1.31/stable`, PostgreSQL 16 HA PVC, and hardened `v2.0.1` services automatically via **[`terraform/aws-private-vpn-lab/`](../terraform/aws-private-vpn-lab/)** (full architecture & runbook in **[TERRAFORM_AWS_LAB.md](TERRAFORM_AWS_LAB.md)**):
+
+```bash
+cd terraform/aws-private-vpn-lab
+cp terraform.tfvars.example terraform.tfvars
+terraform init && terraform apply   # (or: tofu init && tofu apply)
+
+# Connect mutual-TLS OpenVPN, configure Host che.* SSH relay, and run 8-check live verifier:
+sudo openvpn --config "$(terraform output -raw ovpn_config_path)"
+./scripts/onboard-workstation.sh
+./scripts/verify-lab.sh
+```
+
+#### Option B — Bootstrap an Existing Private Ubuntu 24.04 VM
+
 ```bash
 # 1. Install MicroK8s on a private Ubuntu 24.04 LTS VM (no public IP; reachable via OpenVPN / Client VPN)
 sudo snap install microk8s --classic --channel=1.31/stable
