@@ -158,7 +158,7 @@ func (m *Manager) ensureAgentLocked(ws *Workspace) {
 			sshPort = p
 		}
 		httpPort, _ := pickFreePort()
-		cmd := exec.Command(m.cfg.AgentBin,
+		args := []string{
 			"--ssh-addr", fmt.Sprintf("127.0.0.1:%d", sshPort),
 			"--http-addr", fmt.Sprintf("127.0.0.1:%d", httpPort),
 			"--ca-pubkey-file", m.cfg.CAPubKeyFile,
@@ -167,7 +167,11 @@ func (m *Manager) ensureAgentLocked(ws *Workspace) {
 			"--namespace", ws.Namespace,
 			"--workdir", ws.WorkDir,
 			"--lifecycle-url", m.cfg.LifecycleURL,
-		)
+		}
+		if ws.WorkDir != "" {
+			args = append(args, "--host-key-file", filepath.Join(filepath.Dir(ws.WorkDir), "ssh_host_ed25519_key"))
+		}
+		cmd := exec.Command(m.cfg.AgentBin, args...)
 		if err := cmd.Start(); err == nil {
 			ws.SSHPort = sshPort
 			m.procs[ws.Name] = cmd
@@ -311,7 +315,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		if p, err := pickFreePort(); err == nil {
 			sshPort = p
 			httpPort, _ := pickFreePort()
-			cmd := exec.Command(m.cfg.AgentBin,
+			args := []string{
 				"--ssh-addr", fmt.Sprintf("127.0.0.1:%d", sshPort),
 				"--http-addr", fmt.Sprintf("127.0.0.1:%d", httpPort),
 				"--ca-pubkey-file", m.cfg.CAPubKeyFile,
@@ -320,7 +324,11 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 				"--namespace", "local-che",
 				"--workdir", workDir,
 				"--lifecycle-url", m.cfg.LifecycleURL,
-			)
+			}
+			if workDir != "" {
+				args = append(args, "--host-key-file", filepath.Join(filepath.Dir(workDir), "ssh_host_ed25519_key"))
+			}
+			cmd := exec.Command(m.cfg.AgentBin, args...)
 			if err := cmd.Start(); err == nil {
 				spawned = cmd
 			}
