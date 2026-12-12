@@ -407,6 +407,43 @@ func (m *Manager) HTTPHandler() http.Handler {
 		}
 	})
 
+	mux.HandleFunc("/v1/ws/batch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Action string   `json:"action"` // start | stop | delete
+			Names  []string `json:"names"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		actor, groups := callerFromHeaders(r)
+		results := make(map[string]string, len(req.Names))
+		for _, n := range req.Names {
+			var err error
+			switch req.Action {
+			case "stop":
+				_, err = m.Stop(n, actor)
+			case "start":
+				_, err = m.Start(n, actor, groups)
+			case "delete":
+				err = m.Delete(n, actor)
+			default:
+				err = fmt.Errorf("unsupported batch action %q", req.Action)
+			}
+			if err != nil {
+				results[n] = "error: " + err.Error()
+			} else {
+				results[n] = "ok"
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"action": req.Action, "results": results})
+	})
+
 	mux.HandleFunc("/v1/ws/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		trimmed := strings.TrimPrefix(r.URL.Path, "/v1/ws/")
