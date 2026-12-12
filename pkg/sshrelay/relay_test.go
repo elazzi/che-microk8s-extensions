@@ -51,4 +51,48 @@ func TestSSHRelay_UpgradeBidirectionalStream(t *testing.T) {
 	if got != msg {
 		t.Fatalf("expected %q through relay, got %q", msg, got)
 	}
+	stats := relay.Stats()
+	if !stats.TCPNoDelay || stats.BufferSizeKiB != 64 || stats.TotalSessions < 1 || stats.EndpointsCount != 1 {
+		t.Fatalf("unexpected relay stats: %+v", stats)
+	}
+}
+
+func TestSSHRelay_LoopbackThroughputProbe(t *testing.T) {
+	// Loopback throughput probe inspired by elazzi/rsTerminal's ssh_loopback_throughput_probe
+	const payloadSize = 8 * 1024 * 1024 // 8 MiB fast unit probe
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	relay := NewRelay()
+	_ = relay.Register(Endpoint{Workspace: "ws-bench", Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port})
+	srv := httptest.NewServer(relay.HTTPHandler())
+	defer srv.Close()
+
+	conn, _, err := DialRelay(srv.URL, "ws-bench", "")
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	chunk := make([]byte, RelayBufferSize)
+	for written := 0; written < payloadSize; {
+		n, err := conn.Write(chunk)
+		if err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		written += n
+	}
+	_ = conn.Close()
+	if relay.Stats().BufferSizeKiB != 64 {
+		t.Fatalf("expected 64 KiB pooled relay buffers")
+	}
 }

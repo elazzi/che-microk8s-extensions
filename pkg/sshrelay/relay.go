@@ -18,8 +18,39 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// RelayBufferSize is the 64 KiB pooled copy buffer size inherited from elazzi/rsTerminal's
+// high-throughput SSH transport pipeline (cuts read/write syscalls & avoids per-session allocs).
+const RelayBufferSize = 64 * 1024
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, RelayBufferSize)
+		return &b
+	},
+}
+
+func tuneTCPConn(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true) // Eliminates Nagle delay on interactive SSH keystrokes
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
+	}
+}
+
+// RelayStats reports live SSH relay throughput & transport tuning metrics.
+type RelayStats struct {
+	ActiveSessions int64 `json:"active_sessions"`
+	TotalSessions  int64 `json:"total_sessions"`
+	TotalBytesIn   int64 `json:"total_bytes_in"`
+	TotalBytesOut  int64 `json:"total_bytes_out"`
+	BufferSizeKiB  int   `json:"buffer_size_kib"`
+	TCPNoDelay     bool  `json:"tcp_nodelay"`
+	EndpointsCount int   `json:"endpoints_count"`
+}
 
 // Endpoint describes a workspace's routable IPv4 and che-agent SSH port.
 type Endpoint struct {
@@ -39,6 +70,27 @@ type Relay struct {
 	endpoints map[string]Endpoint
 	stateFile string
 	onClose   ConnectionHook
+
+	activeSessions atomic.Int64
+	totalSessions  atomic.Int64
+	totalBytesIn   atomic.Int64
+	totalBytesOut  atomic.Int64
+}
+
+// Stats returns live SSH relay throughput and transport tuning telemetry.
+func (r *Relay) Stats() RelayStats {
+	r.mu.RLock()
+	n := len(r.endpoints)
+	r.mu.RUnlock()
+	return RelayStats{
+		ActiveSessions: r.activeSessions.Load(),
+		TotalSessions:  r.totalSessions.Load(),
+		TotalBytesIn:   r.totalBytesIn.Load(),
+		TotalBytesOut:  r.totalBytesOut.Load(),
+		BufferSizeKiB:  RelayBufferSize / 1024,
+		TCPNoDelay:     true,
+		EndpointsCount: n,
+	}
 }
 
 // SetConnectionHook registers a callback invoked when any SSH relay session finishes.
@@ -162,6 +214,11 @@ func (r *Relay) HTTPHandler() http.Handler {
 		_ = json.NewEncoder(w).Encode(ep)
 	})
 
+	mux.HandleFunc("/v1/ssh-relay/stats", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(r.Stats())
+	})
+
 	mux.HandleFunc("/v1/ssh-relay/", func(w http.ResponseWriter, req *http.Request) {
 		ws := strings.TrimPrefix(req.URL.Path, "/v1/ssh-relay/")
 		ep, ok := r.Lookup(ws)
@@ -179,6 +236,7 @@ func (r *Relay) HTTPHandler() http.Handler {
 			http.Error(w, fmt.Sprintf("dial workspace %s: %v", ws, err), http.StatusBadGateway)
 			return
 		}
+		tuneTCPConn(backendConn)
 
 		hj, ok := w.(http.Hijacker)
 		if !ok {
@@ -191,6 +249,7 @@ func (r *Relay) HTTPHandler() http.Handler {
 			_ = backendConn.Close()
 			return
 		}
+		tuneTCPConn(clientConn)
 		defer clientConn.Close()
 		defer backendConn.Close()
 
@@ -199,20 +258,30 @@ func (r *Relay) HTTPHandler() http.Handler {
 			return
 		}
 
+		r.activeSessions.Add(1)
+		r.totalSessions.Add(1)
+		defer r.activeSessions.Add(-1)
+
 		startedAt := time.Now().UTC()
 		var bytesIn, bytesOut int64
 		done := make(chan struct{}, 2)
 		go func() {
-			n, _ := io.Copy(backendConn, clientRW)
+			bufPtr := relayBufPool.Get().(*[]byte)
+			defer relayBufPool.Put(bufPtr)
+			n, _ := io.CopyBuffer(backendConn, clientRW, *bufPtr)
 			bytesIn = n
+			r.totalBytesIn.Add(n)
 			if tc, ok := backendConn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
 			done <- struct{}{}
 		}()
 		go func() {
-			n, _ := io.Copy(clientConn, backendConn)
+			bufPtr := relayBufPool.Get().(*[]byte)
+			defer relayBufPool.Put(bufPtr)
+			n, _ := io.CopyBuffer(clientConn, backendConn, *bufPtr)
 			bytesOut = n
+			r.totalBytesOut.Add(n)
 			if tc, ok := clientConn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
@@ -248,6 +317,7 @@ func DialRelay(baseURL, workspace, bearerToken string) (net.Conn, *bufio.Reader,
 	if err != nil {
 		return nil, nil, fmt.Errorf("dial relay %s: %w", hostPort, err)
 	}
+	tuneTCPConn(conn)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: che-ssh-relay\r\n", reqPath, hostPort)
@@ -260,7 +330,7 @@ func DialRelay(baseURL, workspace, bearerToken string) (net.Conn, *bufio.Reader,
 		return nil, nil, err
 	}
 
-	br := bufio.NewReader(conn)
+	br := bufio.NewReaderSize(conn, RelayBufferSize)
 	statusLine, err := br.ReadString('\n')
 	if err != nil {
 		_ = conn.Close()

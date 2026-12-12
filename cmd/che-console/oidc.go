@@ -405,6 +405,7 @@ func (a *authConfig) registerOIDCRoutes(mux *http.ServeMux) {
 		}
 
 		email := claims.Principal()
+		a.syncGroupsWithLifecycle(email, "oidc", claims.Groups)
 		tok := a.signSession(sessionUser{
 			Email:  email,
 			Groups: claims.Groups,
