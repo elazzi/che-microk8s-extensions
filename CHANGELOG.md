@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.4.0 (2026-12-12)
+
+Enterprise capabilities inherited from `elazzi/rsTerminal` and `elazzi/cube0ps`:
+
+- **SAML 2.0 Enterprise Service Provider (`pkg/samlsp`, `cmd/che-console/saml.go`)**: zero-dependency SP Metadata XML (`GET /auth/saml/metadata`), HTTP-Redirect `AuthnRequest` (`GET /auth/saml/login`) with 5-minute `InResponseTo` replay protection, HTTP-POST ACS validation (`POST /auth/saml/acs`) with RSA-SHA256/SHA1 XMLDSig verification against IdP X.509 certificates, JIT auto-create users, AES-256-GCM encrypted `saml.enc` persistence, Admin UI configuration card, and **"Sign in with SAML 2.0 SSO"** button on `/login`.
+- **Enterprise Groups & Teams Management (`pkg/groups` + Admin UI)**: persistent `groups.json` CRUD (`/v1/groups`, `/v1/groups/<id>/members`) with `Member` & `Leader` roles, plus idempotent IdP group-to-team auto-sync (`POST /v1/groups/sync`) triggered automatically on SAML 2.0 and OIDC logins.
+- **High-Throughput SSH & Terminal Transport (`pkg/sshrelay`, `pkg/agent`, `cmd/che-ssh-auth`)**: `TCP_NODELAY` + 15s keepalive on all relay, agent, and `che-ssh-auth stdio` sockets, `64 KiB` pooled copy buffers (`sync.Pool` / `io.CopyBuffer`), live `GET /v1/ssh-relay/stats` telemetry in **Audit & Sessions**, and loopback throughput probe (`TestSSHRelay_LoopbackThroughputProbe`).
+
 ## v1.3.0 (2026-12-12)
 
 Enterprise Cloud Console redesign (`cmd/che-console`) — left-sidebar navigation, single-line top bar, and a refined enterprise visual language, plus 7 UI inconsistency fixes:

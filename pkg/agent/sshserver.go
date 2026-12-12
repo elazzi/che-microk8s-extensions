@@ -301,6 +301,12 @@ func (s *SSHServer) acceptLoop(ctx context.Context, ln net.Listener) {
 
 func (s *SSHServer) handleConn(parentCtx context.Context, rawConn net.Conn) {
 	defer rawConn.Close()
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		// Inherited from elazzi/rsTerminal: disable Nagle algorithm for low-latency interactive keystrokes
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
+	}
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(rawConn, s.sshConfig)
 	if err != nil {

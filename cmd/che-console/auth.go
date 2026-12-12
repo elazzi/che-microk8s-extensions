@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/elazzi/che-microk8s-extensions/pkg/samlsp"
 )
 
 const sessionCookieName = "che_console_session"
@@ -46,6 +48,9 @@ type authConfig struct {
 	UsersFile     string
 	OIDCFile      string
 	OIDC          OIDCConfig
+	SAMLFile      string
+	SAML          samlsp.Config
+	SAMLService   *samlsp.Service
 	HTTPClient    *http.Client
 	AdminGroups   []string
 	OIDCIssuer    string
@@ -92,9 +97,15 @@ func (a *authConfig) loginBranding() (orgTitle, banner string) {
 func (a *authConfig) renderLoginPage(errMsg string) string {
 	org, banner := a.loginBranding()
 	ssoBlock := ""
+	var ssoBtns []string
 	if a.getOIDC().Enabled {
-		ssoBlock = `<a class="sso" href="/auth/oidc/login">` + microsoftIconSVG + `<span>Sign in with Microsoft Entra ID</span></a>
-    <div class="divider"><span>or sign in with local credentials</span></div>`
+		ssoBtns = append(ssoBtns, `<a class="sso" href="/auth/oidc/login">`+microsoftIconSVG+`<span>Sign in with Microsoft Entra ID</span></a>`)
+	}
+	if a.getSAML().Enabled {
+		ssoBtns = append(ssoBtns, `<a class="sso" href="/auth/saml/login" style="margin-top:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>Sign in with SAML 2.0 SSO</span></a>`)
+	}
+	if len(ssoBtns) > 0 {
+		ssoBlock = strings.Join(ssoBtns, "\n    ") + "\n    <div class=\"divider\"><span>or sign in with local credentials</span></div>"
 	}
 	errBlock := ""
 	if errMsg != "" {
@@ -184,6 +195,7 @@ func isAdminAPIRequest(method, path string) bool {
 		strings.HasPrefix(path, "/api/lifecycle/v1/role-assignments") ||
 		strings.HasPrefix(path, "/api/lifecycle/v1/service-accounts") ||
 		strings.HasPrefix(path, "/api/lifecycle/v1/connections") ||
+		strings.HasPrefix(path, "/api/lifecycle/v1/groups") ||
 		strings.HasPrefix(path, "/api/lifecycle/v1/deployment-settings") {
 		return true
 	}
@@ -359,6 +371,7 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 	})
 
 	a.registerOIDCRoutes(mux)
+	a.registerSAMLRoutes(mux)
 
 	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{

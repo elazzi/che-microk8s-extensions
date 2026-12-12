@@ -18,6 +18,7 @@ import (
 	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
 	"github.com/elazzi/che-microk8s-extensions/pkg/enterprise"
 	"github.com/elazzi/che-microk8s-extensions/pkg/extauth"
+	"github.com/elazzi/che-microk8s-extensions/pkg/groups"
 	"github.com/elazzi/che-microk8s-extensions/pkg/insights"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
 	"github.com/elazzi/che-microk8s-extensions/pkg/mcpserver"
@@ -117,6 +118,7 @@ func main() {
 	})
 	gitAuth := extauth.NewBroker(nil, true, nil)
 	entStore := enterprise.NewStore()
+	groupStore := groups.NewStore()
 	sshRelay := sshrelay.NewRelay()
 	sshRelay.SetConnectionHook(func(workspace, ownerUPN, sourceIP string, startedAt time.Time, durationSec float64, bytesIn, bytesOut int64) {
 		entStore.RecordConnection(enterprise.ConnectionRecord{
@@ -167,6 +169,9 @@ func main() {
 		if err := entStore.SetStateFile(filepath.Join(*stateDir, "enterprise.json")); err != nil {
 			log.Fatalf("load enterprise state: %v", err)
 		}
+		if err := groupStore.SetStateFile(filepath.Join(*stateDir, "groups.json")); err != nil {
+			log.Fatalf("load groups state: %v", err)
+		}
 		encPass := envFirstOrDefault([]string{"EXTAUTH_ENCRYPTION_KEY"}, "che-microk8s-default-aes256-key")
 		if err := gitAuth.SetEncryptedStateFile(filepath.Join(*stateDir, "extauth.enc"), encPass); err != nil {
 			log.Fatalf("load encrypted extauth state: %v", err)
@@ -200,6 +205,8 @@ func main() {
 	rootMux.Handle("/v1/connections", entStore.HTTPHandler())
 	rootMux.Handle("/v1/appearance", entStore.HTTPHandler())
 	rootMux.Handle("/v1/deployment-settings", entStore.HTTPHandler())
+	rootMux.Handle("/v1/groups", groupStore.HTTPHandler())
+	rootMux.Handle("/v1/groups/", groupStore.HTTPHandler())
 	rootMux.Handle("/mcp", mcpSrv)
 	rootMux.Handle("/", ctrl.HTTPHandler())
 

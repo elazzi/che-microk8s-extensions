@@ -359,7 +359,8 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       </div>
     </div>
     <div class="panel">
-      <h2>SSH Relay Connection Log <span class="sub" style="margin:0;font-weight:400">Per-session</span></h2>
+      <h2><span class="h2-title">SSH Relay Connection Log</span><span id="relay-perf-badge" class="pill pill-blue">TCP_NODELAY · 64 KiB Pool</span></h2>
+      <div class="panel-desc" id="relay-perf-summary">High-throughput SSH relay transport (TCP_NODELAY + 64 KiB pooled copy buffers).</div>
       <div class="table-wrap">
         <table><thead><tr><th>Workspace</th><th>User</th><th>Duration</th><th>Bytes In / Out</th><th>Source IP</th></tr></thead><tbody id="conns-table"></tbody></table>
       </div>
@@ -386,6 +387,29 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
         <table>
           <thead><tr><th>Entra Group</th><th>Max Workspaces</th><th>Max vCPU</th><th>Max RAM</th><th>Max PowerStore PVC</th></tr></thead>
           <tbody id="quotas-table"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="panel">
+      <h2><span class="h2-title">Enterprise Groups &amp; Teams</span><span class="pill pill-purple">SAML · OIDC · SCIM Auto-Sync</span></h2>
+      <div class="panel-desc">Create local teams or manage groups auto-provisioned from SAML 2.0 / OIDC login claims with Member &amp; Leader roles.</div>
+      <div class="form-row">
+        <div><label for="grp-name">Group / team name</label><input id="grp-name" placeholder="platform-sre"/></div>
+        <div><label for="grp-desc">Description</label><input id="grp-desc" placeholder="Site Reliability Engineering"/></div>
+        <div><label for="grp-role">Default role</label><input id="grp-role" value="developer"/></div>
+        <div style="display:flex;align-items:flex-end"><button class="btn btn-primary" onclick="createGroup()">Create Group</button></div>
+      </div>
+      <div class="inline-form" style="margin-bottom:14px">
+        <select id="grp-member-group" style="max-width:200px"></select>
+        <input id="grp-member-email" placeholder="alice@corp.internal" style="flex:1"/>
+        <select id="grp-member-role" style="max-width:140px"><option value="member">Member</option><option value="leader">Leader</option></select>
+        <button class="btn" onclick="addGroupMember()">Add Member</button>
+      </div>
+      <div id="grp-msg" class="msg" style="margin-bottom:8px"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Group</th><th>Source</th><th>Default Role</th><th>Members</th><th>Action</th></tr></thead>
+          <tbody id="groups-table"></tbody>
         </table>
       </div>
     </div>
@@ -430,6 +454,32 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
         </span>
       </div>
       <div id="oidc-msg" class="msg"></div>
+    </div>
+
+    <div class="panel">
+      <h2><span class="h2-title">SAML 2.0 Enterprise SSO Configuration</span><span id="saml-status" class="pill pill-neutral"><span class="dot"></span>Not configured</span></h2>
+      <div class="panel-desc">Direct SAML 2.0 Service Provider (Entra ID Enterprise Apps, Okta, ADFS) with RSA-SHA256 XMLDSig verification, 5-minute replay protection &amp; automatic group-to-team sync.</div>
+      <div class="form-row">
+        <div><label for="saml-entity">SP Entity ID</label><input id="saml-entity" placeholder="https://che.corp.internal/auth/saml/metadata"/></div>
+        <div><label for="saml-idp-url">IdP SSO URL (HTTP-Redirect)</label><input id="saml-idp-url" placeholder="https://login.microsoftonline.com/<tenant>/saml2"/></div>
+        <div><label for="saml-acs">ACS Callback URL (HTTP-POST)</label><input id="saml-acs" placeholder="https://che.corp.internal/auth/saml/acs"/></div>
+        <div><label for="saml-admin-grp">Admin SAML group</label><input id="saml-admin-grp" value="che-admins"/></div>
+      </div>
+      <div class="form-row">
+        <div><label for="saml-user-attr">User attribute (blank = NameID)</label><input id="saml-user-attr" placeholder="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress"/></div>
+        <div><label for="saml-group-attr">Group attribute</label><input id="saml-group-attr" value="http://schemas.microsoft.com/ws/2008/06/identity/claims/groups"/></div>
+        <div><label for="saml-default-grp">Default fallback group</label><input id="saml-default-grp" placeholder="local-devs"/></div>
+        <div><label for="saml-cert">IdP X.509 certificate (PEM, write-only)</label><input id="saml-cert" type="password" placeholder="Paste PEM or base64 cert (leave blank to keep)"/></div>
+      </div>
+      <div class="form-actions" style="margin-bottom:6px">
+        <label class="check"><input type="checkbox" id="saml-enabled"/> Show “Sign in with SAML 2.0 SSO” on /login</label>
+        <label class="check" style="margin-left:14px"><input type="checkbox" id="saml-autocreate"/> Auto-create JIT users</label>
+        <span class="btn-row nowrap" style="margin-left:auto">
+          <a class="btn" href="/auth/saml/metadata" target="_blank" rel="noopener">Download SP Metadata XML</a>
+          <button class="btn btn-primary" onclick="saveSAML()">Save SAML Config</button>
+        </span>
+      </div>
+      <div id="saml-msg" class="msg"></div>
     </div>
 
     <div class="panel">
@@ -788,7 +838,7 @@ async function refreshAll() {
   if (me && me.version) document.getElementById('version-badge').textContent = me.version;
   if (!routed) { routed = true; showTab((location.hash || '').replace(/^#\/?/, '') || 'workspaces'); }
 
-  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, oidcCfg, mcpRes] = await Promise.all([
+  const [wsDoc, managedWS, tel, rawTemplates, shares, appearance, insights, auditDoc, quotas, scimUsers, scimGroups, roles, sas, conns, depSettings, adminUsers, prebuilds, oidcCfg, samlCfg, entGroups, relayStats, mcpRes] = await Promise.all([
     getJSON('/api/lifecycle/v1/workspaces', { workspaces: [] }),
     getJSON('/api/lifecycle/v1/ws', []),
     getJSON('/api/agent/telemetry', { system: {} }),
@@ -807,6 +857,9 @@ async function refreshAll() {
     isAdmin ? getJSON('/admin/users', []) : Promise.resolve([]),
     isAdmin ? getJSON('/api/lifecycle/v1/prebuilds', []) : Promise.resolve([]),
     isAdmin ? getJSON('/admin/oidc', {}) : Promise.resolve({}),
+    isAdmin ? getJSON('/admin/saml', {}) : Promise.resolve({}),
+    isAdmin ? getJSON('/api/lifecycle/v1/groups', []) : Promise.resolve([]),
+    isAdmin ? getJSON('/api/lifecycle/v1/ssh-relay/stats', {}) : Promise.resolve({}),
     fetch('/api/lifecycle/mcp', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
@@ -830,6 +883,55 @@ async function refreshAll() {
       st.className = 'pill pill-amber'; st.innerHTML = '<span class="dot dot-amber"></span>Configured · disabled';
     } else {
       st.className = 'pill pill-neutral'; st.innerHTML = '<span class="dot"></span>Not configured';
+    }
+  }
+
+  // --- SAML 2.0 Service Provider (/admin/saml) ---
+  if (isAdmin && samlCfg) {
+    document.getElementById('saml-enabled').checked = !!samlCfg.enabled;
+    document.getElementById('saml-autocreate').checked = !!samlCfg.auto_create_users;
+    setIfIdle('saml-entity', samlCfg.entity_id || (window.location.origin + '/auth/saml/metadata'));
+    setIfIdle('saml-idp-url', samlCfg.idp_sso_url || '');
+    setIfIdle('saml-acs', samlCfg.acs_url || (window.location.origin + '/auth/saml/acs'));
+    setIfIdle('saml-user-attr', samlCfg.user_attribute || '');
+    setIfIdle('saml-group-attr', samlCfg.group_attribute || 'http://schemas.microsoft.com/ws/2008/06/identity/claims/groups');
+    setIfIdle('saml-default-grp', samlCfg.default_group || '');
+    setIfIdle('saml-admin-grp', samlCfg.admin_group || 'che-admins');
+    const sst = document.getElementById('saml-status');
+    if (samlCfg.enabled && samlCfg.idp_sso_url) {
+      sst.className = 'pill pill-green'; sst.innerHTML = '<span class="dot dot-green"></span>SAML enabled';
+    } else if (samlCfg.idp_sso_url) {
+      sst.className = 'pill pill-amber'; sst.innerHTML = '<span class="dot dot-amber"></span>Configured · disabled';
+    } else {
+      sst.className = 'pill pill-neutral'; sst.innerHTML = '<span class="dot"></span>Not configured';
+    }
+  }
+
+  // --- SSH Relay Transport Performance telemetry ---
+  if (isAdmin && relayStats && relayStats.buffer_size_kib) {
+    const rb = document.getElementById('relay-perf-badge');
+    const rs = document.getElementById('relay-perf-summary');
+    if (rb) rb.textContent = `TCP_NODELAY · ${relayStats.buffer_size_kib} KiB Pool · ${relayStats.active_sessions || 0} active`;
+    if (rs) rs.textContent = `Total sessions: ${relayStats.total_sessions || 0} · Endpoints: ${relayStats.endpoints_count || 0} · In: ${((relayStats.total_bytes_in || 0) / 1024).toFixed(1)} KiB · Out: ${((relayStats.total_bytes_out || 0) / 1024).toFixed(1)} KiB`;
+  }
+
+  // --- Enterprise Groups & Teams table ---
+  if (isAdmin && Array.isArray(entGroups)) {
+    const gSel = document.getElementById('grp-member-group');
+    if (gSel) {
+      const prev = gSel.value;
+      gSel.innerHTML = entGroups.map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
+      if (prev) gSel.value = prev;
+    }
+    const gt = document.getElementById('groups-table');
+    if (gt) {
+      gt.innerHTML = entGroups.length ? entGroups.map(g => {
+        const srcCls = g.source === 'saml' ? 'pill-purple' : g.source === 'oidc' ? 'pill-blue' : 'pill-neutral';
+        const mems = (g.members || []).length
+          ? g.members.map(m => `<span class="pill ${m.role === 'leader' ? 'pill-amber' : 'pill-neutral'}" style="margin:2px 4px 2px 0">${esc(m.email)} (${esc(m.role)}) <a href="#" onclick="removeGroupMember('${esc(g.id)}','${esc(m.email)}');return false" style="color:inherit;margin-left:4px;text-decoration:none">&times;</a></span>`).join('')
+          : '<span class="muted">No members yet</span>';
+        return `<tr><td><strong>${esc(g.name)}</strong><div class="sub">${esc(g.description || '')}</div></td><td><span class="pill ${srcCls}">${esc((g.source || 'local').toUpperCase())}</span></td><td>${esc(g.default_role || 'developer')}</td><td>${mems}</td><td><button class="btn btn-sm btn-danger" onclick="deleteGroup('${esc(g.id)}')">Delete</button></td></tr>`;
+      }).join('') : emptyRow(5, 'No groups configured', 'Create a team above or sign in via SAML / OIDC to auto-sync groups.');
     }
   }
 
@@ -1092,6 +1194,55 @@ async function testOIDC() {
   } else {
     setMsg('oidc-msg', 'Discovery failed: ' + await r.text(), false);
   }
+}
+async function saveSAML() {
+  const body = {
+    enabled: document.getElementById('saml-enabled').checked,
+    entity_id: document.getElementById('saml-entity').value.trim(),
+    idp_sso_url: document.getElementById('saml-idp-url').value.trim(),
+    idp_certificate: document.getElementById('saml-cert').value,
+    acs_url: document.getElementById('saml-acs').value.trim(),
+    user_attribute: document.getElementById('saml-user-attr').value.trim(),
+    group_attribute: document.getElementById('saml-group-attr').value.trim(),
+    auto_create_users: document.getElementById('saml-autocreate').checked,
+    default_group: document.getElementById('saml-default-grp').value.trim(),
+    admin_group: document.getElementById('saml-admin-grp').value.trim()
+  };
+  const r = await fetch('/admin/saml', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  setMsg('saml-msg', r.ok ? 'SAML 2.0 SP config saved & hot-reloaded (AES-256-GCM encrypted).' : await r.text(), r.ok);
+  document.getElementById('saml-cert').value = '';
+  await refreshAll();
+}
+async function createGroup() {
+  const name = document.getElementById('grp-name').value.trim();
+  if (!name) return setMsg('grp-msg', 'Group name is required.', false);
+  const r = await fetch('/api/lifecycle/v1/groups', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, description: document.getElementById('grp-desc').value.trim(), source: 'local', default_role: document.getElementById('grp-role').value.trim() || 'developer' })
+  });
+  setMsg('grp-msg', r.ok ? `Group "${name}" saved.` : await r.text(), r.ok);
+  if (r.ok) { document.getElementById('grp-name').value = ''; document.getElementById('grp-desc').value = ''; }
+  await refreshAll();
+}
+async function addGroupMember() {
+  const gid = document.getElementById('grp-member-group').value;
+  const email = document.getElementById('grp-member-email').value.trim();
+  const role = document.getElementById('grp-member-role').value;
+  if (!gid || !email) return setMsg('grp-msg', 'Select a group and enter a member email.', false);
+  const r = await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}/members`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, role })
+  });
+  setMsg('grp-msg', r.ok ? `Added ${email} (${role}) to ${gid}.` : await r.text(), r.ok);
+  if (r.ok) document.getElementById('grp-member-email').value = '';
+  await refreshAll();
+}
+async function removeGroupMember(gid, email) {
+  await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}/members?email=${encodeURIComponent(email)}`, { method: 'DELETE' });
+  await refreshAll();
+}
+async function deleteGroup(gid) {
+  await fetch(`/api/lifecycle/v1/groups/${encodeURIComponent(gid)}`, { method: 'DELETE' });
+  await refreshAll();
 }
 async function saveDeploymentSettings() {
   const body = {

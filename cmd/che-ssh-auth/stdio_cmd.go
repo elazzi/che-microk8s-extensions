@@ -69,6 +69,11 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("dial workspace %s:%d: %w", ep.Host, ep.Port, err)
 		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(15 * time.Second)
+		}
 		conn = c
 		reader = c
 	}
@@ -76,14 +81,16 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 	done := make(chan error, 2)
 	go func() {
-		_, err := io.Copy(conn, stdin)
+		buf := make([]byte, sshrelay.RelayBufferSize)
+		_, err := io.CopyBuffer(conn, stdin, buf)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		done <- err
 	}()
 	go func() {
-		_, err := io.Copy(stdout, reader)
+		buf := make([]byte, sshrelay.RelayBufferSize)
+		_, err := io.CopyBuffer(stdout, reader, buf)
 		done <- err
 	}()
 	return <-done

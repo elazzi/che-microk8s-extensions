@@ -15,6 +15,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/elazzi/che-microk8s-extensions/pkg/samlsp"
 )
 
 //go:embed ui/index.html
@@ -22,7 +24,7 @@ var uiFS embed.FS
 
 // consoleVersion is the released che-console / che-microk8s-extensions version
 // surfaced in /healthz, /auth/me, the console top bar and the /login card.
-const consoleVersion = "v1.3.0"
+const consoleVersion = "v1.4.0"
 
 func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string) http.Handler {
 	mux := http.NewServeMux()
@@ -75,6 +77,7 @@ func main() {
 	authUsers := flag.String("auth-users", envOr("CHE_CONSOLE_AUTH_USERS", "admin@corp.internal:AdminMicroK8s!2026:che-admins,local-devs,local-copilot;ubuntu@corp.internal:CheMicroK8s!2026:local-devs,local-copilot;guest@corp.internal:Guest!2026:guests"), "Semicolon-separated email:password:group1,group2 entries for standalone login")
 	usersFile := flag.String("users-file", envOr("CHE_CONSOLE_USERS_FILE", ""), "Optional path to persist Admin-managed users.json across restarts")
 	oidcFile := flag.String("oidc-file", envOr("CHE_CONSOLE_OIDC_FILE", ""), "Optional path to persist AES-256-GCM encrypted Entra ID OIDC config (oidc.enc)")
+	samlFile := flag.String("saml-file", envOr("CHE_CONSOLE_SAML_FILE", ""), "Optional path to persist AES-256-GCM encrypted SAML 2.0 SP config (saml.enc)")
 	adminGroups := flag.String("admin-groups", envOr("CHE_CONSOLE_ADMIN_GROUPS", "che-admins"), "Comma-separated Entra ID groups granted Platform Admin panel access")
 	authSecret := flag.String("auth-secret", os.Getenv("CHE_CONSOLE_AUTH_SECRET"), "HMAC secret for signing HttpOnly session cookies (random if omitted)")
 	oidcIssuer := flag.String("oidc-issuer", os.Getenv("ENTRA_OIDC_ISSUER"), "Optional Azure Entra ID OIDC issuer URL")
@@ -94,6 +97,8 @@ func main() {
 		Accounts:      parseAccounts(*authUsers),
 		UsersFile:     *usersFile,
 		OIDCFile:      *oidcFile,
+		SAMLFile:      *samlFile,
+		SAMLService:   samlsp.NewService(),
 		OIDC: OIDCConfig{
 			Enabled:    *oidcIssuer != "" && *oidcClientID != "",
 			IssuerURL:  *oidcIssuer,
@@ -110,6 +115,9 @@ func main() {
 	}
 	if err := authCfg.loadOIDCFile(); err != nil {
 		log.Fatalf("load oidc file: %v", err)
+	}
+	if err := authCfg.loadSAMLFile(); err != nil {
+		log.Fatalf("load saml file: %v", err)
 	}
 
 	srv := &http.Server{
