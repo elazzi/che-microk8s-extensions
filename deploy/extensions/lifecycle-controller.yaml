@@ -57,6 +57,8 @@ spec:
               value: "/var/log/che-audit/audit.jsonl"
             - name: LIFECYCLE_STATE_DIR
               value: "/var/lib/che-lifecycle"
+            - name: CHE_WORKSPACE_STORAGE_CLASS
+              value: "powerstore-ext4"
             - name: NOTIFY_WEBHOOK_URL
               value: ""
           ports:
