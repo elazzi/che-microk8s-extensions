@@ -30,6 +30,7 @@ type Preset struct {
 type TemplateVersion struct {
 	TemplateName       string            `yaml:"template_name" json:"template_name"`
 	Version            string            `yaml:"version" json:"version"`
+	ContainerImage     string            `yaml:"container_image,omitempty" json:"container_image,omitempty"`
 	ChangeMessage      string            `yaml:"change_message,omitempty" json:"change_message,omitempty"`
 	AllowedEntraGroups []string          `yaml:"allowed_entra_groups,omitempty" json:"allowed_entra_groups,omitempty"`
 	CopilotPolicy      string            `yaml:"copilot_policy,omitempty" json:"copilot_policy,omitempty"`

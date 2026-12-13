@@ -353,17 +353,29 @@
         </div>
       </div>
 
-      <div class="sub" style="font-weight:600;color:var(--text);margin:10px 0 6px">1. Template Identity &amp; Version</div>
-      <div class="form-row" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)">
+      <div class="sub" style="font-weight:600;color:var(--text);margin:10px 0 6px">1. Template Identity, Container Image &amp; Version</div>
+      <div class="form-row" style="grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) minmax(0,0.7fr)">
         <div>
           <label for="tpl-name">Template name</label>
           <input id="tpl-name" value="local-dev-copilot" placeholder="e.g. java-21-spring" oninput="updateTemplatePreview()"/>
-          <div class="sub" style="margin-top:4px">Lowercase letters, numbers, and hyphens only. Shown to developers in <strong>+ Create Workspace</strong>.</div>
+          <div class="sub" style="margin-top:4px">Lowercase letters, numbers, and hyphens only.</div>
+        </div>
+        <div>
+          <label for="tpl-image">Container image <span style="font-weight:400;color:var(--muted)">(OCI image with <code>che-agent</code>)</span></label>
+          <input id="tpl-image" list="tpl-image-presets" value="docker.io/library/che-workspace:v2.0.2" placeholder="docker.io/library/che-workspace:v2.0.2 (blank = cluster default)" oninput="updateTemplatePreview()"/>
+          <datalist id="tpl-image-presets">
+            <option value="docker.io/library/che-workspace:v2.0.2"></option>
+            <option value="registry.corp.internal/che/go-1.23-workspace:v1"></option>
+            <option value="registry.corp.internal/che/python-ml-workspace:v1"></option>
+            <option value="registry.corp.internal/che/java-21-intellij-workspace:v1"></option>
+            <option value="registry.corp.internal/che/node-22-ts-workspace:v1"></option>
+          </datalist>
+          <div class="sub" style="margin-top:4px">Isolated K8s pod image (must contain <code>/usr/local/bin/che-agent</code>). Leave blank for cluster default.</div>
         </div>
         <div>
           <label for="tpl-ver">Version tag</label>
           <input id="tpl-ver" value="v1.1.0" placeholder="e.g. v1.0.0" oninput="updateTemplatePreview()"/>
-          <div class="sub" style="margin-top:4px">Semantic version (<code>v1.0.0</code>, <code>v1.1.0</code>). Publishing automatically promotes this version as active.</div>
+          <div class="sub" style="margin-top:4px">Immutable semver (e.g. <code>v1.0.0</code>).</div>
         </div>
       </div>
 
@@ -2678,6 +2690,8 @@ function applyTemplateBlueprint(key) {
   if (!bp) return;
   document.getElementById('tpl-name').value = bp.name;
   document.getElementById('tpl-ver').value = bp.ver;
+  const imgEl = document.getElementById('tpl-image');
+  if (imgEl) imgEl.value = bp.image || 'docker.io/library/che-workspace:v2.0.2';
   document.getElementById('tpl-groups').value = bp.groups;
   document.getElementById('tpl-copilot').value = bp.copilot;
   tplPresetItems = bp.presets.map(p => ({ ...p }));
@@ -2716,12 +2730,13 @@ function updateTemplatePreview() {
   if (!prev) return;
   const name = (document.getElementById('tpl-name')?.value || '').trim() || '<template-name>';
   const ver = (document.getElementById('tpl-ver')?.value || '').trim() || 'v1.0.0';
+  const img = (document.getElementById('tpl-image')?.value || '').trim() || 'cluster default';
   const groups = (document.getElementById('tpl-groups')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
   const copilot = document.getElementById('tpl-copilot')?.value || 'group-required';
   const presets = parsePresetsTextarea();
   const who = groups.length ? `members of <strong>${groups.map(esc).join(', ')}</strong>` : '<strong>all authenticated users</strong>';
   const sizeList = presets.map(p => `<code>${esc(p.name)}</code> (${p.cpu} vCPU, ${p.ram} GiB RAM, ${p.stor} GiB disk${p.pb ? ', ' + p.pb + ' prebuilds' : ''})`).join(' · ');
-  prev.innerHTML = `<span class="ic" data-ic="layers"></span><span><strong>Developer Preview:</strong> Publishes <code>${esc(name)}@${esc(ver)}</code> for ${who} · Copilot: <code>${esc(copilot)}</code> · Sizes: ${sizeList || 'none'}</span>`;
+  prev.innerHTML = `<span class="ic" data-ic="layers"></span><span><strong>Developer Preview:</strong> Publishes <code>${esc(name)}@${esc(ver)}</code> · Image: <code>${esc(img)}</code> · For ${who} · Copilot: <code>${esc(copilot)}</code> · Sizes: ${sizeList || 'none'}</span>`;
 }
 
 async function publishTemplate() {
@@ -2748,6 +2763,7 @@ async function publishTemplate() {
   const body = {
     template_name: name,
     version: ver,
+    container_image: (document.getElementById('tpl-image')?.value || '').trim(),
     allowed_entra_groups: document.getElementById('tpl-groups').value.split(',').map(s => s.trim()).filter(Boolean),
     copilot_policy: document.getElementById('tpl-copilot').value,
     active: true,

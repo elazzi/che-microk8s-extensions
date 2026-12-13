@@ -49,6 +49,7 @@ type Workspace struct {
 	OwnerUPN          string    `json:"owner_upn"`
 	TemplateName      string    `json:"template_name"`
 	TemplateVersion   string    `json:"template_version"`
+	ContainerImage    string    `json:"container_image,omitempty"`
 	Preset            string    `json:"preset,omitempty"`
 	CopilotPolicy     string    `json:"copilot_policy"`
 	CPU               int       `json:"cpu"`
@@ -663,6 +664,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 
 	tplName := strings.TrimSpace(req.TemplateName)
 	tplVer := "v1.0.0"
+	tplImage := strings.TrimSpace(m.cfg.WorkspaceImage)
 	copilotPol := "group-required"
 	if m.cfg.Templates != nil && tplName != "" {
 		tv, ok := m.cfg.Templates.Active(tplName)
@@ -674,6 +676,9 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			return nil, fmt.Errorf("access denied: user %q is not in allowed Entra groups %v for template %q", actor, tv.AllowedEntraGroups, tplName)
 		}
 		tplVer = tv.Version
+		if strings.TrimSpace(tv.ContainerImage) != "" {
+			tplImage = strings.TrimSpace(tv.ContainerImage)
+		}
 		copilotPol = tv.CopilotPolicy
 	}
 
@@ -806,7 +811,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			LabResourceCap: m.effectiveLabResourceCap(),
 			InPodAgent:     inPod,
 			CAPubKeyPEM:    caPubPEM,
-			ContainerImage: m.cfg.WorkspaceImage,
+			ContainerImage: tplImage,
 			EffectiveQuota: effQuota,
 		}
 		if claimedSnap != nil && !strings.EqualFold(storageClass, "microk8s-hostpath") {
@@ -888,6 +893,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		OwnerUPN:          actor,
 		TemplateName:      tplName,
 		TemplateVersion:   tplVer,
+		ContainerImage:    tplImage,
 		Preset:            req.Preset,
 		CopilotPolicy:     copilotPol,
 		CPU:               cpu,
@@ -1052,6 +1058,10 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 				caPubPEM = strings.TrimSpace(string(raw))
 			}
 		}
+		startImg := strings.TrimSpace(cp.ContainerImage)
+		if startImg == "" {
+			startImg = m.cfg.WorkspaceImage
+		}
 		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, K8sVolumeSpec{
 			Namespace:      ns,
 			OwnerUPN:       cp.OwnerUPN,
@@ -1065,7 +1075,7 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 			LabResourceCap: m.effectiveLabResourceCap(),
 			InPodAgent:     inPod,
 			CAPubKeyPEM:    caPubPEM,
-			ContainerImage: m.cfg.WorkspaceImage,
+			ContainerImage: startImg,
 			EffectiveQuota: effQuota,
 		})
 		if err == nil && inPod {
