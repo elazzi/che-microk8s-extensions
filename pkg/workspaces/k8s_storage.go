@@ -447,7 +447,9 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 
 	// 2b. Optional Zero-Trust Kubernetes NetworkPolicy isolating workspace pods from lateral movement & Cloud IMDS
 	if spec.EnforceNetworkPolicy {
-		p.ensureWorkspaceNetworkPolicy(ctx, spec.Namespace)
+		if err := p.ensureWorkspaceNetworkPolicy(ctx, spec.Namespace); err != nil {
+			return err
+		}
 	}
 
 	// 3. Optional Dell PowerStore CSI zero-copy thin-clone VolumeSnapshot dataSource
@@ -511,7 +513,7 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 		if spec.InPodAgent && strings.TrimSpace(spec.CAPubKeyPEM) != "" {
 			cmd = []string{
 				"sh", "-c",
-				`mkdir -p /projects /projects/.home /tmp/che && printf '%s\n' "$CHE_SSH_CA_PUBKEY" > /tmp/che/ca_ed25519.pub && exec /usr/local/bin/che-agent --ssh-addr 0.0.0.0:2222 --http-addr 127.0.0.1:13333 --ca-pubkey-file /tmp/che/ca_ed25519.pub --host-key-file /projects/.home/ssh_host_ed25519 --owner-upn "$CHE_WORKSPACE_OWNER_UPN" --workspace "$CHE_WORKSPACE_NAME" --namespace "$CHE_WORKSPACE_NAMESPACE" --workdir /projects`,
+				`mkdir -p /projects /projects/.home /tmp/che && printf '%s\n' "$CHE_SSH_CA_PUBKEY" > /tmp/che/ca_ed25519.pub && if [ -x /opt/openvscode-server/bin/openvscode-server ]; then /opt/openvscode-server/bin/openvscode-server --host 0.0.0.0 --port 3100 --without-connection-token --server-base-path "$CHE_IDE_BASE_PATH" --default-folder /projects >/tmp/che/openvscode.log 2>&1 & fi && exec /usr/local/bin/che-agent --ssh-addr 0.0.0.0:2222 --http-addr 127.0.0.1:13333 --ca-pubkey-file /tmp/che/ca_ed25519.pub --host-key-file /projects/.home/ssh_host_ed25519 --owner-upn "$CHE_WORKSPACE_OWNER_UPN" --workspace "$CHE_WORKSPACE_NAME" --namespace "$CHE_WORKSPACE_NAMESPACE" --workdir /projects`,
 			}
 		} else {
 			cmd = []string{"sh", "-c", "echo WORKSPACE_DEDICATED_PVC_READY > /projects/.pvc-ready && sleep 86400"}
@@ -810,9 +812,9 @@ func (p *HTTPK8sStorageProvisioner) SyncNamespaceResourceQuota(ctx context.Conte
 // ensureWorkspaceNetworkPolicy reconciles a Zero-Trust NetworkPolicy in <user>-<hash8>-che
 // that blocks cross-namespace lateral movement and Cloud IMDS (169.254.169.254/32) while
 // permitting SSH (:2222) / IDE (:3100) ingress and DNS + non-IMDS egress.
-func (p *HTTPK8sStorageProvisioner) ensureWorkspaceNetworkPolicy(ctx context.Context, namespace string) {
+func (p *HTTPK8sStorageProvisioner) ensureWorkspaceNetworkPolicy(ctx context.Context, namespace string) error {
 	if err := ValidateWorkspaceNamespace(namespace); err != nil {
-		return
+		return err
 	}
 	escNS := url.PathEscape(namespace)
 	npDoc := map[string]any{
@@ -860,5 +862,12 @@ func (p *HTTPK8sStorageProvisioner) ensureWorkspaceNetworkPolicy(ctx context.Con
 		},
 	}
 	npPath := fmt.Sprintf("/apis/networking.k8s.io/v1/namespaces/%s/networkpolicies", escNS)
-	_, _, _ = p.doJSON(ctx, http.MethodPost, npPath, "", npDoc)
+	code, raw, err := p.doJSON(ctx, http.MethodPost, npPath, "", npDoc)
+	if err != nil {
+		return fmt.Errorf("create NetworkPolicy che-workspace-isolation in %s: %w", namespace, err)
+	}
+	if code != http.StatusCreated && code != http.StatusOK && code != http.StatusConflict {
+		return fmt.Errorf("create NetworkPolicy che-workspace-isolation in %s: HTTP %d: %s", namespace, code, string(raw))
+	}
+	return nil
 }

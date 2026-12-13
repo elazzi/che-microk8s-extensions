@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: EPL-2.0
-# Isolated per-workspace non-root container image with embedded che-agent.
+# Isolated per-workspace non-root container image with embedded che-agent,
+# OpenJDK 21 + Maven, Python 3, and Browser IDE (OpenVSCode Server on :3100).
 # Supports arbitrary kernel UIDs in [100000, 599999] under restricted PodSecurity.
 FROM ubuntu:24.04
 
+ARG OPENVSCODE_VERSION=1.95.3
 ENV DEBIAN_FRONTEND=noninteractive
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+
 RUN apt-get update -y && \
     apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git gzip openssh-client python3 tar && \
+      bash ca-certificates curl git gzip maven openjdk-21-jdk-headless openssh-client python3 tar && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /projects /home/dev/.vscode-server /home/dev/.cache /tmp/che && \
+    mkdir -p /opt/openvscode-server /projects /home/dev/.vscode-server /home/dev/.cache /tmp/che && \
+    curl -fsSL --retry 3 --retry-delay 2 \
+      "https://github.com/gitpod-io/openvscode-server/releases/download/openvscode-server-v${OPENVSCODE_VERSION}/openvscode-server-v${OPENVSCODE_VERSION}-linux-x64.tar.gz" \
+      | tar -xz --strip-components=1 -C /opt/openvscode-server && \
+    chmod -R a+rX /opt/openvscode-server && \
     chmod 0777 /projects /home/dev /home/dev/.vscode-server /home/dev/.cache /tmp/che
 
 COPY bin/che-agent /usr/local/bin/che-agent

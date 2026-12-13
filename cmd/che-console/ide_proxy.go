@@ -283,6 +283,10 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 					port = 3100
 				}
 				target = &url.URL{Scheme: "http", Host: fmt.Sprintf("%s:%d", route.podIP, port)}
+				if hasSlash && rest == "" {
+					r2.URL.Path = "/ide/" + wsName
+					r2.URL.RawPath = ""
+				}
 			} else {
 				if hasSlash {
 					r2.URL.Path = "/" + rest
