@@ -79,14 +79,47 @@ sudo openvpn --config "$(terraform output -raw ovpn_config_path)"
 
 > **Using OpenTofu:** Replace `terraform` with `tofu` (`tofu init`, `tofu apply`, `sudo openvpn --config "$(tofu output -raw ovpn_config_path)"`). Both helper scripts (`onboard-workstation.sh` and `verify-lab.sh`) auto-detect `terraform` or `tofu` automatically.
 
-### Retrieving Console URL & Bootstrap Admin Credentials
+### Retrieving Console URL & Bootstrap Credentials (Zero Hardcoded Secrets)
 
-`onboard-workstation.sh` never prints secret tokens or passwords to stdout unless `--show-credentials` is explicitly passed. Inspect the private Console URL and generated admin password on demand:
+No AWS keys, passwords, SSH keys, or OpenVPN profiles are ever committed to Git (`terraform.tfvars`, `*.tfstate*`, and `generated/` are all `.gitignore`d). Authenticate to AWS strictly via your local environment (`export AWS_PROFILE=<your-profile>` or `aws sso login`), then retrieve the randomly generated lab credentials on demand:
 
 ```bash
-echo "Console URL: $(terraform output -raw console_url)"
-echo "Admin User:  $(terraform output -raw bootstrap_admin_email)"
-terraform output -raw bootstrap_admin_password ; echo
+echo "Console URL: $(tofu output -raw console_url)"
+echo "Admin User:  $(tofu output -raw bootstrap_admin_email)"
+tofu output -raw bootstrap_admin_password ; echo
+echo "Dev User:    $(tofu output -raw bootstrap_dev_email)"
+tofu output -raw bootstrap_dev_password ; echo
+```
+
+### Self-Service Workstation Onboarding (VS Code Remote-SSH + IntelliJ Gateway)
+
+Once OpenVPN (`tun0`) is connected, any developer can configure `~/.ssh/config` (`Host che.*`), install `che-ssh-auth`, and enable zero-egress `"remote.SSH.localServerDownload": "always"` in one command:
+
+```bash
+CONSOLE_URL="$(tofu output -raw console_url)"
+curl -fsSL "${CONSOLE_URL}/cli/install.sh" | sh
+```
+
+### Building & Enabling Isolated `in-pod` Workspaces + Sparse `ext4` Disk Images (`che-nfs-ext4`)
+
+To run workspaces inside isolated non-root Kubernetes pods (`uid=[100000, 599999]`, `PodSecurity=restricted`, OpenJDK 21 + Maven + Python 3 + OpenVSCode Server + `openssh-sftp-server`) backed by fast sparse `ext4` disk images over private NFSv4:
+
+```bash
+# 1. Build all 11 binaries from the repository root
+GOPROXY=off make build
+
+# 2. Build & import che-workspace:v2.0.2 (Dockerfile.workspace) into MicroK8s containerd on all nodes
+docker build -t docker.io/library/che-workspace:v2.0.2 -f Dockerfile.workspace .
+docker save docker.io/library/che-workspace:v2.0.2 -o /tmp/che-workspace-v2.0.2.tar
+# Copy & import onto each MicroK8s node:
+#   sudo microk8s ctr image import /tmp/che-workspace-v2.0.2.tar
+
+# 3. Install che-nfs-ext4-csi on each MicroK8s node & register StorageClass/che-nfs-ext4
+#    (serves /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org/csi.sock)
+sudo microk8s kubectl apply -f deploy/extensions/nfs-ext4-csi.yaml
+
+# 4. In the Console UI -> Deployment Settings, set Workspace StorageClass = che-nfs-ext4
+#    and set CHE_AGENT_EXECUTION_MODE=in-pod in /opt/che-microk8s/cfg/secrets.env.
 ```
 
 ---
