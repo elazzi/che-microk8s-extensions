@@ -470,7 +470,7 @@ func TestWorkspaces_LocalProcessSpawnEnsureAgentAndK8sTLSCA(t *testing.T) {
 	if _, err := NewHTTPK8sStorageProvisioner("https://127.0.0.1:6443", "tok", false, goodCA); err != nil {
 		t.Fatalf("expected valid CA PEM to succeed: %v", err)
 	}
-	if res := PodContainerResources(0, 0, true); res["limits"].(map[string]string)["cpu"] != "500m" {
+	if res := PodContainerResources(0, 0, true); res["limits"].(map[string]string)["cpu"] != "2000m" || res["limits"].(map[string]string)["memory"] != "2Gi" {
 		t.Fatalf("expected lab resource cap 500m, got %+v", res)
 	}
 	if res := PodContainerResources(0, 0, false); res["limits"].(map[string]string)["cpu"] != "4" {

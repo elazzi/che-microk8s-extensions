@@ -202,8 +202,8 @@ func (p *HTTPK8sStorageProvisioner) doJSON(ctx context.Context, method, path, co
 func PodContainerResources(cpu, memGiB int, labCap bool) map[string]any {
 	if labCap {
 		return map[string]any{
-			"requests": map[string]string{"cpu": "50m", "memory": "64Mi"},
-			"limits":   map[string]string{"cpu": "500m", "memory": "256Mi"},
+			"requests": map[string]string{"cpu": "100m", "memory": "128Mi"},
+			"limits":   map[string]string{"cpu": "2000m", "memory": "2Gi"},
 		}
 	}
 	if cpu <= 0 {
