@@ -1113,7 +1113,9 @@ function renderWorkspaceRow(w) {
     ? (sshRelayDefault ? 'Open in VS Code Remote-SSH (relay-first via che-ssh-relay)' : 'Open in VS Code Remote-SSH (direct-first with relay fallback)')
     : 'Start workspace and open in VS Code Remote-SSH';
   const browserIdeTitle = running ? 'Open Browser IDE (OpenVSCode)' : 'Start workspace and open Browser IDE (OpenVSCode)';
+  const jetbrainsTitle = running ? 'Open in IntelliJ IDEA (JetBrains Gateway Remote-SSH)' : 'Start workspace and open in IntelliJ IDEA (JetBrains Gateway)';
   const sshUri = `vscode://vscode-remote/ssh-remote+che.${encodeURIComponent(w.name)}${w.workDir}`;
+  const jetbrainsUri = `jetbrains-gateway://connect#type=ssh&host=che.${encodeURIComponent(w.name)}&user=che&port=22&projectPath=${encodeURIComponent(w.workDir)}&ideProductCode=IU`;
   const webIdeUrl = `${webOrigin}?folder=${encodeURIComponent(w.workDir)}`;
   const chkAttr = w.managed ? '' : ' disabled title="External host agent (managed by systemd)"';
   return `
@@ -1130,6 +1132,7 @@ function renderWorkspaceRow(w) {
       </td>
       <td class="right"><div class="actions">
         <a class="btn btn-sm btn-primary" href="${esc(sshUri)}" onclick="return openWorkspaceIDE(event,${jsArg(w.name)},'vscode',${jsArg(sshUri)},${running},${!!w.managed})" title="${esc(vscodeTitle)}">${icon('code')}<span><span class="lbl-long">Open in </span>VS Code</span></a>
+        <a class="btn btn-sm" href="${esc(jetbrainsUri)}" onclick="return openWorkspaceIDE(event,${jsArg(w.name)},'jetbrains',${jsArg(jetbrainsUri)},${running},${!!w.managed})" title="${esc(jetbrainsTitle)}" aria-label="Open in IntelliJ IDEA">${icon('layers')}<span class="lbl-narrow-hide">IntelliJ</span></a>
         <a class="btn btn-sm" href="${esc(webIdeUrl)}" target="_blank" rel="noopener" onclick="return openWorkspaceIDE(event,${jsArg(w.name)},'browser',${jsArg(webIdeUrl)},${running},${!!w.managed})" title="${esc(browserIdeTitle)}" aria-label="Browser IDE">${icon('globe')}<span class="lbl-narrow-hide">Browser IDE</span></a>
         <button class="btn btn-sm btn-icon" title="Build &amp; startup logs" aria-label="Logs" onclick="openLogsFor(${jsArg(w.name)})">${icon('terminal')}</button>
         <button class="btn btn-sm btn-icon" title="Share a port" aria-label="Port Share" onclick="openShareModal(${jsArg(w.name)})">${icon('share')}</button>
