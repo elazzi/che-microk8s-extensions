@@ -192,7 +192,9 @@ Host che.*
   IdentityFile ~/.ssh/che_ed25519
   CertificateFile ~/.ssh/che_ed25519-cert.pub
   IdentitiesOnly yes
-  StrictHostKeyChecking accept-new
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
   ServerAliveInterval 30
   ProxyCommand ${PROXY_WRAPPER} %n
 ${END_MARKER}
