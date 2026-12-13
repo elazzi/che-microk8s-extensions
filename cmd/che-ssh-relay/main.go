@@ -222,6 +222,31 @@ func buildHandler(cfg relayConfig) (*sshrelay.Relay, http.Handler, string, strin
 			}
 			_ = resp.Body.Close()
 		}
+
+		// 3. Fallback to /v1/workspaces (standalone heartbeat-registered che-agent such as lab-default on 127.0.0.1:2222)
+		if resp, err := doLifecycleGet("/v1/workspaces"); err == nil {
+			if resp.StatusCode == http.StatusOK {
+				var envelope struct {
+					Workspaces []struct {
+						Workspace string `json:"workspace"`
+						Actor     string `json:"actor"`
+						Stopped   bool   `json:"stopped"`
+					} `json:"workspaces"`
+				}
+				if json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&envelope) == nil {
+					for _, item := range envelope.Workspaces {
+						if !item.Stopped && strings.EqualFold(strings.TrimSpace(item.Workspace), key) {
+							ep := sshrelay.Endpoint{Workspace: item.Workspace, Host: "127.0.0.1", Port: 2222, OwnerUPN: item.Actor}
+							_ = resp.Body.Close()
+							cache.Store(key, cachedEndpoint{ep: ep, found: true, expiresAt: now.Add(5 * time.Second)})
+							return ep, true
+						}
+					}
+				}
+			}
+			_ = resp.Body.Close()
+		}
+
 		cache.Store(key, cachedEndpoint{found: false, expiresAt: now.Add(1500 * time.Millisecond)})
 		return sshrelay.Endpoint{}, false
 	})

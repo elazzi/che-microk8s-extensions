@@ -208,6 +208,32 @@ CFG_EOF
 mv "${TMP_CFG}" "${SSH_CONFIG}"
 chmod 0600 "${SSH_CONFIG}"
 
+# Air-gapped / zero-egress VS Code Remote-SSH setting: transfer vscode-server from workstation
+# over the SSH relay tunnel so private workspace pods never need outbound internet downloads.
+if command -v python3 >/dev/null 2>&1; then
+  for VSC_DIR in "${HOME}/.config/Code/User" "${HOME}/Library/Application Support/Code/User"; do
+    if [ -d "${VSC_DIR}" ]; then
+      python3 - "${VSC_DIR}/settings.json" <<'PY_VSC' >/dev/null 2>&1 || true
+import json, os, sys
+p = sys.argv[1]
+data = {}
+if os.path.exists(p):
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        sys.exit(0)
+if isinstance(data, dict) and data.get("remote.SSH.localServerDownload") != "always":
+    data["remote.SSH.localServerDownload"] = "always"
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+PY_VSC
+      echo "[che-cli] Configured remote.SSH.localServerDownload=always in ${VSC_DIR}/settings.json (zero workspace internet egress)."
+    fi
+  done
+fi
+
 echo ""
 echo "[che-cli] Installed ${BIN_PATH} and configured Host che.* in ${SSH_CONFIG}."
 echo "[che-cli] Ensure ${INSTALL_DIR} is on your PATH, then authenticate with:"
@@ -283,6 +309,21 @@ $MarkerEnd
 "@
 
 Set-Content -Path $SshConfig -Value ($Cleaned + [Environment]::NewLine + $Block) -Encoding UTF8
+
+# Air-gapped / zero-egress VS Code Remote-SSH setting: transfer vscode-server from workstation
+$VscUserDir = Join-Path $env:APPDATA "Code\User"
+if (Test-Path $VscUserDir) {
+    $VscSettings = Join-Path $VscUserDir "settings.json"
+    try {
+        $Obj = if (Test-Path $VscSettings) { Get-Content -Raw $VscSettings | ConvertFrom-Json } else { [PSCustomObject]@{} }
+        if ($Obj -and ($Obj.'remote.SSH.localServerDownload' -ne "always")) {
+            $Obj | Add-Member -Force -NotePropertyName "remote.SSH.localServerDownload" -NotePropertyValue "always"
+            $Obj | ConvertTo-Json -Depth 10 | Set-Content -Path $VscSettings -Encoding UTF8
+            Write-Host "[che-cli] Configured remote.SSH.localServerDownload=always in $VscSettings (zero workspace internet egress)."
+        }
+    } catch {}
+}
+
 Write-Host ""
 Write-Host "[che-cli] Installed $BinPath and configured Host che.* in $SshConfig."
 Write-Host "[che-cli] Next, authenticate with: che-ssh-auth login --ca-url $CaUrl"

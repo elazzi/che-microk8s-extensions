@@ -340,3 +340,33 @@ func TestRun_LiveSSHUpgradeTelemetryReportingAndTLS(t *testing.T) {
 		t.Fatalf("TLS relay run error: %v", err)
 	}
 }
+
+func TestBuildHandler_DynamicResolverFallbackToExternalWorkspaces(t *testing.T) {
+	lc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/workspaces":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"count":1,"workspaces":[{"workspace":"lab-default","actor":"admin@corp.internal","stopped":false}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer lc.Close()
+
+	_, mux, _, _ := buildHandler(relayConfig{
+		Addr:           ":0",
+		LifecycleURL:   lc.URL,
+		RelayToken:     "tok",
+		InternalToken:  "int-tok",
+		DevAllowUnauth: false,
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/ssh-relay/lab-default", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "che-ssh-relay")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code == http.StatusNotFound {
+		t.Fatalf("expected /v1/workspaces fallback to resolve lab-default (not 404), got 404")
+	}
+}

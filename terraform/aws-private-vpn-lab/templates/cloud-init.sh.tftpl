@@ -612,6 +612,7 @@ mkdir -p \
   /opt/che-microk8s/state/vscode-extensions \
   /opt/che-microk8s/workspaces/lab-default/projects \
   /opt/openvscode-server
+ln -sfn /opt/che-microk8s/workspaces/lab-default/projects /projects
 chmod 0755 /opt/che-microk8s /opt/che-microk8s/bin /opt/openvscode-server
 chmod 0700 /opt/che-microk8s/ca /opt/che-microk8s/cfg /opt/che-microk8s/state /opt/che-microk8s/workspaces
 
