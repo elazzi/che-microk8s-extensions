@@ -177,6 +177,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runStdio(args[1:], stdin, stdout, stderr)
 	case "ssh":
 		return runSSH(args[1:], stdout, stderr)
+	case "doctor":
+		return runDoctor(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil

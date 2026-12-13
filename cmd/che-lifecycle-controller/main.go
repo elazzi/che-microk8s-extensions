@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/elazzi/che-microk8s-extensions/pkg/autotls"
 	"github.com/elazzi/che-microk8s-extensions/pkg/lifecycle"
 	"github.com/elazzi/che-microk8s-extensions/pkg/workspaces"
 )
@@ -54,6 +55,8 @@ func parseConfig(args []string, errOut io.Writer) (lifecycleConfig, error) {
 	fs.StringVar(&c.RelayAuthToken, "relay-token", os.Getenv("CHE_SSH_RELAY_TOKEN"), "Bearer token (or active che_sa_* service account token) required at /v1/ssh-relay/<ws> HTTP Upgrade edge")
 	fs.StringVar(&c.TLSCert, "tls-cert", os.Getenv("LIFECYCLE_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
 	fs.StringVar(&c.TLSKey, "tls-key", os.Getenv("LIFECYCLE_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
+	fs.BoolVar(&c.AutoTLS, "auto-tls", envBool("LIFECYCLE_AUTO_TLS", false), "Auto-generate a self-signed ECDSA P-256 TLS 1.3 certificate when --tls-cert/--tls-key are unset")
+	fs.StringVar(&c.AutoTLSDir, "auto-tls-dir", os.Getenv("LIFECYCLE_AUTO_TLS_DIR"), "Directory to persist auto-generated TLS 1.3 cert/key (defaults to --state-dir)")
 	fs.StringVar(&c.WorkspacesRoot, "workspaces-root", os.Getenv("CHE_WORKSPACES_ROOT"), "Optional directory where newly created workspaces store persistent /projects folders")
 	fs.StringVar(&c.AgentBin, "agent-bin", os.Getenv("CHE_AGENT_BIN"), "Optional che-agent binary path spawned per newly created workspace")
 	fs.StringVar(&c.CAPubKeyFile, "ca-pubkey-file", os.Getenv("CHE_SSH_CA_PUBKEY_FILE"), "Optional SSH CA public key passed to spawned che-agent instances")
@@ -152,6 +155,18 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			log.Printf("close lifecycle app: %v", cerr)
 		}
 	}()
+
+	if cfg.TLSCert == "" && cfg.TLSKey == "" && cfg.AutoTLS {
+		dir := strings.TrimSpace(cfg.AutoTLSDir)
+		if dir == "" {
+			dir = strings.TrimSpace(cfg.StateDir)
+		}
+		certPath, keyPath, tlsErr := autotls.EnsureSelfSignedCert(dir, "Eclipse Che Lifecycle Controller (Auto-TLS)")
+		if tlsErr != nil {
+			return fmt.Errorf("auto-tls setup: %w", tlsErr)
+		}
+		cfg.TLSCert, cfg.TLSKey = certPath, keyPath
+	}
 
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {

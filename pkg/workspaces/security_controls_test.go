@@ -455,3 +455,106 @@ func TestValidateDotfilesRepoURLAndPostStartPropagation(t *testing.T) {
 		t.Fatalf("expected dotfiles and post_start persisted, got %+v", ws)
 	}
 }
+
+func TestAdvancedOps_EnvSecretsUpgradeCloneAndOOMAlert(t *testing.T) {
+	var alertCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pods/ws-") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":{"phase":"Running","containerStatuses":[{"ready":false,"restartCount":4,"lastState":{"terminated":{"reason":"OOMKilled"}}}]}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":{"phase":"Running","podIP":"10.1.0.9"}}`))
+	}))
+	defer srv.Close()
+
+	prov, _ := NewHTTPK8sStorageProvisioner(srv.URL, "tok", true, "")
+	tpls := templates.NewRegistry(nil)
+	_, _ = tpls.Publish(templates.TemplateVersion{
+		TemplateName:       "adv-tpl",
+		Version:            "v1.0.0",
+		ContainerImage:     "docker.io/library/che-workspace:v2.0.2",
+		AllowedEntraGroups: []string{"devs"},
+	})
+	mgr := NewManager(Config{
+		WorkspacesRoot:       t.TempDir(),
+		Templates:            tpls,
+		K8sStorage:           prov,
+		SecretsEncryptionKey: "test-master-secret-key",
+		OnPodAlert: func(_ *Workspace, h PodHealth) {
+			if h.OOMKilled {
+				alertCount.Add(1)
+			}
+		},
+	})
+	ws, err := mgr.Create(CreateRequest{Name: "orig", TemplateName: "adv-tpl"}, "alice@corp.internal", []string{"devs"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	h := mgr.HTTPHandler()
+
+	// 1. Encrypted env secrets: PUT stores ciphertext, GET returns keys only (never plaintext!), reserved key blocked.
+	reqBadKey := httptest.NewRequest(http.MethodPut, "/v1/ws/"+ws.Name+"/secrets", bytes.NewBufferString(`{"env":{"CHE_INTERNAL":"nope"}}`))
+	reqBadKey.Header.Set("X-Forwarded-Email", "alice@corp.internal")
+	recBadKey := httptest.NewRecorder()
+	h.ServeHTTP(recBadKey, reqBadKey)
+	if recBadKey.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for reserved CHE_* env key, got %d", recBadKey.Code)
+	}
+
+	reqPut := httptest.NewRequest(http.MethodPut, "/v1/ws/"+ws.Name+"/secrets", bytes.NewBufferString(`{"env":{"NPM_TOKEN":"super-secret-123"}}`))
+	reqPut.Header.Set("X-Forwarded-Email", "alice@corp.internal")
+	recPut := httptest.NewRecorder()
+	h.ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK || strings.Contains(recPut.Body.String(), "super-secret-123") {
+		t.Fatalf("unexpected PUT secrets response: %d %s", recPut.Code, recPut.Body.String())
+	}
+	storedWS, _ := mgr.Get(ws.Name)
+	dec := mgr.decryptedEnvForWorkspace(storedWS)
+	if dec["NPM_TOKEN"] != "super-secret-123" {
+		t.Fatalf("expected decrypted NPM_TOKEN, got %v", dec)
+	}
+
+	// 2. Template drift upgrade: publish v1.1.0, call POST /v1/ws/<name>/upgrade
+	_, _ = tpls.Publish(templates.TemplateVersion{
+		TemplateName:       "adv-tpl",
+		Version:            "v1.1.0",
+		ContainerImage:     "docker.io/library/che-workspace-java21:v2.0.2",
+		AllowedEntraGroups: []string{"devs"},
+		Active:             true,
+	})
+	reqUpg := httptest.NewRequest(http.MethodPost, "/v1/ws/"+ws.Name+"/upgrade", nil)
+	reqUpg.Header.Set("X-Forwarded-Email", "alice@corp.internal")
+	reqUpg.Header.Set("X-Forwarded-Groups", "devs")
+	recUpg := httptest.NewRecorder()
+	h.ServeHTTP(recUpg, reqUpg)
+	if recUpg.Code != http.StatusOK {
+		t.Fatalf("expected 200 on upgrade, got %d: %s", recUpg.Code, recUpg.Body.String())
+	}
+	upgraded, _ := mgr.Get(ws.Name)
+	if upgraded.TemplateVersion != "v1.1.0" || upgraded.ContainerImage != "docker.io/library/che-workspace-java21:v2.0.2" {
+		t.Fatalf("upgrade did not update version/image: %+v", upgraded)
+	}
+
+	// 3. Workspace clone: POST /v1/ws/<name>/clone
+	reqClone := httptest.NewRequest(http.MethodPost, "/v1/ws/"+ws.Name+"/clone", bytes.NewBufferString(`{"name":"exp-branch"}`))
+	reqClone.Header.Set("X-Forwarded-Email", "alice@corp.internal")
+	reqClone.Header.Set("X-Forwarded-Groups", "devs")
+	recClone := httptest.NewRecorder()
+	h.ServeHTTP(recClone, reqClone)
+	if recClone.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on clone, got %d: %s", recClone.Code, recClone.Body.String())
+	}
+
+	// 4. Proactive OOM alert deduplicated across repeated checks
+	if n := mgr.CheckPodHealthAndAlert(context.Background()); n == 0 {
+		t.Fatal("expected OOM alert on first check")
+	}
+	if n := mgr.CheckPodHealthAndAlert(context.Background()); n != 0 {
+		t.Fatalf("expected deduplicated 0 alerts on second check, got %d", n)
+	}
+	if alertCount.Load() == 0 {
+		t.Fatal("expected OnPodAlert callback invoked")
+	}
+}

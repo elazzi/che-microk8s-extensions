@@ -53,9 +53,11 @@ type Workspace struct {
 	TemplateName      string    `json:"template_name"`
 	TemplateVersion   string    `json:"template_version"`
 	ContainerImage    string    `json:"container_image,omitempty"`
-	DotfilesRepo      string    `json:"dotfiles_repo,omitempty"`
-	PostStartScript   string    `json:"post_start_script,omitempty"`
-	Preset            string    `json:"preset,omitempty"`
+	DotfilesRepo      string            `json:"dotfiles_repo,omitempty"`
+	PostStartScript   string            `json:"post_start_script,omitempty"`
+	EnvSecretKeys     []string          `json:"env_secret_keys,omitempty"`
+	EncryptedEnv      map[string]string `json:"-"`
+	Preset            string            `json:"preset,omitempty"`
 	CopilotPolicy     string    `json:"copilot_policy"`
 	CPU               int       `json:"cpu"`
 	MemoryGiB         int       `json:"memory_gib"`
@@ -144,6 +146,8 @@ type Config struct {
 	Audit              audit.Recorder
 	Persister             KeyValuePersister
 	CreateRateLimitPerMin int
+	SecretsEncryptionKey  string
+	OnPodAlert            func(ws *Workspace, health PodHealth)
 	IsTeamLeaderOf        func(leaderUPN, memberUPN string) bool
 	OnChange              func(event string, ws *Workspace)
 }
@@ -154,6 +158,7 @@ type Manager struct {
 	mu                   sync.RWMutex
 	items                map[string]*Workspace
 	procs                map[string]*exec.Cmd
+	alertedPods          map[string]bool
 	stateFile            string
 	lastRev              uint64
 	lastSync             time.Time
@@ -1339,8 +1344,11 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 			InPodAgent:           inPod,
 			EnforceNetworkPolicy: m.effectiveEnforceNetworkPolicy(),
 			CAPubKeyPEM:          caPubPEM,
-			ContainerImage: startImg,
-			EffectiveQuota: effQuota,
+			ContainerImage:       startImg,
+			DotfilesRepo:         cp.DotfilesRepo,
+			PostStartScript:      cp.PostStartScript,
+			ExtraEnv:             m.decryptedEnvForWorkspace(&cp),
+			EffectiveQuota:       effQuota,
 		})
 		if err == nil && inPod {
 			for i := 0; i < 30; i++ {
@@ -1751,6 +1759,74 @@ func (m *Manager) HTTPHandler() http.Handler {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(ws)
+
+		case r.Method == http.MethodPost && action == "upgrade":
+			ws, err := m.UpgradeTemplate(r.Context(), name, actor, groups, isAdmin)
+			if err != nil {
+				http.Error(w, err.Error(), httpStatusForWorkspaceErr(err, http.StatusBadRequest))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ws)
+
+		case r.Method == http.MethodPost && action == "clone":
+			if !m.allowWorkspaceCreate(actor) {
+				m.recordAudit("workspace.create.rate_limited", actor, name, "denied", "per-user clone rate limit exceeded")
+				w.Header().Set("Retry-After", "60")
+				http.Error(w, ErrRateLimited.Error(), http.StatusTooManyRequests)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			var req struct {
+				Name string `json:"name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			ws, err := m.Clone(r.Context(), name, req.Name, actor, groups, isAdmin)
+			if err != nil {
+				code := httpStatusForWorkspaceErr(err, http.StatusBadRequest)
+				if strings.Contains(err.Error(), "quota") {
+					code = http.StatusForbidden
+				}
+				http.Error(w, err.Error(), code)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(ws)
+
+		case action == "secrets":
+			switch r.Method {
+			case http.MethodGet:
+				keys, err := m.ListEnvSecretKeys(name, actor, isAdmin)
+				if err != nil {
+					http.Error(w, err.Error(), httpStatusForWorkspaceErr(err, http.StatusBadRequest))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"workspace": strings.ToLower(strings.TrimSpace(name)), "keys": keys})
+			case http.MethodPut, http.MethodPost:
+				r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+				var req struct {
+					Env map[string]string `json:"env"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				keys, err := m.SetEnvSecrets(name, req.Env, actor, isAdmin)
+				if err != nil {
+					http.Error(w, err.Error(), httpStatusForWorkspaceErr(err, http.StatusBadRequest))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"workspace": strings.ToLower(strings.TrimSpace(name)), "keys": keys})
+			case http.MethodDelete:
+				k := strings.TrimSpace(r.URL.Query().Get("key"))
+				keys, err := m.DeleteEnvSecret(name, k, actor, isAdmin)
+				if err != nil {
+					http.Error(w, err.Error(), httpStatusForWorkspaceErr(err, http.StatusBadRequest))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"workspace": strings.ToLower(strings.TrimSpace(name)), "keys": keys})
+			default:
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			}
 
 		case r.Method == http.MethodPost && action == "stop":
 			ws, err := m.stopWithRole(name, actor, isAdmin)

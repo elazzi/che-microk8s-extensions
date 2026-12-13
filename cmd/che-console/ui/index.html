@@ -1301,6 +1301,9 @@ function renderWorkspaceRow(w) {
         <button class="btn btn-sm btn-icon" title="Build &amp; startup logs" aria-label="Logs" onclick="openLogsFor(${jsArg(w.name)})">${icon('terminal')}</button>
         <button class="btn btn-sm btn-icon" title="Share a port" aria-label="Port Share" onclick="openShareModal(${jsArg(w.name)})">${icon('share')}</button>
         ${w.managed && isOwnerOrAdmin ? `<button class="btn btn-sm" title="Expand dedicated workspace PVC (grow-only)" onclick="resizeWorkspaceStorage(${jsArg(w.name)},${Number(w.storageGiB||10)})">+Disk</button>` : ''}
+        ${w.managed && isOwnerOrAdmin ? `<button class="btn btn-sm" title="Clone workspace into a new branch/experiment" onclick="cloneWorkspace(${jsArg(w.name)})">Clone</button>` : ''}
+        ${w.managed && isOwnerOrAdmin ? `<button class="btn btn-sm" title="Manage AES-256-GCM encrypted workspace env secrets" onclick="manageWorkspaceSecrets(${jsArg(w.name)})">Env</button>` : ''}
+        ${w.managed && isOwnerOrAdmin && w.template ? `<button class="btn btn-sm" title="Upgrade pod to latest active template version (retains PVC)" onclick="upgradeWorkspaceTemplate(${jsArg(w.name)})">Upgrade</button>` : ''}
         ${lifecycle}
       </div></td>
     </tr>`;
@@ -3036,6 +3039,55 @@ async function resizeWorkspaceStorage(name, currentGiB) {
   }
   toast(`Expanded "${name}" disk to ${nextGiB} GiB.`);
   await refreshAll();
+}
+
+async function upgradeWorkspaceTemplate(name) {
+  if (!confirm(`Upgrade "${name}" to the latest active template version? Its dedicated persistent disk will be preserved.`)) return;
+  const r = await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/upgrade`, { method: 'POST' });
+  if (!r.ok) { toast(`Upgrade failed: ${await r.text()}`, 'error'); return; }
+  const ws = await r.json().catch(() => ({}));
+  toast(`Upgraded "${name}" to ${ws.template_version || 'latest'}.`);
+  await refreshAll();
+}
+
+async function cloneWorkspace(name) {
+  const custom = prompt(`Clone workspace "${name}" into a new workspace.\nEnter custom suffix (server enforces <user>-<uid>-<suffix>):`, 'clone');
+  if (custom === null) return;
+  const r = await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/clone`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: custom.trim() || 'clone' }),
+  });
+  if (!r.ok) { toast(`Clone failed: ${await r.text()}`, 'error'); return; }
+  const ws = await r.json().catch(() => ({}));
+  toast(`Cloned "${name}" -> "${ws.name || custom}".`);
+  await refreshAll();
+}
+
+async function manageWorkspaceSecrets(name) {
+  const cur = await getJSON(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/secrets`, { keys: [] });
+  const existing = (cur && Array.isArray(cur.keys) && cur.keys.length) ? cur.keys.join(', ') : '(none)';
+  const pair = prompt(`Encrypted env secrets for "${name}" (AES-256-GCM).\nExisting keys: ${existing}\n\nEnter KEY=VALUE to set/update (or "-KEY" to delete):`);
+  if (!pair || !pair.trim()) return;
+  const trimmed = pair.trim();
+  if (trimmed.startsWith('-')) {
+    const k = trimmed.slice(1).trim();
+    const r = await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/secrets?key=${encodeURIComponent(k)}`, { method: 'DELETE' });
+    if (!r.ok) { toast(`Delete secret failed: ${await r.text()}`, 'error'); return; }
+    toast(`Deleted secret "${k}" from "${name}".`);
+    return;
+  }
+  const idx = trimmed.indexOf('=');
+  if (idx <= 0) { toast('Format must be KEY=VALUE (or -KEY to delete).', 'error'); return; }
+  const k = trimmed.slice(0, idx).trim();
+  const v = trimmed.slice(idx + 1);
+  const r = await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/secrets`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ env: { [k]: v } }),
+  });
+  if (!r.ok) { toast(`Save secret failed: ${await r.text()}`, 'error'); return; }
+  toast(`Saved encrypted secret "${k}" for "${name}" (applied on next pod start).`);
 }
 
 function formatBuildLogEntry(e) {

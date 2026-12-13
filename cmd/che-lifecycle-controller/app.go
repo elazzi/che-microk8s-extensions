@@ -64,6 +64,8 @@ type lifecycleConfig struct {
 	RelayAuthToken      string
 	TLSCert             string
 	TLSKey              string
+	AutoTLS             bool
+	AutoTLSDir          string
 	WorkspacesRoot      string
 	AgentBin            string
 	CAPubKeyFile        string
@@ -363,9 +365,23 @@ func buildLifecycleHandler(cfg lifecycleConfig, deps lifecycleDeps) (*lifecycleA
 		Quotas:             a.quotaMgr,
 		Relay:              a.sshRelay,
 		BuildLogs:          a.buildLogs,
-		Audit:              auditLogger,
-		Persister:          a.haStore,
-		IsTeamLeaderOf:     a.groupStore.IsLeaderOfUser,
+		Audit:                auditLogger,
+		Persister:            a.haStore,
+		SecretsEncryptionKey: cfg.InternalAPIToken,
+		OnPodAlert: func(ws *workspaces.Workspace, h workspaces.PodHealth) {
+			if a.notifier == nil || ws == nil {
+				return
+			}
+			_ = a.notifier.Send(context.Background(), notify.Notification{
+				Event:     "workspace.pod.health_alert",
+				Severity:  "warning",
+				Recipient: ws.OwnerUPN,
+				Workspace: ws.Name,
+				Title:     fmt.Sprintf("Workspace %s pod health alert (%s)", ws.Name, h.Reason),
+				Message:   fmt.Sprintf("Pod %s phase=%s oom_killed=%v restarts=%d reason=%s", h.PodName, h.Phase, h.OOMKilled, h.RestartCount, h.Reason),
+			})
+		},
+		IsTeamLeaderOf: a.groupStore.IsLeaderOfUser,
 		OnChange: func(ev string, ws *workspaces.Workspace) {
 			if ev == "workspace.deleted" && ws != nil {
 				// Purge stale heartbeats so deleted workspaces never reappear as ghost EXTERNAL rows.

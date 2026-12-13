@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: EPL-2.0
+# Kubernetes PodDisruptionBudgets ensuring zero-downtime rolling upgrades and node drains
+# across all active-active Eclipse Che Enterprise control-plane and gateway deployments.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: che-lifecycle-controller-pdb
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-lifecycle-controller
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: che-console-pdb
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-console
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: che-ssh-relay-pdb
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-ssh-relay
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: che-ssh-ca-pdb
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-ssh-ca
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: che-policy-webhook-pdb
+  namespace: che-extensions
+  labels:
+    app.kubernetes.io/part-of: che-microk8s-extensions
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: che-policy-webhook

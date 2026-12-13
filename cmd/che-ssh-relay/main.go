@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/elazzi/che-microk8s-extensions/pkg/autotls"
 	"github.com/elazzi/che-microk8s-extensions/pkg/sshrelay"
 )
 
@@ -50,6 +51,8 @@ type relayConfig struct {
 	DevAllowUnauth    bool
 	TLSCert           string
 	TLSKey            string
+	AutoTLS           bool
+	AutoTLSDir        string
 }
 
 func envOr(k, fb string) string {
@@ -123,6 +126,8 @@ func parseConfig(args []string) (relayConfig, error) {
 	fs.BoolVar(&cfg.DevAllowUnauth, "dev-allow-unauthenticated", false, "Allow unauthenticated relay requests ONLY in isolated local dev tests")
 	fs.StringVar(&cfg.TLSCert, "tls-cert", os.Getenv("CHE_SSH_RELAY_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
 	fs.StringVar(&cfg.TLSKey, "tls-key", os.Getenv("CHE_SSH_RELAY_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
+	fs.BoolVar(&cfg.AutoTLS, "auto-tls", strings.EqualFold(envOr("CHE_SSH_RELAY_AUTO_TLS", "false"), "true"), "Auto-generate a self-signed ECDSA P-256 TLS 1.3 certificate when --tls-cert/--tls-key are unset")
+	fs.StringVar(&cfg.AutoTLSDir, "auto-tls-dir", os.Getenv("CHE_SSH_RELAY_AUTO_TLS_DIR"), "Directory to persist auto-generated TLS 1.3 cert/key")
 
 	if err := fs.Parse(args); err != nil {
 		return relayConfig{}, err
@@ -320,6 +325,13 @@ func runServer(ctx context.Context, cfg relayConfig, ready chan<- string) error 
 		ready <- ln.Addr().String()
 	}
 
+	if cfg.TLSCert == "" && cfg.TLSKey == "" && cfg.AutoTLS {
+		certPath, keyPath, tlsErr := autotls.EnsureSelfSignedCert(strings.TrimSpace(cfg.AutoTLSDir), "Eclipse Che SSH Relay (Auto-TLS)")
+		if tlsErr != nil {
+			return fmt.Errorf("auto-tls setup: %w", tlsErr)
+		}
+		cfg.TLSCert, cfg.TLSKey = certPath, keyPath
+	}
 	log.Printf("che-ssh-relay stateless gateway listening on %s (instance=%s lifecycle=%s tls=%v)", ln.Addr().String(), instanceID, lcBase, cfg.TLSCert != "")
 	if cfg.TLSCert != "" && cfg.TLSKey != "" {
 		err = srv.ServeTLS(ln, cfg.TLSCert, cfg.TLSKey)

@@ -12,3 +12,4 @@ resources:
   - ssh-relay.yaml
   - pod-sync.yaml
   - sample-templates.yaml
+  - ha-resilience.yaml

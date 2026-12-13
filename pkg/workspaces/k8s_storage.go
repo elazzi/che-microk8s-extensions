@@ -103,6 +103,7 @@ type K8sVolumeSpec struct {
 	ContainerImage        string
 	DotfilesRepo          string
 	PostStartScript       string
+	ExtraEnv              map[string]string
 	Command               []string
 	SnapshotName          string
 	SnapshotClass         string
@@ -536,6 +537,13 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 	}
 	if ps := strings.TrimSpace(spec.PostStartScript); ps != "" {
 		envVars = append(envVars, map[string]string{"name": "CHE_POST_START_SCRIPT", "value": ps})
+	}
+	if len(spec.ExtraEnv) > 0 {
+		for _, k := range sortedMapKeys(spec.ExtraEnv) {
+			if !isReservedEnvKey(k) {
+				envVars = append(envVars, map[string]string{"name": k, "value": spec.ExtraEnv[k]})
+			}
+		}
 	}
 	container := map[string]any{
 		"name":            "workspace",

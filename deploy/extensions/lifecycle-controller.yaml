@@ -27,6 +27,13 @@ spec:
         app.kubernetes.io/part-of: che-microk8s-extensions
     spec:
       serviceAccountName: che-lifecycle-controller
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: che-lifecycle-controller
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

@@ -26,6 +26,13 @@ spec:
         app.kubernetes.io/part-of: che-microk8s-extensions
     spec:
       serviceAccountName: che-ssh-relay
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: che-ssh-relay
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
