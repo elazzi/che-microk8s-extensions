@@ -22,14 +22,15 @@ Source files, `go.mod`, `Makefile`, `terraform/aws-private-vpn-lab/`, and `chart
 
 ## Project Overview & Baseline
 
-| Item | Value (`2026-12-12`) |
+| Item | Value (`2026-12-13`) |
 | :--- | :--- |
 | **Remote** | `https://github.com/elazzi/che-microk8s-extensions.git` (`main`) |
-| **Release Baseline** | `v2.0.1` (Chart `2.0.1`, `consoleVersion = "v2.0.1"`, 300-User × 50M-LOC Scale + Full Security & CVE Hardening) |
-| **Go Binaries (`cmd/`)** | 10 (`che-agent`, `che-console`, `che-copilot-egress-proxy`, `che-lifecycle-controller`, `che-local-oidc`, `che-pod-sync`, `che-policy-webhook`, `che-ssh-auth` + `.exe`, `che-ssh-ca`, `che-ssh-relay`) |
-| **Go Packages (`pkg/`)** | 28 (`29/29` packages tested under `go test -race` including `cmd/che-console`, `pkg/netguard`, `pkg/store`, `pkg/scalebench`; `0` OSV CVEs) |
-| **Terraform IaC** | `terraform/aws-private-vpn-lab/` (Terraform & OpenTofu `>= 1.6.0`, verified `8/8` live checks via `scripts/verify-lab.sh`) |
-| **Companion Repos (`elazzi/*`)** | `che-dashboard` (`4b8a0c4`), `che-operator` (`f94e196`), `devworkspace-operator`, `che` |
+| **Release Baseline** | `v2.0.2` (Chart `2.0.2`, `consoleVersion = "v2.0.2"`, 400-Session HA + 50M-LOC Scale + Zero-Trust Security + Sparse `ext4` CSI) |
+| **Go Binaries (`cmd/`)** | 11 (`che-agent`, `che-console`, `che-copilot-egress-proxy`, `che-lifecycle-controller`, `che-local-oidc`, `che-nfs-ext4-csi`, `che-pod-sync`, `che-policy-webhook`, `che-ssh-auth` + `.exe`, `che-ssh-ca`, `che-ssh-relay`) |
+| **Go Packages** | 38 (`38/38` packages pass `GOPROXY=off go test -race ./...`, `>= 85.0%` coverage gate, `0` OSV CVEs) |
+| **Workspace Image** | `Dockerfile.workspace` (`docker.io/library/che-workspace:v2.0.2`: Ubuntu 24.04, OpenJDK 21 + Maven, Python 3, OpenVSCode Server `v1.95.3`, `openssh-sftp-server`, `chmod 0666 /etc/passwd`, `che-agent`) |
+| **Terraform IaC** | `terraform/aws-private-vpn-lab/` (Multi-node MicroK8s + 100 GiB gp3 NFSv4 + Client VPN, verified `8/8` `verify-lab.sh` + 400-session load + 3-user Chrome CDP; currently torn down `\$0/hr`) |
+| **Companion Repos (`elazzi/*`)** | `che-dashboard` (`4b8a0c4`), `che-operator` (`f94e196`), `devworkspace-operator`, `che` (`ebc4432`) |
 
 ---
 
@@ -39,8 +40,9 @@ Source files, `go.mod`, `Makefile`, `terraform/aws-private-vpn-lab/`, and `chart
 
 | Binary | Responsibility |
 | :--- | :--- |
-| `cmd/che-console/` | Enterprise Portal (`:18088` / TLS 1.3), `bcrypt` local/SCIM auth + `/login` rate limiting + CSRF/CSWSH + CSP/HSTS/nosniff headers (`auth.go`), Entra ID OIDC + PKCE `S256` + `nonce` (`oidc.go`), XSW-hardened SAML 2.0 SP (`saml.go`), unconditional HTTP+WS owner-checked `/ide/<workspace>/` Browser VS Code proxy (`ide_proxy.go`), `/v1/bootstrap` + `EventSource` SSE SPA (`ui/index.html`). |
-| `cmd/che-lifecycle-controller/` | Control-plane API (default `127.0.0.1:8090`, gated by `X-Che-Internal-Token` / `CHE_INTERNAL_API_TOKEN` or scoped `che_sa_*`): workspace CRUD, K8s PVC & per-namespace `RoleBinding` provisioner, PowerStore `MaxClones: 32` prebuilds, PostgreSQL 16 HA store + `che_leader_leases`, `/v1/bootstrap`, `/v1/events/stream` SSE, templates/presets, quotas, SCIM 2.0, groups, port shares, 10 MCP tools (`/mcp`), and JSONL SIEM audit sink. |
+| `cmd/che-console/` | Enterprise Portal (`:18088` / TLS 1.3), `bcrypt` local/SCIM auth + `/login` rate limiting + CSRF/CSWSH + CSP/HSTS/nosniff headers (`auth.go`), Entra ID OIDC + PKCE `S256` + `nonce` (`oidc.go`), XSW-hardened SAML 2.0 SP (`saml.go`), self-service `/cli/` installer (`cli_install.go`: `install.sh`, `install.ps1`, `SHA256SUMS`, `localServerDownload: always`), pooled `512`-conn HTTP+WS owner-checked `/ide/<workspace>/` Browser IDE proxy (`ide_proxy.go`), multi-window VS Code (`?windowId=_blank`) + IntelliJ Gateway + guided 3-step Template Builder + inline User Directory + Security Posture Scorecard SPA (`ui/index.html`). |
+| `cmd/che-lifecycle-controller/` | Control-plane API (default `127.0.0.1:8090`, gated by `X-Che-Internal-Token` or scoped `che_sa_*`): workspace CRUD with server-enforced `<username>-<uid>-<customtext>` naming, K8s PVC + per-namespace `RoleBinding` + `NetworkPolicy/che-workspace-isolation` provisioner, OCI image registry allowlist, Port-Share visibility ceiling + live PodIP resolution, `POST /v1/ws/stop-by-owner` kill-switch, 32-worker batched in-pod heartbeat scraper (`RecordActivityBatch`), Prometheus `/metrics`, PostgreSQL 16 HA (`MaxOpenConns: 64`) + `che_leader_leases`, `/v1/bootstrap`, `/v1/events/stream` SSE, templates/presets, quotas, SCIM 2.0, groups, 10 MCP tools (`/mcp`), and SIEM `CSV`/`JSONL` audit export. |
+| `cmd/che-nfs-ext4-csi/` | Zero-dependency Kubernetes CSI v1 driver (`nfs-ext4.che.eclipse.org`, pure Go 1.26 stdlib `h2c` gRPC + protobuf) mapping each workspace RWO PVC (`StorageClass/che-nfs-ext4`, `deploy/extensions/nfs-ext4-csi.yaml`) to a dedicated sparse `ext4` disk image (`/srv/che-shared-nfs/disks/<pv>.img`) loop-mounted onto `/projects` on worker nodes (`0.22s` for 2,000 files, preserving `PodSecurity=restricted` and cross-node mobility). |
 | `cmd/che-ssh-relay/` | Stateless, horizontally scalable (`3+` replicas, `:8092`/`:18092`) HTTP `101 Upgrade: che-ssh-relay/v1` wildcard SSH gateway dynamically resolving `<ws> -> PodIP:SSHPort` via `X-Che-Internal-Token` with `TCP_NODELAY` & `64 KiB` `sync.Pool` buffers. |
 | `cmd/che-agent/` | In-workspace static Ed25519 certificate-only SSH/SFTP server (`:2222`, `force-command` + env allowlist + loopback `direct-tcpip`), 50M-LOC Git/watcher bootstrapper (`O_NOFOLLOW`), and loopback activity daemon (`127.0.0.1:3333`/`:13333`). |
 | `cmd/che-ssh-ca/` | Verifies RS256 Entra ID OIDC JWTs (`iss` + `aud` mandatory, RSA `>= 2048`, `/v1/scim/revoked` check) and signs 8-hour `ssh-ed25519-cert-v01@openssh.com` user certificates (`permit-agent-forwarding` disabled by default). |
@@ -94,6 +96,24 @@ Source files, `go.mod`, `Makefile`, `terraform/aws-private-vpn-lab/`, and `chart
 12. **AWS Client VPN `.ovpn` `remote-random-hostname`, Terraform `.tftpl` Escaping & GitHub `workflow` Scope:**
     - Strip leading `*.` (`trimprefix(dns_name, "*.")`) in `.ovpn` configs using `remote-random-hostname` so OpenVPN 2.7 resolves `<hex>.cvpn-endpoint-...` cleanly.
     - Escape all bash `${VAR}` expansions as `$${VAR}` inside Terraform `.tftpl` files, and store GitHub Actions templates in `ci/github-actions-*.yml` when pushing with OAuth tokens lacking `workflow` scope (`.github/dependabot.yml` works without `workflow` scope).
+13. **OpenSSH 9+/10+ `scp` SFTP Subsystem & Arbitrary Pod UID `/etc/passwd` Registration (`Dockerfile.workspace`, `pkg/workspaces/k8s_storage.go`):**
+    - OpenSSH 9+/10+ `scp` (used by VS Code's `remote.SSH.localServerDownload: "always"`) defaults to the `sftp` subsystem. `che-agent` requires **both** `/usr/lib/openssh/sftp-server` (`openssh-sftp-server`) **and** the pod's unique non-root UID `[100000, 599999]` registered in `/etc/passwd` (`chmod 0666 /etc/passwd` + runtime append on boot) — otherwise `sftp-server` exits with `No user found for uid <N>`.
+14. **NFSv4 Small-File & `subPath` Pitfalls → Sparse `ext4` Disk Images (`cmd/che-nfs-ext4-csi`, `deploy/extensions/nfs-ext4-csi.yaml`):**
+    - Multiple `subPath` mounts on NFSv4 cause `CreateContainerConfigError`, and unpacking 4,500 tiny `vscode-server` files directly over NFSv4 takes 2–3 minutes. Use a single `/projects` mount (`HOME=/projects/.home`) backed by `StorageClass/che-nfs-ext4` (sparse `ext4` disk image loop-mounted by `che-nfs-ext4-csi` — `2,000` files in `0.22s`).
+15. **Lab Pod Memory Limit Floor (`pkg/workspaces/k8s_storage.go`):**
+    - Never cap `lab_resource_cap` memory below `2Gi` (`256Mi` causes immediate cgroup OOM-thrashing / unresponsive UI when clicking "Yes, I trust the authors" in VS Code). Keep compact `requests` (`100m` / `128Mi`) with `2000m` / `2Gi` burst `limits`.
+16. **OpenVSCode `--server-base-path /ide/<ws>` Trailing-Slash Quirk (`cmd/che-console/ide_proxy.go`):**
+    - In-pod OpenVSCode Server returns `200` on `/ide/<ws>` and `404` on `/ide/<ws>/`. Strip the trailing slash on root `/ide/<ws>/` requests in `ide_proxy.go` for `in-pod` workspaces.
+17. **K8s `NetworkPolicy` RBAC, Reconciliation & Port-Share Dynamic PodIP (`pkg/workspaces/k8s_storage.go`, `pkg/portshare/portshare.go`):**
+    - Both `ClusterRole/che-workspace-manager` and `ClusterRole/che-lifecycle-sa-role` must include `networking.k8s.io/networkpolicies`; `ensureWorkspaceNetworkPolicy` must reconcile via `PUT` on `409 Conflict` and propagate errors (never swallow HTTP `403`).
+    - Dynamically resolve live `pod_ip` via `WorkspaceResolver` in `portshare.ServeShare` and `List` so shared ports survive workspace Stop/Start and node rescheduling.
+18. **Server-Enforced Canonical Naming & Lowercase `ws.Status` (`pkg/workspaces/manager.go`):**
+    - `Create` unconditionally enforces `<username>-<uid>-<customtext>` via `CanonicalWorkspaceName(actor, req.Name)` so users cannot spoof another user's prefix; always compare `ws.Status` with `strings.EqualFold(ws.Status, "running")` (persisted status is lowercase `"running"` / `"stopped"`).
+19. **400-Session HA Heartbeat Batching & Proxy Pools (`cmd/che-lifecycle-controller/app.go`, `pkg/lifecycle/controller.go`):**
+    - Poll in-pod agents with a bounded 32-worker pool + shared `http.Client` and persist once per sweep via `RecordActivityBatch` (1 DB write instead of 400). Always configure explicit `MaxIdleConns` / `MaxIdleConnsPerHost` on reverse-proxy transports (never rely on Go's default `2`).
+20. **AWS Lab IAM Limits & Chrome CDP Testing Conventions:**
+    - In the `eu-west-1` lab IAM account (`logs:CreateLogGroup` and `elasticfilesystem:*` unavailable), set `enable_vpn_cloudwatch_logs = false` and `enable_shared_nfs = true` (`100 GiB` encrypted `gp3` EBS exported via private NFSv4).
+    - For Chrome CDP tests, launch an isolated headless Chromium on a dedicated port (`--headless=new --remote-debugging-port=9223 --user-data-dir=/tmp/...`), click `#login-btn` on `/login` (never `form.submit()`), and use `/api/lifecycle/v1/*` and `/admin/users`. Remember `onboard-workstation.sh` signs the lab workstation cert with both `admin@corp.internal` and `dev@corp.internal` principals, so test cross-principal SSH rejection against a 3rd user's workspace.
 
 ---
 
