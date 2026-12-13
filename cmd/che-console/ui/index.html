@@ -1263,6 +1263,8 @@ function renderWorkspaceRow(w) {
     if (w.hb.stopped && w.hb.stop_reason) activity += ` · stopped: ${esc(w.hb.stop_reason)}`;
   }
   const isOwnerOrAdmin = currentUser.role === 'admin' || (w.owner && currentUser.email && w.owner.toLowerCase() === currentUser.email.toLowerCase());
+  const activeTplVer = (templatesCache.find(t => t.template_name === w.template) || {}).version;
+  const hasTemplateDrift = !!(w.managed && isOwnerOrAdmin && w.template && w.version && activeTplVer && activeTplVer !== w.version);
   const lifecycle = w.managed
     ? (running
         ? `<button class="btn btn-sm btn-icon" title="Stop workspace" aria-label="Stop" onclick="wsAction(${jsArg(w.name)},'stop',this)">${icon('stop')}</button>`
@@ -1300,10 +1302,10 @@ function renderWorkspaceRow(w) {
         <a class="btn btn-sm" href="${esc(webIdeUrl)}" target="_blank" rel="noopener" onclick="return openWorkspaceIDE(event,${jsArg(w.name)},'browser',${jsArg(webIdeUrl)},${running},${!!w.managed})" title="${esc(browserIdeTitle)}" aria-label="Browser IDE">${icon('globe')}<span class="lbl-narrow-hide">Browser IDE</span></a>
         <button class="btn btn-sm btn-icon" title="Build &amp; startup logs" aria-label="Logs" onclick="openLogsFor(${jsArg(w.name)})">${icon('terminal')}</button>
         <button class="btn btn-sm btn-icon" title="Share a port" aria-label="Port Share" onclick="openShareModal(${jsArg(w.name)})">${icon('share')}</button>
-        ${w.managed && isOwnerOrAdmin ? `<button class="btn btn-sm" title="Expand dedicated workspace PVC (grow-only)" onclick="resizeWorkspaceStorage(${jsArg(w.name)},${Number(w.storageGiB||10)})">+Disk</button>` : ''}
+        ${w.managed && isOwnerOrAdmin ? `<button class="btn btn-sm" title="Expand dedicated workspace PVC (grow-only)" onclick="resizeWorkspaceStorage(${jsArg(w.name)},${Number(w.storage||w.storageGiB||10)})">+Disk</button>` : ''}
         ${w.managed && isOwnerOrAdmin ? `<button class="btn btn-sm" title="Clone workspace into a new branch/experiment" onclick="cloneWorkspace(${jsArg(w.name)})">Clone</button>` : ''}
         ${w.managed && isOwnerOrAdmin ? `<button class="btn btn-sm" title="Manage AES-256-GCM encrypted workspace env secrets" onclick="manageWorkspaceSecrets(${jsArg(w.name)})">Env</button>` : ''}
-        ${w.managed && isOwnerOrAdmin && w.template ? `<button class="btn btn-sm" title="Upgrade pod to latest active template version (retains PVC)" onclick="upgradeWorkspaceTemplate(${jsArg(w.name)})">Upgrade</button>` : ''}
+        ${hasTemplateDrift ? `<button class="btn btn-sm" title="Upgrade pod to latest active template version (${esc(w.version)} → ${esc(activeTplVer)}, retains PVC)" onclick="upgradeWorkspaceTemplate(${jsArg(w.name)})">Upgrade (${esc(w.version)} → ${esc(activeTplVer)})</button>` : ''}
         ${lifecycle}
       </div></td>
     </tr>`;

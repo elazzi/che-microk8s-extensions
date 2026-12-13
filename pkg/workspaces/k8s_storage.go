@@ -105,6 +105,7 @@ type K8sVolumeSpec struct {
 	PostStartScript       string
 	ExtraEnv              map[string]string
 	Command               []string
+	DataSourcePVC         string
 	SnapshotName          string
 	SnapshotClass         string
 	SnapshotContentHandle string
@@ -482,6 +483,14 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 			"apiGroup": "snapshot.storage.k8s.io",
 			"kind":     "VolumeSnapshot",
 			"name":     localSnap,
+		}
+	} else if dsPVC := strings.TrimSpace(spec.DataSourcePVC); dsPVC != "" {
+		if err := validateDNS1123Label(dsPVC, "DataSourcePVC"); err != nil {
+			return err
+		}
+		pvcSpec["dataSource"] = map[string]string{
+			"kind": "PersistentVolumeClaim",
+			"name": dsPVC,
 		}
 	}
 	pvcAnnotations := map[string]string{

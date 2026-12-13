@@ -16,7 +16,7 @@ Source files, `go.mod`, `Makefile`, `terraform/aws-private-vpn-lab/`, and `chart
    - OIDC, SAML 2.0 (XSW-safe), SCIM 2.0, `netguard` SSRF, Groups, Policy Webhook & Copilot RBAC: [.agents/skills/che-identity-and-rbac/SKILL.md](.agents/skills/che-identity-and-rbac/SKILL.md)
    - Per-user `<user>-<hash>-che` K8s PVCs, unique UIDs, PowerStore thin-clones, SSH CA/Relay & `/ide/<ws>/` proxy: [.agents/skills/che-storage-ssh-and-ide/SKILL.md](.agents/skills/che-storage-ssh-and-ide/SKILL.md)
    - Reproducible Terraform/OpenTofu AWS Private VPN + MicroK8s lab & live verification: [.agents/skills/che-aws-vpn-lab-and-verification/SKILL.md](.agents/skills/che-aws-vpn-lab-and-verification/SKILL.md)
-5. **Race-Test & Validate Offline Before Every Commit/Release:** Run `GOPROXY=off make check` (`go vet ./...`, `29/29` `go test -race ./...`, `python3 scripts/validate-manifests.py deploy`), `tofu fmt -check && tofu validate` when touching `terraform/`, and `make clean` before committing.
+5. **Race-Test & Validate Offline Before Every Commit/Release:** Run `GOPROXY=off make check` (`go vet ./...`, `39/39` `go test -race ./...`, `python3 scripts/validate-manifests.py deploy`), `GOPROXY=off make coverage-gate`, `tofu fmt -check && tofu validate` when touching `terraform/`, and `make clean` before committing.
 
 ---
 
@@ -27,8 +27,8 @@ Source files, `go.mod`, `Makefile`, `terraform/aws-private-vpn-lab/`, and `chart
 | **Remote** | `https://github.com/elazzi/che-microk8s-extensions.git` (`main`) |
 | **Release Baseline** | `v2.0.2` (Chart `2.0.2`, `consoleVersion = "v2.0.2"`, 400-Session HA + 50M-LOC Scale + Zero-Trust Security + Sparse `ext4` CSI) |
 | **Go Binaries (`cmd/`)** | 11 (`che-agent`, `che-console`, `che-copilot-egress-proxy`, `che-lifecycle-controller`, `che-local-oidc`, `che-nfs-ext4-csi`, `che-pod-sync`, `che-policy-webhook`, `che-ssh-auth` + `.exe`, `che-ssh-ca`, `che-ssh-relay`) |
-| **Go Packages** | 38 (`38/38` packages pass `GOPROXY=off go test -race ./...`, `>= 85.0%` coverage gate, `0` OSV CVEs) |
-| **Workspace Image** | `Dockerfile.workspace` (`docker.io/library/che-workspace:v2.0.2`: Ubuntu 24.04, OpenJDK 21 + Maven, Python 3, OpenVSCode Server `v1.95.3`, `openssh-sftp-server`, `chmod 0666 /etc/passwd`, `che-agent`) |
+| **Go Packages** | 39 (`39/39` packages pass `GOPROXY=off go test -race ./...`, `>= 85.0%` coverage gate, `0` OSV CVEs) |
+| **Workspace Images** | `Dockerfile.workspace` + `docker/Dockerfile.workspace.{java21,python,golang,node,intellij}` built via `scripts/build-workspace-images.sh` (Ubuntu 24.04, OpenVSCode Server `v1.95.3`, `openssh-sftp-server`, `chmod 0666 /etc/passwd`, `che-agent`) |
 | **Terraform IaC** | `terraform/aws-private-vpn-lab/` (Multi-node MicroK8s + 100 GiB gp3 NFSv4 + Client VPN, verified `8/8` `verify-lab.sh` + 400-session load + 3-user Chrome CDP; currently torn down `\$0/hr`) |
 | **Companion Repos (`elazzi/*`)** | `che-dashboard` (`4b8a0c4`), `che-operator` (`f94e196`), `devworkspace-operator`, `che` (`ebc4432`) |
 
@@ -40,13 +40,13 @@ Source files, `go.mod`, `Makefile`, `terraform/aws-private-vpn-lab/`, and `chart
 
 | Binary | Responsibility |
 | :--- | :--- |
-| `cmd/che-console/` | Enterprise Portal (`:18088` / TLS 1.3), `bcrypt` local/SCIM auth + `/login` rate limiting + CSRF/CSWSH + CSP/HSTS/nosniff headers (`auth.go`), Entra ID OIDC + PKCE `S256` + `nonce` (`oidc.go`), XSW-hardened SAML 2.0 SP (`saml.go`), self-service `/cli/` installer (`cli_install.go`: `install.sh`, `install.ps1`, `SHA256SUMS`, `localServerDownload: always`), pooled `512`-conn HTTP+WS owner-checked `/ide/<workspace>/` Browser IDE proxy (`ide_proxy.go`), multi-window VS Code (`?windowId=_blank`) + IntelliJ Gateway + guided 3-step Template Builder + inline User Directory + Security Posture Scorecard SPA (`ui/index.html`). |
-| `cmd/che-lifecycle-controller/` | Control-plane API (default `127.0.0.1:8090`, gated by `X-Che-Internal-Token` or scoped `che_sa_*`): workspace CRUD with server-enforced `<username>-<uid>-<customtext>` naming, K8s PVC + per-namespace `RoleBinding` + `NetworkPolicy/che-workspace-isolation` provisioner, OCI image registry allowlist, Port-Share visibility ceiling + live PodIP resolution, `POST /v1/ws/stop-by-owner` kill-switch, 32-worker batched in-pod heartbeat scraper (`RecordActivityBatch`), Prometheus `/metrics`, PostgreSQL 16 HA (`MaxOpenConns: 64`) + `che_leader_leases`, `/v1/bootstrap`, `/v1/events/stream` SSE, templates/presets, quotas, SCIM 2.0, groups, 10 MCP tools (`/mcp`), and SIEM `CSV`/`JSONL` audit export. |
-| `cmd/che-nfs-ext4-csi/` | Zero-dependency Kubernetes CSI v1 driver (`nfs-ext4.che.eclipse.org`, pure Go 1.26 stdlib `h2c` gRPC + protobuf) mapping each workspace RWO PVC (`StorageClass/che-nfs-ext4`, `deploy/extensions/nfs-ext4-csi.yaml`) to a dedicated sparse `ext4` disk image (`/srv/che-shared-nfs/disks/<pv>.img`) loop-mounted onto `/projects` on worker nodes (`0.22s` for 2,000 files, preserving `PodSecurity=restricted` and cross-node mobility). |
-| `cmd/che-ssh-relay/` | Stateless, horizontally scalable (`3+` replicas, `:8092`/`:18092`) HTTP `101 Upgrade: che-ssh-relay/v1` wildcard SSH gateway dynamically resolving `<ws> -> PodIP:SSHPort` via `X-Che-Internal-Token` with `TCP_NODELAY` & `64 KiB` `sync.Pool` buffers. |
-| `cmd/che-agent/` | In-workspace static Ed25519 certificate-only SSH/SFTP server (`:2222`, `force-command` + env allowlist + loopback `direct-tcpip`), 50M-LOC Git/watcher bootstrapper (`O_NOFOLLOW`), and loopback activity daemon (`127.0.0.1:3333`/`:13333`). |
+| `cmd/che-console/` | Enterprise Portal (`:18088` / `--auto-tls` TLS 1.3 + `SIGTERM` drain), `bcrypt` local/SCIM auth + `/login` rate limiting + CSRF/CSWSH + CSP/HSTS/nosniff headers (`auth.go`), Entra ID OIDC + PKCE `S256` + `nonce` (`oidc.go`), XSW-hardened SAML 2.0 SP (`saml.go`), self-service `/cli/` installer (`cli_install.go`: `install.sh`, `install.ps1`, `SHA256SUMS`, `localServerDownload: always`), pooled `512`-conn HTTP+WS owner-checked `/ide/<workspace>/` Browser IDE proxy (`ide_proxy.go`), multi-window VS Code (`?windowId=_blank`), IntelliJ Gateway, `+Disk` PVC resize, `Clone`, `Env` secrets, conditional `Upgrade` drift action, dotfiles/post-start UI, guided 3-step Template Builder + inline User Directory + Security Posture Scorecard SPA (`ui/index.html`). |
+| `cmd/che-lifecycle-controller/` | Control-plane API (default `127.0.0.1:8090`, `--auto-tls` TLS 1.3, gated by `X-Che-Internal-Token` or scoped `che_sa_*`): workspace CRUD with server-enforced `<username>-<uid>-<customtext>` naming, per-UPN `POST /v1/ws` `429` rate limiter, K8s PVC (with grow-only `PATCH /v1/ws/<name>/storage` + PVC `Clone` + `UpgradeTemplate`) + per-namespace `RoleBinding` + `NetworkPolicy/che-workspace-isolation` provisioner, AES-256-GCM per-workspace env secrets (`GET/PUT/DELETE /v1/ws/<name>/secrets` persisted under `"workspace_secrets"`), `GET /v1/ws/<name>/health` + leader `OOMKilled`/restart webhook alerting, OCI image registry allowlist, Port-Share visibility ceiling + live PodIP resolution, `POST /v1/ws/stop-by-owner` kill-switch, 32-worker batched in-pod heartbeat scraper (`RecordActivityBatch`), Prometheus `/metrics` (`che_http_requests_total`, latency histogram, `che_ssh_relay_active_tunnels`), optimistic CAS HA conflict-retry across all mutable stores, PostgreSQL 16 HA (`MaxOpenConns: 64`) + `che_leader_leases`, `/v1/bootstrap`, `/v1/events/stream` SSE, templates/presets, quotas, SCIM 2.0, groups, 10 MCP tools (`/mcp`), and SIEM `CSV`/`JSONL` audit export. |
+| `cmd/che-nfs-ext4-csi/` | Zero-dependency Kubernetes CSI v1 driver (`nfs-ext4.che.eclipse.org`, pure Go 1.26 stdlib `h2c` gRPC + protobuf) mapping each workspace RWO PVC (`StorageClass/che-nfs-ext4` with `allowVolumeExpansion: true`, `csi-resizer`, `deploy/extensions/nfs-ext4-csi.yaml`) to a dedicated sparse `ext4` disk image (`/srv/che-shared-nfs/disks/<pv>.img`) loop-mounted onto `/projects` on worker nodes (`0.22s` for 2,000 files, preserving `PodSecurity=restricted` and cross-node mobility), with atomic split-brain lock + background heartbeat + `--lock-ttl` crash recovery, automatic `e2fsck -p`, online `ControllerExpandVolume`/`NodeExpandVolume` (`losetup -c` + `resize2fs`), and CSI `CLONE_VOLUME` sparse cloning. |
+| `cmd/che-ssh-relay/` | Stateless, horizontally scalable (`3+` replicas + PDB + `topologySpreadConstraints`, `:8092`/`:18092`, `--auto-tls` TLS 1.3) HTTP `101 Upgrade: che-ssh-relay/v1` wildcard SSH gateway dynamically resolving `<ws> -> PodIP:SSHPort` via `X-Che-Internal-Token` with `TCP_NODELAY` & `64 KiB` `sync.Pool` buffers. |
+| `cmd/che-agent/` | In-workspace static Ed25519 certificate-only SSH/SFTP server (`:2222`, `force-command` + env allowlist + loopback `direct-tcpip`), 50M-LOC Git/watcher bootstrapper (`O_NOFOLLOW`), async `dotfiles_repo` & template `post_start_script` runner, and loopback activity daemon (`127.0.0.1:3333`/`:13333`). |
 | `cmd/che-ssh-ca/` | Verifies RS256 Entra ID OIDC JWTs (`iss` + `aud` mandatory, RSA `>= 2048`, `/v1/scim/revoked` check) and signs 8-hour `ssh-ed25519-cert-v01@openssh.com` user certificates (`permit-agent-forwarding` disabled by default). |
-| `cmd/che-ssh-auth/` | Cross-platform developer CLI (`che-ssh-auth` / `che-ssh-auth.exe`) minting OIDC SSH user certs, validating `config-ssh` inputs, and running `stdio --auto-direct` (`300ms` Calico BGP `PodIP:2222` probe with TLS 1.3 HTTP `Upgrade` relay fallback). |
+| `cmd/che-ssh-auth/` | Cross-platform developer CLI (`che-ssh-auth` / `che-ssh-auth.exe`) minting OIDC SSH user certs, validating `config-ssh` inputs, self-diagnosing workstation setup (`doctor --json`), and running `stdio --auto-direct` (`300ms` Calico BGP `PodIP:2222` probe with TLS 1.3 HTTP `Upgrade` relay fallback). |
 | `cmd/che-policy-webhook/` | Mutating & Validating Admission Webhook (`:8443`) gating `DevWorkspace`, `v1/Pod`, and `pods/ephemeralcontainers` (`--require-catalog-template=true`, BYO AI key blocking across `env`/`envFrom`/`commands`, `pod-overrides` sanitization, lowercase proxy stripping, HMAC stamp). |
 | `cmd/che-copilot-egress-proxy/` | 3-replica (`+PDB`) L7 HTTP `CONNECT` proxy (`:3128`) with DNS-pinning IMDS/private-IP dialer, `64 KiB` `sync.Pool` buffers, `enterprise_domain_only: true`, and internal-token-protected `/v1/pods` & `/v1/audit`. |
 | `cmd/che-pod-sync/` | Watches running workspace pods (Calico BGP `podIP` / Multus IPv4) and updates `che-ws-dns-hosts` (`resourceNames`-scoped Role) and Copilot proxy attribution. |
@@ -56,7 +56,7 @@ Source files, `go.mod`, `Makefile`, `terraform/aws-private-vpn-lab/`, and `chart
 
 | Subsystem | Packages |
 | :--- | :--- |
-| **HA Store, Network Guard & Scale** | `pkg/store` (`FileStore` `0600` + `PostgresStore` `che_kv_state` JSONB CAS & `che_leader_leases` + `EventHub` 1024-capped SSE), `pkg/netguard` (DNS-pinning SSRF/IMDS/control-plane loopback blocker), `pkg/scalebench` (300-user × 50M-LOC `-race` benchmark). |
+| **HA Store, Network Guard & Scale** | `pkg/store` (`FileStore` `0600` + `PostgresStore` `che_kv_state` JSONB CAS & `che_leader_leases` + `EventHub` 1024-capped SSE), `pkg/autotls` (zero-config ECDSA P-256 TLS 1.3 cert manager), `pkg/netguard` (DNS-pinning SSRF/IMDS/control-plane loopback blocker), `pkg/scalebench` (300-user × 50M-LOC `-race` benchmark). |
 | **Workspaces & K8s Dedicated Storage** | `pkg/workspaces` (`<user>-<hash8>-che` Namespace, per-namespace `RoleBinding`, `ResourceQuota`, dedicated RWO `ws-<name>-pvc` with `projects`/`vscode-server`/`cache` subPaths, unique UID `[100000, 599999]`, BOLA checks), `pkg/prebuild` (`MaxClones: 32` golden snapshot leasing), `pkg/templates`. |
 | **Quotas, Groups & Identity** | `pkg/quotas` (group + per-user overrides, `SuspendCompute()` retained stopped storage, Postgres auto-migration), `pkg/groups`, `pkg/samlsp` (single-pass `RawToken()` DOM XSW-proof SAML 2.0 SP + Assertion ID replay cache), `pkg/scim` (persisted `Deleted` revocation), `pkg/extauth`. |
 | **SSH, Relay & Agent** | `pkg/agent` (OpenSSH cert-only server, `StdinPipe`, 15s pre-auth deadline, `force-command`, `monorepo.go` `O_NOFOLLOW`), `pkg/sshca`, `pkg/sshrelay` (authenticated endpoints, IMDS dial block, TLS 1.3 `DialRelay`). |
@@ -123,13 +123,13 @@ Source files, `go.mod`, `Makefile`, `terraform/aws-private-vpn-lab/`, and `chart
 # 1. Focused package test during development (always with -race and offline)
 GOPROXY=off go test -race ./pkg/netguard/... ./pkg/store/... ./pkg/workspaces/... ./cmd/che-console/...
 
-# 2. Full repository gate (vet + 29/29 -race packages incl. 300-user scalebench + 79 manifest docs)
-GOPROXY=off make check
+# 2. Full repository gate (vet + 39/39 -race packages incl. 300-user scalebench + 92 manifest docs + shell lint)
+GOPROXY=off make check && GOPROXY=off make coverage-gate
 
 # 3. Validate Terraform / OpenTofu AWS Private VPN Lab offline
 (cd terraform/aws-private-vpn-lab && tofu fmt -check && tofu init -backend=false && tofu validate)
 
-# 4. Build all 10 Linux/Windows binaries & always clean before git commit
+# 4. Build all 11 Linux/Windows binaries & always clean before git commit
 GOPROXY=off make all
 rm -rf dist && make clean
 ```

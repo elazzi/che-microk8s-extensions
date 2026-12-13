@@ -226,4 +226,27 @@ func TestCSIDriver_LockHeartbeatAndNodeExpandVolume(t *testing.T) {
 	if !runner.hasCmd("losetup -c /dev/loop7") || !runner.hasCmd("resize2fs /dev/loop7") {
 		t.Fatalf("expected online losetup -c and resize2fs on /dev/loop7, got cmds=%v", runner.cmds)
 	}
+
+	// Clone volume via volume_content_source (field 5 -> field 2 VolumeSource -> field 1 volume_id)
+	vsrc := appendStringField(nil, 1, "pvc-hb-1")
+	vcs := appendBytesField(nil, 2, vsrc)
+	var cloneReq []byte
+	cloneReq = appendStringField(cloneReq, 1, "pvc-hb-clone")
+	cloneReq = appendBytesField(cloneReq, 2, appendInt64Field(nil, 1, 7<<30))
+	cloneReq = appendBytesField(cloneReq, 5, vcs)
+	recClone := httptest.NewRecorder()
+	drv.ServeHTTP(recClone, httptest.NewRequest(http.MethodPost, "/csi.v1.Controller/CreateVolume", grpcFrame(cloneReq)))
+	if recClone.Header().Get("Grpc-Status") != "0" {
+		t.Fatalf("CreateVolume clone failed: %s", recClone.Header().Get("Grpc-Message"))
+	}
+	cloneInfo, err := os.Stat(filepath.Join(nfsDir, "disks", "pvc-hb-clone.img"))
+	if err != nil {
+		t.Fatalf("expected cloned image file: %v", err)
+	}
+	if cloneInfo.Size() != 7<<30 {
+		t.Fatalf("expected cloned image expanded to 7 GiB, got %d", cloneInfo.Size())
+	}
+	if !runner.hasCmd("cp --sparse=always") {
+		t.Fatalf("expected cp --sparse=always invoked during clone, got %v", runner.cmds)
+	}
 }

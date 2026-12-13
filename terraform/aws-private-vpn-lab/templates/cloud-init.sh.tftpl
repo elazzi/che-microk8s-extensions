@@ -1011,12 +1011,12 @@ systemctl daemon-reload
 
 # Optional Unit 9: che-nfs-ext4-csi (per-workspace sparse ext4 disk images over NFSv4 with split-brain lock + online resize2fs)
 if [ -x /opt/che-microk8s/bin/che-nfs-ext4-csi ]; then
-  CSI_IMAGES_DIR="/srv/che-shared-nfs/images"
+  CSI_NFS_MOUNT_DIR="/srv/che-shared-nfs"
   if [ -n "$${EFS_DNS}" ]; then
-    CSI_IMAGES_DIR="/mnt/che-shared-efs/images"
+    CSI_NFS_MOUNT_DIR="/mnt/che-shared-efs"
   fi
-  mkdir -p "$${CSI_IMAGES_DIR}" /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org
-  chmod 0755 "$${CSI_IMAGES_DIR}"
+  mkdir -p "$${CSI_NFS_MOUNT_DIR}/disks" /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org
+  chmod 0755 "$${CSI_NFS_MOUNT_DIR}/disks"
   NODE_HOSTNAME="$(hostname)"
   cat >/etc/systemd/system/che-nfs-ext4-csi.service <<EOF_CSI
 # SPDX-License-Identifier: EPL-2.0
@@ -1029,9 +1029,9 @@ Wants=network-online.target
 Type=simple
 ExecStart=/opt/che-microk8s/bin/che-nfs-ext4-csi \
   --endpoint /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org/csi.sock \
-  --images-dir $${CSI_IMAGES_DIR} \
+  --nfs-mount-dir $${CSI_NFS_MOUNT_DIR} \
   --node-id $${NODE_HOSTNAME} \
-  --lock-ttl 5m
+  --lock-ttl 10m
 Restart=on-failure
 RestartSec=3
 

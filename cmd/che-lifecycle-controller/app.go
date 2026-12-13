@@ -3,14 +3,18 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +44,7 @@ const leaderLeaseName = "che-lifecycle-leader"
 // haSyncKeys lists every PostgreSQL/File store key whose revision advance on any replica is
 // broadcast to local SSE subscribers (EventHub.AttachStore) so all replicas push live deltas.
 var haSyncKeys = []string{
-	"workspaces", "quotas", "groups", "templates", "shares", "prebuilds",
+	"workspaces", "workspace_secrets", "quotas", "groups", "templates", "shares", "prebuilds",
 	"enterprise", "scim", "insights", "buildlogs", "lifecycle_state", relayStatsKey,
 }
 
@@ -131,6 +135,10 @@ type lifecycleApp struct {
 	hbClient             *http.Client
 	lastHBPollDurationMs atomic.Int64
 	lastHBPollCount      atomic.Int64
+	httpReqCounts        sync.Map
+	httpDurBuckets       [10]atomic.Uint64
+	httpDurMicrosSum     atomic.Uint64
+	httpDurCount         atomic.Uint64
 
 	settingsMu   sync.Mutex
 	lastSettings enterprise.DeploymentSettings
@@ -457,12 +465,12 @@ func buildLifecycleHandler(cfg lifecycleConfig, deps lifecycleDeps) (*lifecycleA
 	// --- MCP + HTTP surface ----------------------------------------------------------------
 	a.mcpSrv = mcpserver.NewServer("che-microk8s-mcp", "1.0.0")
 	registerMCPTools(a.mcpSrv, a.ctrl, a.wsMgr, resolveWorkspace, a.templateReg, a.prebuildPool, a.shareMgr, a.buildLogs, a.quotaMgr, a.insightStore, a.scimStore, a.auditLog)
-	a.handler = newLifecycleAuthMiddleware(
+	a.handler = a.withHTTPMetrics(newLifecycleAuthMiddleware(
 		strings.TrimSpace(cfg.InternalAPIToken),
 		strings.TrimSpace(cfg.AgentHeartbeatToken),
 		a.entStore,
 		a.buildMux(),
-	)
+	))
 	return a, nil
 }
 
@@ -1056,14 +1064,111 @@ func (a *lifecycleApp) inPodHeartbeatLoop(ctx context.Context) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	a.pollInPodHeartbeats(ctx)
+	if a.wsMgr != nil {
+		a.wsMgr.CheckPodHealthAndAlert(ctx)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			a.pollInPodHeartbeats(ctx)
+			if a.wsMgr != nil {
+				a.wsMgr.CheckPodHealthAndAlert(ctx)
+			}
 		}
 	}
+}
+
+var httpLatencyBounds = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 1.5, 2.5, 5.0}
+
+type metricStatusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *metricStatusRecorder) WriteHeader(code int) {
+	if !r.wroteHeader {
+		r.status = code
+		r.wroteHeader = true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *metricStatusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (r *metricStatusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := r.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, errors.New("hijack not supported")
+}
+
+func (r *metricStatusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func normalizeMetricPath(p string) string {
+	switch {
+	case p == "/v1/ws", p == "/healthz", p == "/metrics", p == "/v1/bootstrap",
+		p == "/v1/activity", p == "/v1/shares", p == "/v1/quotas", p == "/v1/templates",
+		p == "/v1/groups", p == "/v1/mcp", p == "/mcp", p == "/v1/deployment-settings",
+		p == "/v1/service-accounts", p == "/v1/ha/status", p == "/v1/internal/runtime-policy":
+		return p
+	case strings.HasPrefix(p, "/v1/ws/"):
+		return "/v1/ws/*"
+	case strings.HasPrefix(p, "/v1/templates/"):
+		return "/v1/templates/*"
+	case strings.HasPrefix(p, "/v1/groups/"):
+		return "/v1/groups/*"
+	case strings.HasPrefix(p, "/v1/quotas/"):
+		return "/v1/quotas/*"
+	case strings.HasPrefix(p, "/share/"):
+		return "/share/*"
+	case strings.HasPrefix(p, "/v1/ssh-relay/"):
+		return "/v1/ssh-relay/*"
+	case strings.HasPrefix(p, "/scim/v2/"):
+		return "/scim/v2/*"
+	case strings.HasPrefix(p, "/v1/events/"):
+		return "/v1/events/*"
+	case strings.HasPrefix(p, "/v1/builds/"):
+		return "/v1/builds/*"
+	default:
+		return "/other"
+	}
+}
+
+func (a *lifecycleApp) withHTTPMetrics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		normPath := normalizeMetricPath(r.URL.Path)
+		if normPath == "/metrics" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		rec := &metricStatusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		dur := time.Since(start)
+		key := r.Method + "|" + normPath + "|" + strconv.Itoa(rec.status)
+		val, _ := a.httpReqCounts.LoadOrStore(key, &atomic.Uint64{})
+		val.(*atomic.Uint64).Add(1)
+		if normPath != "/v1/events/*" && normPath != "/v1/builds/*" && normPath != "/v1/ssh-relay/*" {
+			sec := dur.Seconds()
+			for i, b := range httpLatencyBounds {
+				if sec <= b {
+					a.httpDurBuckets[i].Add(1)
+				}
+			}
+			a.httpDurBuckets[len(httpLatencyBounds)].Add(1)
+			a.httpDurMicrosSum.Add(uint64(dur.Microseconds()))
+			a.httpDurCount.Add(1)
+		}
+	})
 }
 
 func (a *lifecycleApp) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -1086,13 +1191,39 @@ func (a *lifecycleApp) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if a.isLeader.Load() {
 		leaderVal = 1
 	}
+	relayTunnels := a.aggregateRelayStats().ActiveSessions
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	fmt.Fprintf(w, "# HELP che_workspaces_total Total managed workspaces\n# TYPE che_workspaces_total gauge\nche_workspaces_total %d\n", len(allWS))
 	fmt.Fprintf(w, "# HELP che_workspaces_running Currently running workspaces\n# TYPE che_workspaces_running gauge\nche_workspaces_running %d\n", runningWS)
 	fmt.Fprintf(w, "# HELP che_portshares_active Active port-share grants\n# TYPE che_portshares_active gauge\nche_portshares_active %d\n", sharesCount)
+	fmt.Fprintf(w, "# HELP che_ssh_relay_active_tunnels Active multiplexed SSH relay tunnels\n# TYPE che_ssh_relay_active_tunnels gauge\nche_ssh_relay_active_tunnels %d\n", relayTunnels)
 	fmt.Fprintf(w, "# HELP che_ha_is_leader Whether this replica holds the HA leader lease (1=leader, 0=standby)\n# TYPE che_ha_is_leader gauge\nche_ha_is_leader %d\n", leaderVal)
 	fmt.Fprintf(w, "# HELP che_heartbeat_poll_duration_seconds Duration of the last concurrent in-pod heartbeat poll cycle\n# TYPE che_heartbeat_poll_duration_seconds gauge\nche_heartbeat_poll_duration_seconds %.6f\n", float64(a.lastHBPollDurationMs.Load())/1000.0)
 	fmt.Fprintf(w, "# HELP che_heartbeat_polled_pods Number of in-pod workspaces polled in the last cycle\n# TYPE che_heartbeat_polled_pods gauge\nche_heartbeat_polled_pods %d\n", a.lastHBPollCount.Load())
+
+	var reqKeys []string
+	a.httpReqCounts.Range(func(k, _ any) bool {
+		reqKeys = append(reqKeys, k.(string))
+		return true
+	})
+	sort.Strings(reqKeys)
+	fmt.Fprintf(w, "# HELP che_http_requests_total Total control-plane HTTP requests partitioned by method, path, and status\n# TYPE che_http_requests_total counter\n")
+	for _, key := range reqKeys {
+		parts := strings.SplitN(key, "|", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		if v, ok := a.httpReqCounts.Load(key); ok {
+			fmt.Fprintf(w, "che_http_requests_total{method=%q,path=%q,status=%q} %d\n", parts[0], parts[1], parts[2], v.(*atomic.Uint64).Load())
+		}
+	}
+	fmt.Fprintf(w, "# HELP che_http_request_duration_seconds Control-plane HTTP request latency histogram\n# TYPE che_http_request_duration_seconds histogram\n")
+	for i, b := range httpLatencyBounds {
+		fmt.Fprintf(w, "che_http_request_duration_seconds_bucket{le=\"%g\"} %d\n", b, a.httpDurBuckets[i].Load())
+	}
+	fmt.Fprintf(w, "che_http_request_duration_seconds_bucket{le=\"+Inf\"} %d\n", a.httpDurBuckets[len(httpLatencyBounds)].Load())
+	fmt.Fprintf(w, "che_http_request_duration_seconds_sum %.6f\n", float64(a.httpDurMicrosSum.Load())/1e6)
+	fmt.Fprintf(w, "che_http_request_duration_seconds_count %d\n", a.httpDurCount.Load())
 }
 
 func (a *lifecycleApp) pollInPodHeartbeats(ctx context.Context) {

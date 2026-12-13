@@ -25,7 +25,7 @@ Read **[docs/ONPREM_ENTERPRISE_ADMIN_GUIDE.md](docs/ONPREM_ENTERPRISE_ADMIN_GUID
 
 | Repository | Role | Status |
 | :--- | :--- | :--- |
-| **[elazzi/che-microk8s-extensions](https://github.com/elazzi/che-microk8s-extensions)** | 10 clean-room `EPL-2.0` Go binaries (`cmd/*`, `0` OSV CVEs, `>= 85%` `-race` statement coverage), 28 library/scale-benchmark packages (`pkg/*`), Helm chart, Kustomize manifests, Terraform AWS VPN Lab, CDP HA regression suite | `v2.0.2` (`main`) |
+| **[elazzi/che-microk8s-extensions](https://github.com/elazzi/che-microk8s-extensions)** | 11 clean-room `EPL-2.0` Go binaries (`cmd/*`, `0` OSV CVEs, `>= 85%` `-race` statement coverage), 28 library/scale-benchmark packages (`pkg/*`), Helm chart, Kustomize manifests (incl. `ha-resilience.yaml` PDBs, `nfs-ext4-csi.yaml`, Prometheus/Grafana pack), modular multi-language Dockerfiles, backup/restore script, Terraform AWS VPN Lab, CDP HA regression suite | `v2.0.2` (`main`) |
 | **[elazzi/che-dashboard](https://github.com/elazzi/che-dashboard)** | Entra ID group-filtered template catalog API, `CHE_AI_COPILOT_ENTERPRISE_ONLY` guard, Quotas/Insights/Port-Share/Build-Log views, **"Open in Windows VS Code"** deep-link | Merged (`main`) |
 | **[elazzi/che-operator](https://github.com/elazzi/che-operator)** | Production `CheCluster` sample profile for Ubuntu MicroK8s + Dell PowerStore CSI + Azure Entra ID (`config/samples/microk8s-enterprise/`) | Merged (`main`) |
 | **[elazzi/devworkspace-operator](https://github.com/elazzi/devworkspace-operator)** | Upstream DevWorkspace reconciler (zero code forks required — integrates via `initContainers` and `controller.devfile.io/*` seams) | Upstream-compatible |
@@ -84,22 +84,24 @@ flowchart TD
 │   ├── rules/                     # Always-on contextual rules (che-enterprise-context.md)
 │   └── skills/                    # Progressive-disclosure runbooks (architecture, identity, storage/SSH, AWS lab)
 ├── cmd/
-│   ├── che-agent/                 # In-workspace static SSH/SFTP server, 50M-LOC bootstrapper & activity daemon
-│   ├── che-console/               # Enterprise portal, OIDC PKCE, XSW-safe SAML 2.0 SP, bcrypt/CSRF/CSP & /ide/<ws>/ proxy
+│   ├── che-agent/                 # In-workspace SSH/SFTP server, 50M-LOC bootstrapper, dotfiles/post-start runner & activity daemon
+│   ├── che-console/               # Enterprise portal, OIDC PKCE, XSW-safe SAML 2.0 SP, --auto-tls TLS 1.3, bcrypt/CSRF/CSP & /ide/<ws>/ proxy
 │   ├── che-copilot-egress-proxy/  # DNS-pinned GitHub Copilot Enterprise-only L7 CONNECT proxy
-│   ├── che-lifecycle-controller/  # PostgreSQL HA control plane, K8s PVC/RBAC provisioner, quotas, SCIM, SSE, MCP, audit
+│   ├── che-lifecycle-controller/  # PostgreSQL HA control plane (CAS retry), K8s PVC/RBAC/resize/clone, AES env secrets, OOM alerts, quotas, SCIM, SSE, MCP, metrics, audit
 │   ├── che-local-oidc/            # Loopback RS256 OIDC test IdP for offline/local sandboxes
+│   ├── che-nfs-ext4-csi/          # Zero-dep sparse ext4-on-NFSv4 CSI v1 driver (atomic lock+heartbeat, e2fsck -p, resize2fs, clone)
 │   ├── che-pod-sync/              # Live pod IPv4 -> DevWorkspace annotation, CoreDNS & proxy sync
 │   ├── che-policy-webhook/        # Default-deny Validating & Mutating Admission Webhook (DevWorkspace + Pod)
-│   ├── che-ssh-auth/              # Cross-platform Windows/Linux CLI (OIDC SSH cert + --auto-direct / TLS 1.3 relay)
+│   ├── che-ssh-auth/              # Cross-platform Windows/Linux CLI (OIDC SSH cert, doctor self-check & --auto-direct / TLS 1.3 relay)
 │   ├── che-ssh-ca/                # Entra ID OIDC -> 8h Ed25519 OpenSSH User CA (with SCIM revocation check)
-│   └── che-ssh-relay/             # Stateless horizontally scalable HTTP 101 Upgrade wildcard SSH gateway
-├── pkg/                           # 28 clean-room EPL-2.0 packages (incl. netguard, store, scalebench, samlsp, workspaces)
+│   └── che-ssh-relay/             # Stateless horizontally scalable HTTP 101 Upgrade wildcard SSH gateway (--auto-tls TLS 1.3)
+├── pkg/                           # 28 clean-room EPL-2.0 packages (incl. autotls, netguard, store, scalebench, samlsp, workspaces)
+├── docker/                        # Modular workspace images (java21, python, golang, node, intellij)
 ├── charts/che-microk8s-extensions/# Helm chart (v2.0.2)
-├── deploy/                        # MicroK8s 50M-LOC sysctl, Calico GlobalNetPol, PowerStore CSI, Postgres, Windows GPO
+├── deploy/                        # MicroK8s sysctl, Calico GlobalNetPol, PowerStore/ext4 CSI, Postgres, PDBs, Prometheus/Grafana, Windows GPO
 ├── terraform/aws-private-vpn-lab/ # Reproducible Terraform/OpenTofu AWS Private VPC + Mutual-TLS Client VPN + MicroK8s lab
 ├── docs/                          # DEPLOYMENT_GUIDE.md, TERRAFORM_AWS_LAB.md, CURRENT_STATE.md, RUNBOOK.md, assets/*.svg
-└── scripts/                       # Turnkey local/MicroK8s/preflight (--scale-300)/cert/snapshot scripts & manifest validator
+└── scripts/                       # Image builder, PG backup/restore, turnkey local/MicroK8s/preflight (--scale-300), cert & validator scripts
 ```
 
 ---
@@ -107,13 +109,13 @@ flowchart TD
 ## Building & Validating Offline
 
 ```bash
-# Run Go vet, all 29 race-enabled package test suites (incl. 300-user scalebench), and 79 K8s manifest validations
-GOPROXY=off make check
+# Run Go vet, all 39 race-enabled package test suites (incl. 300-user scalebench), 92 K8s manifest validations & shell lint
+GOPROXY=off make check && GOPROXY=off make coverage-gate
 
 # Validate the reproducible Terraform / OpenTofu AWS Private VPN Lab module
 (cd terraform/aws-private-vpn-lab && tofu fmt -check && tofu init -backend=false && tofu validate)
 
-# Build all 10 Linux binaries (bin/*) + Windows CLI (bin/che-ssh-auth.exe)
+# Build all 11 Linux binaries (bin/*) + Windows CLI (bin/che-ssh-auth.exe)
 GOPROXY=off make all
 ```
 

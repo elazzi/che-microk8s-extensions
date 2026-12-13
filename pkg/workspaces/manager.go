@@ -78,13 +78,15 @@ type Workspace struct {
 
 // CreateRequest is the payload for POST /v1/ws.
 type CreateRequest struct {
-	Name         string `json:"name"`
-	TemplateName string `json:"template_name"`
-	Preset       string `json:"preset,omitempty"`
-	DotfilesRepo string `json:"dotfiles_repo,omitempty"`
-	CPU          int    `json:"cpu,omitempty"`
-	MemoryGiB    int    `json:"memory_gib,omitempty"`
-	StorageGiB   int    `json:"storage_gib,omitempty"`
+	Name           string            `json:"name"`
+	TemplateName   string            `json:"template_name"`
+	Preset         string            `json:"preset,omitempty"`
+	DotfilesRepo   string            `json:"dotfiles_repo,omitempty"`
+	CPU            int               `json:"cpu,omitempty"`
+	MemoryGiB      int               `json:"memory_gib,omitempty"`
+	StorageGiB     int               `json:"storage_gib,omitempty"`
+	SourcePVCName  string            `json:"-"`
+	InitialSecrets map[string]string `json:"-"`
 }
 
 // ValidateDotfilesRepoURL rejects shell metacharacters and non-HTTPS/SSH Git URLs.
@@ -162,6 +164,10 @@ type Manager struct {
 	stateFile            string
 	lastRev              uint64
 	lastSync             time.Time
+	secretsCache         map[string]map[string]string
+	secretsRev           uint64
+	secretsLastSync      time.Time
+	fallbackAESKey       []byte
 	defaultStorageGiB    int
 	labResourceCap       bool
 	enforceNetworkPolicy bool
@@ -471,6 +477,7 @@ func NewManager(cfg Config) *Manager {
 				}
 			}
 		}
+		m.loadSecretsLocked()
 	}
 	return m
 }
@@ -498,6 +505,7 @@ func (m *Manager) SetStateFile(path string) error {
 		var loaded map[string]*Workspace
 		if ok, err := m.cfg.Persister.LoadJSON("workspaces", &loaded); err == nil && ok && loaded != nil {
 			m.items = m.sanitizeLoadedMap(loaded)
+			m.loadSecretsLocked()
 			for _, ws := range m.items {
 				if ws.Status == "running" {
 					m.ensureAgentLocked(ws)
@@ -506,6 +514,7 @@ func (m *Manager) SetStateFile(path string) error {
 			return nil
 		}
 	}
+	m.loadSecretsLocked()
 	raw, err := os.ReadFile(m.stateFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -520,6 +529,7 @@ func (m *Manager) SetStateFile(path string) error {
 	if loaded != nil {
 		m.items = m.sanitizeLoadedMap(loaded)
 	}
+	m.rehydrateSecretsLocked()
 	for _, ws := range m.items {
 		if ws.Status == "running" {
 			m.ensureAgentLocked(ws)
@@ -651,6 +661,7 @@ func (m *Manager) persistMutationLocked(apply func(items map[string]*Workspace))
 				} else {
 					m.items = make(map[string]*Workspace)
 				}
+				m.rehydrateSecretsLocked()
 				m.lastRev = rev
 				apply(m.items)
 			}
@@ -721,6 +732,7 @@ func (m *Manager) syncFromPersister(force bool) {
 	}
 	m.items = m.sanitizeLoadedMap(loaded)
 	m.lastRev = loadedRev
+	m.rehydrateSecretsLocked()
 	if m.cfg.Relay != nil {
 		for _, ws := range m.items {
 			if ws.Status == "running" && ws.SSHPort > 0 {
@@ -1050,26 +1062,33 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 				caPubPEM = strings.TrimSpace(string(raw))
 			}
 		}
+		var initialEnv map[string]string
+		if len(req.InitialSecrets) > 0 {
+			initialEnv = req.InitialSecrets
+		}
 		volSpec := K8sVolumeSpec{
-			Namespace:      userNS,
-			OwnerUPN:       actor,
-			Workspace:      name,
-			PVCName:        pvcName,
-			StorageClass:   storageClass,
-			StorageGiB:     stor,
-			CPU:            cpu,
-			MemoryGiB:      mem,
-			UID:            uid,
-			LabResourceCap: m.effectiveLabResourceCap(),
+			Namespace:            userNS,
+			OwnerUPN:             actor,
+			Workspace:            name,
+			PVCName:              pvcName,
+			StorageClass:         storageClass,
+			StorageGiB:           stor,
+			CPU:                  cpu,
+			MemoryGiB:            mem,
+			UID:                  uid,
+			LabResourceCap:       m.effectiveLabResourceCap(),
 			InPodAgent:           inPod,
 			EnforceNetworkPolicy: m.effectiveEnforceNetworkPolicy(),
 			CAPubKeyPEM:          caPubPEM,
 			ContainerImage:       tplImage,
 			DotfilesRepo:         dotfilesRepo,
 			PostStartScript:      tplPostStart,
+			ExtraEnv:             initialEnv,
 			EffectiveQuota:       effQuota,
 		}
-		if claimedSnap != nil && !strings.EqualFold(storageClass, "microk8s-hostpath") {
+		if req.SourcePVCName != "" && (strings.Contains(strings.ToLower(storageClass), "nfs-ext4") || strings.Contains(strings.ToLower(storageClass), "powerstore")) {
+			volSpec.DataSourcePVC = req.SourcePVCName
+		} else if claimedSnap != nil && !strings.EqualFold(storageClass, "microk8s-hostpath") {
 			volSpec.SnapshotName = claimedSnap.SnapshotName
 			volSpec.SnapshotClass = claimedSnap.SnapshotClass
 			if snapshotClass != "" {
@@ -1178,6 +1197,11 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		items[name] = ws
 	})
 	m.mu.Unlock()
+	if len(req.InitialSecrets) > 0 {
+		if keys, err := m.SetEnvSecrets(name, req.InitialSecrets, actor, true); err == nil {
+			ws.EnvSecretKeys = keys
+		}
+	}
 
 	if m.cfg.Relay != nil {
 		relayHost := "127.0.0.1"
@@ -1433,6 +1457,7 @@ func (m *Manager) deleteWithRole(rawName, actor string, isAdmin bool) error {
 	m.persistMutationLocked(func(items map[string]*Workspace) {
 		delete(items, name)
 	})
+	m.deleteWorkspaceSecretsLocked(name)
 	m.mu.Unlock()
 
 	if m.cfg.K8sStorage != nil {

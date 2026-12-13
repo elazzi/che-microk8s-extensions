@@ -558,3 +558,80 @@ func TestAdvancedOps_EnvSecretsUpgradeCloneAndOOMAlert(t *testing.T) {
 		t.Fatal("expected OnPodAlert callback invoked")
 	}
 }
+
+func TestEnvSecrets_PersistAcrossRestartAndHAReplicasAndPurgeOnDelete(t *testing.T) {
+	st, err := store.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	tpls := templates.NewRegistry(nil)
+	_, _ = tpls.Publish(templates.TemplateVersion{
+		TemplateName:       "sec-tpl",
+		Version:            "v1.0.0",
+		AllowedEntraGroups: []string{"devs"},
+	})
+	rep1 := NewManager(Config{
+		WorkspacesRoot:       t.TempDir(),
+		Templates:            tpls,
+		Persister:            st,
+		SecretsEncryptionKey: "shared-replica-key",
+	})
+	rep2 := NewManager(Config{
+		WorkspacesRoot:       t.TempDir(),
+		Templates:            tpls,
+		Persister:            st,
+		SecretsEncryptionKey: "shared-replica-key",
+	})
+
+	ws, err := rep1.Create(CreateRequest{Name: "sec-ws", TemplateName: "sec-tpl"}, "alice@corp.internal", []string{"devs"})
+	if err != nil {
+		t.Fatalf("rep1.Create: %v", err)
+	}
+	if _, err := rep1.SetEnvSecrets(ws.Name, map[string]string{"MAVEN_TOKEN": "mvn-secret-xyz"}, "alice@corp.internal", false); err != nil {
+		t.Fatalf("SetEnvSecrets: %v", err)
+	}
+
+	// Separate active-active replica rep2 must sync keys & decrypt MAVEN_TOKEN cleanly.
+	keys2, err := rep2.ListEnvSecretKeys(ws.Name, "alice@corp.internal", false)
+	if err != nil || len(keys2) != 1 || keys2[0] != "MAVEN_TOKEN" {
+		t.Fatalf("rep2 ListEnvSecretKeys got %v (err=%v)", keys2, err)
+	}
+	ws2, _ := rep2.Get(ws.Name)
+	dec2 := rep2.decryptedEnvForWorkspace(ws2)
+	if dec2["MAVEN_TOKEN"] != "mvn-secret-xyz" {
+		t.Fatalf("rep2 decrypted MAVEN_TOKEN mismatch: %v", dec2)
+	}
+
+	// Freshly restarted Manager rep3 reading from the same store must restore secrets too.
+	rep3 := NewManager(Config{
+		WorkspacesRoot:       t.TempDir(),
+		Templates:            tpls,
+		Persister:            st,
+		SecretsEncryptionKey: "shared-replica-key",
+	})
+	ws3, _ := rep3.Get(ws.Name)
+	dec3 := rep3.decryptedEnvForWorkspace(ws3)
+	if dec3["MAVEN_TOKEN"] != "mvn-secret-xyz" {
+		t.Fatalf("restarted rep3 decrypted MAVEN_TOKEN mismatch: %v", dec3)
+	}
+
+	// GET /v1/ws JSON must never expose plaintext secret value.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/ws/"+ws.Name, nil)
+	req.Header.Set("X-Forwarded-Email", "alice@corp.internal")
+	rep3.HTTPHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "mvn-secret-xyz") {
+		t.Fatalf("GET /v1/ws leaked secret or failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Delete workspace -> purged from workspace_secrets store as well.
+	if err := rep1.Delete(ws.Name, "alice@corp.internal"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	var storedSecrets map[string]map[string]string
+	if _, ok, _ := st.LoadVersionedJSON(workspaceSecretsKVKey, &storedSecrets); ok {
+		if _, exists := storedSecrets[ws.Name]; exists {
+			t.Fatalf("expected deleted workspace secrets purged, still present: %v", storedSecrets)
+		}
+	}
+}

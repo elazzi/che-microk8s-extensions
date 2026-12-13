@@ -754,3 +754,46 @@ func TestRuntimePolicyAndBootstrap_SSHDeploymentSettings(t *testing.T) {
 		t.Fatalf("expected ssh_relay_default=false in bootstrap, got %v", boot["ssh_relay_default"])
 	}
 }
+
+func TestMetrics_ExportsHTTPRequestHistogramAndRelayTunnels(t *testing.T) {
+	app := newTestApp(t, newMemStore(t))
+
+	// Exercise API endpoints across different paths and statuses to populate counters & histogram.
+	mustStatus(t, call(t, app, http.MethodGet, "/healthz", nil, noInternalToken()), http.StatusOK)
+	mustStatus(t, call(t, app, http.MethodGet, "/v1/bootstrap", nil, asAdmin()), http.StatusOK)
+	_ = call(t, app, http.MethodPost, "/v1/ws", `{}`, asUser("alice@corp.internal", "local-devs"))
+
+	// Report active relay connections so che_ssh_relay_active_tunnels is non-zero.
+	rep := sshrelay.RelayStatsReport{InstanceID: "relay-1", ActiveConnections: 7, TotalConnections: 12}
+	mustStatus(t, call(t, app, http.MethodPost, "/v1/ssh-relay/report", rep), http.StatusOK)
+
+	// Confirm metricStatusRecorder preserves http.Flusher, http.Hijacker, and Unwrap.
+	baseRec := httptest.NewRecorder()
+	msr := &metricStatusRecorder{ResponseWriter: baseRec, status: http.StatusOK}
+	msr.Flush()
+	if !baseRec.Flushed {
+		t.Fatal("expected metricStatusRecorder.Flush() to delegate to underlying ResponseWriter")
+	}
+	if _, _, err := msr.Hijack(); err == nil {
+		t.Fatal("expected Hijack error when underlying ResponseWriter is not a net.Conn hijacker")
+	}
+	if msr.Unwrap() != baseRec {
+		t.Fatal("expected Unwrap() to return underlying ResponseWriter")
+	}
+
+	mRec := call(t, app, http.MethodGet, "/metrics", nil)
+	mustStatus(t, mRec, http.StatusOK)
+	body := mRec.Body.String()
+	for _, want := range []string{
+		`che_workspaces_total `,
+		`che_ssh_relay_active_tunnels 7`,
+		`che_http_requests_total{method="GET",path="/v1/bootstrap",status="200"}`,
+		`che_http_requests_total{method="POST",path="/v1/ws",status="`,
+		`che_http_request_duration_seconds_bucket{le="+Inf"}`,
+		`che_http_request_duration_seconds_count`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in /metrics output:\n%s", want, body)
+		}
+	}
+}

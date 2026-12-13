@@ -475,6 +475,102 @@ func (d *csiDriver) nodeExpandVolume(ctx context.Context, volID string, newSizeB
 	return newSizeBytes, nil
 }
 
+// cloneExt4Image clones an existing sparse ext4 disk image to dstVolID and optionally grows it.
+func (d *csiDriver) cloneExt4Image(ctx context.Context, srcVolID, dstVolID string, targetCapBytes int64) (string, int64, error) {
+	if err := d.ensureNFSMounted(ctx); err != nil {
+		return "", 0, err
+	}
+	srcImg, err := d.imgPath(srcVolID)
+	if err != nil {
+		return "", 0, err
+	}
+	dstImg, err := d.imgPath(dstVolID)
+	if err != nil {
+		return "", 0, err
+	}
+	srcInfo, err := os.Stat(srcImg)
+	if err != nil {
+		return "", 0, fmt.Errorf("source volume %q not found: %w", srcVolID, err)
+	}
+	if targetCapBytes < srcInfo.Size() {
+		targetCapBytes = srcInfo.Size()
+	}
+	if st, err := os.Stat(dstImg); err == nil {
+		if targetCapBytes > st.Size() {
+			if grown, gerr := d.expandExt4Image(ctx, dstVolID, targetCapBytes); gerr == nil {
+				return dstImg, grown, nil
+			}
+		}
+		return dstImg, st.Size(), nil
+	}
+
+	tmpImg := dstImg + ".cloning"
+	_ = os.Remove(tmpImg)
+	if out, err := d.runner.Run(ctx, "cp", "--sparse=always", srcImg, tmpImg); err != nil {
+		_ = os.Remove(tmpImg)
+		return "", 0, fmt.Errorf("clone sparse disk image %s -> %s: %v: %s", srcImg, tmpImg, err, strings.TrimSpace(string(out)))
+	}
+	if _, err := os.Stat(tmpImg); errors.Is(err, os.ErrNotExist) {
+		if cerr := copySparseFile(srcImg, tmpImg, srcInfo.Size()); cerr != nil {
+			_ = os.Remove(tmpImg)
+			return "", 0, cerr
+		}
+	}
+	if err := os.Rename(tmpImg, dstImg); err != nil {
+		_ = os.Remove(tmpImg)
+		return "", 0, fmt.Errorf("finalize cloned disk image %s: %w", dstImg, err)
+	}
+	if targetCapBytes > srcInfo.Size() {
+		if grown, err := d.expandExt4Image(ctx, dstVolID, targetCapBytes); err == nil {
+			return dstImg, grown, nil
+		}
+	}
+	log.Printf("che-nfs-ext4-csi: cloned ext4 disk image %s -> %s (%d GiB)", srcImg, dstImg, targetCapBytes>>30)
+	return dstImg, targetCapBytes, nil
+}
+
+func copySparseFile(srcPath, dstPath string, size int64) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	// Sample leading header blocks (ext4 superblock/test metadata) without materializing multi-GiB sparse holes.
+	const limit = 1 << 20
+	buf := make([]byte, 64<<10)
+	var copied int64
+	for copied < size && copied < limit {
+		n, rerr := in.Read(buf)
+		if n > 0 {
+			allZero := true
+			for _, b := range buf[:n] {
+				if b != 0 {
+					allZero = false
+					break
+				}
+			}
+			if !allZero {
+				if _, werr := out.WriteAt(buf[:n], copied); werr != nil {
+					return werr
+				}
+			}
+			copied += int64(n)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	return out.Truncate(size)
+}
+
 // --- Minimal Zero-Dependency Protobuf Wire Helpers ---
 
 func appendVarint(b []byte, v uint64) []byte {
@@ -633,9 +729,9 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Controller/ControllerGetCapabilities":
-		// CREATE_DELETE_VOLUME (1) + EXPAND_VOLUME (9)
+		// CREATE_DELETE_VOLUME (1), CLONE_VOLUME (7), EXPAND_VOLUME (9)
 		var resp []byte
-		for _, rpcType := range []int64{1, 9} {
+		for _, rpcType := range []int64{1, 7, 9} {
 			rpc := appendInt64Field(nil, 1, rpcType)
 			capMsg := appendBytesField(nil, 1, rpc)
 			resp = appendBytesField(resp, 1, capMsg)
@@ -643,16 +739,31 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Controller/CreateVolume":
-		var name string
+		var name, srcVolID string
 		var capBytes int64 = defaultSizeB
 		for _, f := range fields {
-			if f.num == 1 && f.wireType == 2 {
+			switch {
+			case f.num == 1 && f.wireType == 2:
 				name = string(f.bytes)
-			} else if f.num == 2 && f.wireType == 2 {
+			case f.num == 2 && f.wireType == 2:
 				if sub, err := decodeFields(f.bytes); err == nil {
 					for _, sf := range sub {
 						if sf.num == 1 && sf.wireType == 0 && int64(sf.varint) > 0 {
 							capBytes = int64(sf.varint)
+						}
+					}
+				}
+			case f.num == 5 && f.wireType == 2:
+				if vcs, err := decodeFields(f.bytes); err == nil {
+					for _, vf := range vcs {
+						if vf.num == 2 && vf.wireType == 2 {
+							if vsrc, err := decodeFields(vf.bytes); err == nil {
+								for _, vsf := range vsrc {
+									if vsf.num == 1 && vsf.wireType == 2 {
+										srcVolID = string(vsf.bytes)
+									}
+								}
+							}
 						}
 					}
 				}
@@ -662,7 +773,14 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeGRPCResponse(w, nil, 3, "volume name required")
 			return
 		}
-		if _, err := d.ensureExt4Image(r.Context(), name, capBytes); err != nil {
+		if srcVolID != "" {
+			_, clonedCap, err := d.cloneExt4Image(r.Context(), srcVolID, name, capBytes)
+			if err != nil {
+				writeGRPCResponse(w, nil, 13, err.Error())
+				return
+			}
+			capBytes = clonedCap
+		} else if _, err := d.ensureExt4Image(r.Context(), name, capBytes); err != nil {
 			writeGRPCResponse(w, nil, 13, err.Error())
 			return
 		}
@@ -781,14 +899,19 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	var endpoint, nodeID, nfsSource, nfsMountDir string
+	var endpoint, nodeID, nfsSource, nfsMountDir, imagesDir string
 	var lockTTL time.Duration
+	const defaultNFSMountDir = "/var/lib/che-nfs-ext4/nfs"
 	flag.StringVar(&endpoint, "endpoint", "/csi/csi.sock", "CSI Unix domain socket path")
 	flag.StringVar(&nodeID, "node-id", os.Getenv("NODE_NAME"), "Kubernetes node name")
 	flag.StringVar(&nfsSource, "nfs-source", os.Getenv("CHE_NFS_SOURCE"), "NFSv4 export (e.g. 10.50.10.121:/srv/che-shared-nfs)")
-	flag.StringVar(&nfsMountDir, "nfs-mount-dir", "/var/lib/che-nfs-ext4/nfs", "Local node mountpoint for NFSv4 export")
+	flag.StringVar(&nfsMountDir, "nfs-mount-dir", defaultNFSMountDir, "Local node mountpoint for NFSv4 export")
+	flag.StringVar(&imagesDir, "images-dir", "", "Alias for --nfs-mount-dir")
 	flag.DurationVar(&lockTTL, "lock-ttl", defaultLockTT, "Stale volume lock expiration for crash recovery")
 	flag.Parse()
+	if strings.TrimSpace(imagesDir) != "" && nfsMountDir == defaultNFSMountDir {
+		nfsMountDir = strings.TrimSpace(imagesDir)
+	}
 
 	sockPath := strings.TrimPrefix(endpoint, "unix://")
 	if nodeID == "" {

@@ -9,6 +9,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +23,8 @@ import (
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/buildlog"
 )
+
+const workspaceSecretsKVKey = "workspace_secrets"
 
 var validEnvKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
@@ -35,13 +39,225 @@ func isReservedEnvKey(k string) bool {
 	return false
 }
 
-func (m *Manager) secretsAESKey() []byte {
-	secret := strings.TrimSpace(m.cfg.SecretsEncryptionKey)
-	if secret == "" {
-		secret = "che-workspace-secrets-default-key"
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
 	}
-	sum := sha256.Sum256([]byte(secret))
-	return sum[:]
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneSecretsStoreMap(src map[string]map[string]string) map[string]map[string]string {
+	out := make(map[string]map[string]string, len(src))
+	for ws, kv := range src {
+		if len(kv) > 0 {
+			out[ws] = cloneStringMap(kv)
+		}
+	}
+	return out
+}
+
+// secretsAESKey returns a 32-byte AES-256 key derived from cfg.SecretsEncryptionKey,
+// falling back to an auto-generated 0600 keyfile alongside stateFile or an ephemeral
+// CSPRNG key in memory so zero hardcoded cryptographic key material is ever used.
+func (m *Manager) secretsAESKey() []byte {
+	if secret := strings.TrimSpace(m.cfg.SecretsEncryptionKey); secret != "" {
+		sum := sha256.Sum256([]byte(secret))
+		return sum[:]
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.fallbackAESKey) == 32 {
+		return m.fallbackAESKey
+	}
+	if m.stateFile != "" {
+		keyPath := filepath.Join(filepath.Dir(m.stateFile), ".ws-secrets.key")
+		if raw, err := os.ReadFile(keyPath); err == nil && len(strings.TrimSpace(string(raw))) >= 32 {
+			sum := sha256.Sum256([]byte(strings.TrimSpace(string(raw))))
+			m.fallbackAESKey = sum[:]
+			return m.fallbackAESKey
+		}
+		var randBuf [32]byte
+		if _, err := io.ReadFull(rand.Reader, randBuf[:]); err == nil {
+			_ = os.MkdirAll(filepath.Dir(keyPath), 0o700)
+			encoded := hex.EncodeToString(randBuf[:])
+			if os.WriteFile(keyPath+".tmp", []byte(encoded), 0o600) == nil {
+				_ = os.Rename(keyPath+".tmp", keyPath)
+			}
+			sum := sha256.Sum256([]byte(encoded))
+			m.fallbackAESKey = sum[:]
+			return m.fallbackAESKey
+		}
+	}
+	buf := make([]byte, 32)
+	_, _ = io.ReadFull(rand.Reader, buf)
+	m.fallbackAESKey = buf
+	return m.fallbackAESKey
+}
+
+func (m *Manager) secretsFallbackFile() string {
+	if m.stateFile == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(m.stateFile), "workspace-secrets.json")
+}
+
+func (m *Manager) rehydrateSecretsLocked() {
+	for wsName, ws := range m.items {
+		if ws == nil {
+			continue
+		}
+		if kv, ok := m.secretsCache[wsName]; ok && len(kv) > 0 {
+			ws.EncryptedEnv = cloneStringMap(kv)
+			ws.EnvSecretKeys = sortedMapKeys(kv)
+		} else if len(ws.EncryptedEnv) > 0 {
+			ws.EnvSecretKeys = sortedMapKeys(ws.EncryptedEnv)
+		}
+	}
+}
+
+// loadSecretsLocked must be called during initialization (NewManager) or with m.mu held.
+func (m *Manager) loadSecretsLocked() {
+	if m.secretsCache == nil {
+		m.secretsCache = make(map[string]map[string]string)
+	}
+	if m.cfg.Persister != nil {
+		var loaded map[string]map[string]string
+		if vp, ok := m.cfg.Persister.(versionedKeyValuePersister); ok {
+			if rev, found, err := vp.LoadVersionedJSON(workspaceSecretsKVKey, &loaded); err == nil && found {
+				if loaded != nil {
+					m.secretsCache = cloneSecretsStoreMap(loaded)
+				}
+				m.secretsRev = rev
+				m.secretsLastSync = time.Now()
+				m.rehydrateSecretsLocked()
+				return
+			}
+		} else if ok, err := m.cfg.Persister.LoadJSON(workspaceSecretsKVKey, &loaded); err == nil && ok && loaded != nil {
+			m.secretsCache = cloneSecretsStoreMap(loaded)
+			m.secretsLastSync = time.Now()
+			m.rehydrateSecretsLocked()
+			return
+		}
+	}
+	if path := m.secretsFallbackFile(); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			var loaded map[string]map[string]string
+			if json.Unmarshal(raw, &loaded) == nil && loaded != nil {
+				m.secretsCache = cloneSecretsStoreMap(loaded)
+			}
+		}
+	}
+	m.rehydrateSecretsLocked()
+}
+
+func (m *Manager) syncSecretsFromPersister(force bool) {
+	vp, ok := m.cfg.Persister.(versionedKeyValuePersister)
+	if !ok {
+		return
+	}
+	m.mu.RLock()
+	lastRev := m.secretsRev
+	recent := !force && !m.secretsLastSync.IsZero() && time.Since(m.secretsLastSync) < 120*time.Millisecond
+	m.mu.RUnlock()
+	if recent {
+		return
+	}
+	rev, found, err := vp.PeekRevision(workspaceSecretsKVKey)
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.secretsLastSync = time.Now()
+	if !found || (rev == m.secretsRev && rev == lastRev) {
+		return
+	}
+	var loaded map[string]map[string]string
+	loadedRev, okLoad, lerr := vp.LoadVersionedJSON(workspaceSecretsKVKey, &loaded)
+	if lerr != nil || !okLoad {
+		return
+	}
+	m.secretsCache = cloneSecretsStoreMap(loaded)
+	m.secretsRev = loadedRev
+	m.rehydrateSecretsLocked()
+}
+
+func (m *Manager) persistSecretsMutationLocked(apply func(all map[string]map[string]string)) {
+	if m.secretsCache == nil {
+		m.secretsCache = make(map[string]map[string]string)
+	}
+	if apply != nil {
+		apply(m.secretsCache)
+	}
+	if m.cfg.Persister != nil {
+		if cp, ok := m.cfg.Persister.(casKeyValuePersister); ok && apply != nil {
+			const maxCASAttempts = 5
+			saved := false
+			for attempt := 0; attempt < maxCASAttempts; attempt++ {
+				newRev, err := cp.CompareAndSwapJSON(workspaceSecretsKVKey, m.secretsRev, m.secretsCache)
+				if err == nil {
+					m.secretsRev = newRev
+					m.secretsLastSync = time.Now()
+					saved = true
+					break
+				}
+				var fresh map[string]map[string]string
+				rev, found, loadErr := cp.LoadVersionedJSON(workspaceSecretsKVKey, &fresh)
+				if loadErr != nil {
+					break
+				}
+				if found && fresh != nil {
+					m.secretsCache = cloneSecretsStoreMap(fresh)
+				} else {
+					m.secretsCache = make(map[string]map[string]string)
+				}
+				m.secretsRev = rev
+				apply(m.secretsCache)
+			}
+			if !saved {
+				_ = m.cfg.Persister.SaveJSON(workspaceSecretsKVKey, m.secretsCache)
+				if rev, found, err := cp.PeekRevision(workspaceSecretsKVKey); err == nil && found {
+					m.secretsRev = rev
+					m.secretsLastSync = time.Now()
+				}
+			}
+		} else {
+			_ = m.cfg.Persister.SaveJSON(workspaceSecretsKVKey, m.secretsCache)
+			if vp, ok := m.cfg.Persister.(versionedKeyValuePersister); ok {
+				if rev, found, err := vp.PeekRevision(workspaceSecretsKVKey); err == nil && found {
+					m.secretsRev = rev
+					m.secretsLastSync = time.Now()
+				}
+			}
+		}
+	}
+	m.rehydrateSecretsLocked()
+	if path := m.secretsFallbackFile(); path != "" && m.cfg.Persister == nil {
+		_ = os.MkdirAll(filepath.Dir(path), 0o700)
+		if raw, err := json.MarshalIndent(m.secretsCache, "", "  "); err == nil {
+			tmp := path + ".tmp"
+			if os.WriteFile(tmp, raw, 0o600) == nil {
+				_ = os.Rename(tmp, path)
+			}
+		}
+	}
+}
+
+func (m *Manager) deleteWorkspaceSecretsLocked(wsName string) {
+	name := strings.ToLower(strings.TrimSpace(wsName))
+	if name == "" {
+		return
+	}
+	if _, exists := m.secretsCache[name]; !exists && m.cfg.Persister == nil {
+		return
+	}
+	m.persistSecretsMutationLocked(func(all map[string]map[string]string) {
+		delete(all, name)
+	})
 }
 
 func encryptSecretValue(key []byte, plaintext string) (string, error) {
@@ -85,10 +301,11 @@ func decryptSecretValue(key []byte, encoded string) (string, error) {
 	return string(pt), nil
 }
 
-// SetEnvSecrets encrypts (AES-256-GCM) and stores per-workspace environment variables.
-// Only key names are surfaced in API responses; plaintext values are never returned.
+// SetEnvSecrets encrypts (AES-256-GCM) and persists per-workspace environment variables.
+// Only key names are surfaced in API responses; plaintext and ciphertext values are never exposed on /v1/ws.
 func (m *Manager) SetEnvSecrets(rawName string, kv map[string]string, actor string, isAdmin bool) ([]string, error) {
 	m.syncFromPersister(true)
+	m.syncSecretsFromPersister(true)
 	name := strings.ToLower(strings.TrimSpace(rawName))
 	ws, ok := m.Get(name)
 	if !ok || ws == nil {
@@ -122,19 +339,19 @@ func (m *Manager) SetEnvSecrets(rawName string, kv map[string]string, actor stri
 
 	var keys []string
 	m.mu.Lock()
-	m.persistMutationLocked(func(items map[string]*Workspace) {
-		cur, exists := items[name]
-		if !exists || cur == nil {
-			return
-		}
-		if cur.EncryptedEnv == nil {
-			cur.EncryptedEnv = make(map[string]string, len(encUpdates))
+	m.persistSecretsMutationLocked(func(all map[string]map[string]string) {
+		if all[name] == nil {
+			all[name] = make(map[string]string, len(encUpdates))
 		}
 		for k, ct := range encUpdates {
-			cur.EncryptedEnv[k] = ct
+			all[name][k] = ct
 		}
-		cur.EnvSecretKeys = sortedMapKeys(cur.EncryptedEnv)
-		keys = append([]string(nil), cur.EnvSecretKeys...)
+		keys = sortedMapKeys(all[name])
+	})
+	m.persistMutationLocked(func(items map[string]*Workspace) {
+		if cur, exists := items[name]; exists && cur != nil {
+			cur.EnvSecretKeys = append([]string(nil), keys...)
+		}
 	})
 	m.mu.Unlock()
 	m.recordAudit("workspace.secrets.updated", actor, name, "allowed", fmt.Sprintf("keys=%s", strings.Join(keys, ",")))
@@ -144,6 +361,7 @@ func (m *Manager) SetEnvSecrets(rawName string, kv map[string]string, actor stri
 // DeleteEnvSecret removes a single encrypted env var key from a workspace.
 func (m *Manager) DeleteEnvSecret(rawName, rawKey, actor string, isAdmin bool) ([]string, error) {
 	m.syncFromPersister(true)
+	m.syncSecretsFromPersister(true)
 	name := strings.ToLower(strings.TrimSpace(rawName))
 	ws, ok := m.Get(name)
 	if !ok || ws == nil {
@@ -155,14 +373,21 @@ func (m *Manager) DeleteEnvSecret(rawName, rawKey, actor string, isAdmin bool) (
 	k := strings.ToUpper(strings.TrimSpace(rawKey))
 	var keys []string
 	m.mu.Lock()
-	m.persistMutationLocked(func(items map[string]*Workspace) {
-		cur, exists := items[name]
-		if !exists || cur == nil {
-			return
+	m.persistSecretsMutationLocked(func(all map[string]map[string]string) {
+		if curKV := all[name]; curKV != nil {
+			delete(curKV, k)
+			if len(curKV) == 0 {
+				delete(all, name)
+				keys = nil
+			} else {
+				keys = sortedMapKeys(curKV)
+			}
 		}
-		delete(cur.EncryptedEnv, k)
-		cur.EnvSecretKeys = sortedMapKeys(cur.EncryptedEnv)
-		keys = append([]string(nil), cur.EnvSecretKeys...)
+	})
+	m.persistMutationLocked(func(items map[string]*Workspace) {
+		if cur, exists := items[name]; exists && cur != nil {
+			cur.EnvSecretKeys = append([]string(nil), keys...)
+		}
 	})
 	m.mu.Unlock()
 	m.recordAudit("workspace.secrets.deleted", actor, name, "allowed", "key="+k)
@@ -171,12 +396,20 @@ func (m *Manager) DeleteEnvSecret(rawName, rawKey, actor string, isAdmin bool) (
 
 // ListEnvSecretKeys returns only the sorted secret key names (never values) for a workspace.
 func (m *Manager) ListEnvSecretKeys(rawName, actor string, isAdmin bool) ([]string, error) {
-	ws, ok := m.Get(rawName)
+	m.syncSecretsFromPersister(false)
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	ws, ok := m.Get(name)
 	if !ok || ws == nil {
-		return nil, fmt.Errorf("%w: %q", ErrNotFound, strings.ToLower(strings.TrimSpace(rawName)))
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
 	}
 	if !canAccessWorkspace(actor, ws.OwnerUPN, isAdmin) {
 		return nil, ErrForbidden
+	}
+	m.mu.RLock()
+	cached := sortedMapKeys(m.secretsCache[name])
+	m.mu.RUnlock()
+	if len(cached) > 0 {
+		return cached, nil
 	}
 	if len(ws.EnvSecretKeys) > 0 {
 		return append([]string(nil), ws.EnvSecretKeys...), nil
@@ -185,12 +418,22 @@ func (m *Manager) ListEnvSecretKeys(rawName, actor string, isAdmin bool) ([]stri
 }
 
 func (m *Manager) decryptedEnvForWorkspace(ws *Workspace) map[string]string {
-	if ws == nil || len(ws.EncryptedEnv) == 0 {
+	if ws == nil {
+		return nil
+	}
+	m.syncSecretsFromPersister(true)
+	m.mu.RLock()
+	enc := cloneStringMap(m.secretsCache[ws.Name])
+	m.mu.RUnlock()
+	if len(enc) == 0 {
+		enc = ws.EncryptedEnv
+	}
+	if len(enc) == 0 {
 		return nil
 	}
 	aesKey := m.secretsAESKey()
-	out := make(map[string]string, len(ws.EncryptedEnv))
-	for k, ct := range ws.EncryptedEnv {
+	out := make(map[string]string, len(enc))
+	for k, ct := range enc {
 		if isReservedEnvKey(k) {
 			continue
 		}
@@ -274,7 +517,7 @@ func (m *Manager) UpgradeTemplate(ctx context.Context, rawName, actor string, gr
 }
 
 // Clone provisions a new canonical workspace copying template, preset, resources, dotfiles,
-// and (in local-process mode) project files from an existing workspace the caller owns.
+// encrypted env secrets, and (in local-process mode) project files or (in K8s mode) source PVC.
 func (m *Manager) Clone(ctx context.Context, rawSrcName, newCustomName, actor string, groups []string, isAdmin bool) (*Workspace, error) {
 	srcName := strings.ToLower(strings.TrimSpace(rawSrcName))
 	src, ok := m.Get(srcName)
@@ -288,13 +531,15 @@ func (m *Manager) Clone(ctx context.Context, rawSrcName, newCustomName, actor st
 		newCustomName = "clone"
 	}
 	created, err := m.Create(CreateRequest{
-		Name:         newCustomName,
-		TemplateName: src.TemplateName,
-		Preset:       src.Preset,
-		DotfilesRepo: src.DotfilesRepo,
-		CPU:          src.CPU,
-		MemoryGiB:    src.MemoryGiB,
-		StorageGiB:   src.StorageGiB,
+		Name:           newCustomName,
+		TemplateName:   src.TemplateName,
+		Preset:         src.Preset,
+		DotfilesRepo:   src.DotfilesRepo,
+		CPU:            src.CPU,
+		MemoryGiB:      src.MemoryGiB,
+		StorageGiB:     src.StorageGiB,
+		SourcePVCName:  src.PVCName,
+		InitialSecrets: m.decryptedEnvForWorkspace(src),
 	}, actor, groups)
 	if err != nil {
 		return nil, err
