@@ -135,6 +135,11 @@ type versionedKeyValuePersister interface {
 	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
 }
 
+type casKeyValuePersister interface {
+	versionedKeyValuePersister
+	CompareAndSwapJSON(key string, expectedRev uint64, val any) (uint64, error)
+}
+
 // Store manages Enterprise Groups & Teams in memory backed by PostgreSQL HA or atomic file persistence.
 type Store struct {
 	mu            sync.RWMutex
@@ -288,11 +293,44 @@ func (s *Store) SetStateFile(path string) error {
 
 func (s *Store) persistLocked() {
 	if s.persister != nil {
-		_ = s.persister.SaveJSON("groups", s.groups)
-		if vp, ok := s.persister.(versionedKeyValuePersister); ok {
-			if rev, found, err := vp.PeekRevision("groups"); err == nil && found {
+		if cp, ok := s.persister.(casKeyValuePersister); ok {
+			saved := false
+			for attempt := 0; attempt < 5; attempt++ {
+				newRev, err := cp.CompareAndSwapJSON("groups", s.lastRev, s.groups)
+				if err == nil {
+					s.lastRev = newRev
+					s.lastSync = time.Now()
+					saved = true
+					break
+				}
+				var remote map[string]*Group
+				rev, found, loadErr := cp.LoadVersionedJSON("groups", &remote)
+				if loadErr != nil {
+					break
+				}
+				if found {
+					for k, g := range remote {
+						if _, exists := s.groups[k]; !exists && g != nil {
+							s.groups[k] = g
+						}
+					}
+				}
 				s.lastRev = rev
-				s.lastSync = time.Now()
+			}
+			if !saved {
+				_ = s.persister.SaveJSON("groups", s.groups)
+				if rev, found, err := cp.PeekRevision("groups"); err == nil && found {
+					s.lastRev = rev
+					s.lastSync = time.Now()
+				}
+			}
+		} else {
+			_ = s.persister.SaveJSON("groups", s.groups)
+			if vp, ok := s.persister.(versionedKeyValuePersister); ok {
+				if rev, found, err := vp.PeekRevision("groups"); err == nil && found {
+					s.lastRev = rev
+					s.lastSync = time.Now()
+				}
 			}
 		}
 	}

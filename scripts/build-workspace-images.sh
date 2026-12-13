@@ -15,7 +15,7 @@ usage() {
 Usage: scripts/build-workspace-images.sh [options]
   --tag <ver>          Image tag (default: v2.0.2)
   --registry <prefix>  Registry prefix (default: docker.io/library)
-  --only <lang>        Build only one flavor: base | java21 | python | golang | node
+  --only <lang>        Build only one flavor: base | java21 | python | golang | node | intellij
   --push               Push built images to --registry
   --microk8s-import    Import built images directly into local MicroK8s containerd
   -h, --help           Show this help
@@ -62,7 +62,7 @@ if [ -z "${ONLY}" ] || [ "${ONLY}" = "base" ]; then
   build_and_export "che-workspace" "${ROOT_DIR}/Dockerfile.workspace"
 fi
 
-for lang in java21 python golang node; do
+for lang in java21 python golang node intellij; do
   if [ -z "${ONLY}" ] || [ "${ONLY}" = "${lang}" ]; then
     build_and_export "che-workspace-${lang}" "${ROOT_DIR}/docker/Dockerfile.workspace.${lang}" \
       --build-arg "BASE_IMAGE=${BASE_IMAGE}"

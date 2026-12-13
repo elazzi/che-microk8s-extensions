@@ -53,6 +53,8 @@ type Workspace struct {
 	TemplateName      string    `json:"template_name"`
 	TemplateVersion   string    `json:"template_version"`
 	ContainerImage    string    `json:"container_image,omitempty"`
+	DotfilesRepo      string    `json:"dotfiles_repo,omitempty"`
+	PostStartScript   string    `json:"post_start_script,omitempty"`
 	Preset            string    `json:"preset,omitempty"`
 	CopilotPolicy     string    `json:"copilot_policy"`
 	CPU               int       `json:"cpu"`
@@ -77,9 +79,28 @@ type CreateRequest struct {
 	Name         string `json:"name"`
 	TemplateName string `json:"template_name"`
 	Preset       string `json:"preset,omitempty"`
+	DotfilesRepo string `json:"dotfiles_repo,omitempty"`
 	CPU          int    `json:"cpu,omitempty"`
 	MemoryGiB    int    `json:"memory_gib,omitempty"`
 	StorageGiB   int    `json:"storage_gib,omitempty"`
+}
+
+// ValidateDotfilesRepoURL rejects shell metacharacters and non-HTTPS/SSH Git URLs.
+func ValidateDotfilesRepoURL(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if len(s) > 512 {
+		return errors.New("dotfiles_repo exceeds 512 characters")
+	}
+	if !(strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "git@")) {
+		return errors.New("dotfiles_repo must start with https:// or git@")
+	}
+	if strings.ContainsAny(s, " \t\r\n;|&$`()<>'\"\\") {
+		return errors.New("dotfiles_repo contains disallowed characters")
+	}
+	return nil
 }
 
 // KeyValuePersister abstracts pluggable persistence (FileStore or PostgresStore).
@@ -878,9 +899,15 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		return nil, fmt.Errorf("workspace %q already exists", name)
 	}
 
+	if err := ValidateDotfilesRepoURL(req.DotfilesRepo); err != nil {
+		return nil, err
+	}
+	dotfilesRepo := strings.TrimSpace(req.DotfilesRepo)
+
 	tplName := strings.TrimSpace(req.TemplateName)
 	tplVer := "v1.0.0"
 	tplImage := strings.TrimSpace(m.cfg.WorkspaceImage)
+	tplPostStart := ""
 	copilotPol := "group-required"
 	if m.cfg.Templates != nil && tplName != "" {
 		tv, ok := m.cfg.Templates.Active(tplName)
@@ -895,6 +922,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		if strings.TrimSpace(tv.ContainerImage) != "" {
 			tplImage = strings.TrimSpace(tv.ContainerImage)
 		}
+		tplPostStart = strings.TrimSpace(tv.PostStartScript)
 		copilotPol = tv.CopilotPolicy
 	}
 	if err := m.checkImageAllowed(tplImage); err != nil {
@@ -1031,8 +1059,10 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			InPodAgent:           inPod,
 			EnforceNetworkPolicy: m.effectiveEnforceNetworkPolicy(),
 			CAPubKeyPEM:          caPubPEM,
-			ContainerImage: tplImage,
-			EffectiveQuota: effQuota,
+			ContainerImage:       tplImage,
+			DotfilesRepo:         dotfilesRepo,
+			PostStartScript:      tplPostStart,
+			EffectiveQuota:       effQuota,
 		}
 		if claimedSnap != nil && !strings.EqualFold(storageClass, "microk8s-hostpath") {
 			volSpec.SnapshotName = claimedSnap.SnapshotName
@@ -1114,6 +1144,8 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		TemplateName:      tplName,
 		TemplateVersion:   tplVer,
 		ContainerImage:    tplImage,
+		DotfilesRepo:      dotfilesRepo,
+		PostStartScript:   tplPostStart,
 		Preset:            req.Preset,
 		CopilotPolicy:     copilotPol,
 		CPU:               cpu,
@@ -1459,6 +1491,78 @@ func (m *Manager) PodHealth(ctx context.Context, rawName, actor string, isAdmin 
 	}, nil
 }
 
+// ResizeStorage performs a grow-only PVC expansion for an existing workspace, enforcing
+// owner/admin authorization, per-user storage quotas, K8s PVC patching, and CAS persistence.
+func (m *Manager) ResizeStorage(ctx context.Context, rawName string, newStorageGiB int, actor string, groups []string, isAdmin bool) (*Workspace, error) {
+	m.syncFromPersister(true)
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	ws, ok := m.Get(name)
+	if !ok || ws == nil {
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if !canAccessWorkspace(actor, ws.OwnerUPN, isAdmin) {
+		m.recordAudit("workspace.storage.resize.denied", actor, name, "denied", fmt.Sprintf("actor %q is not owner %q", actor, ws.OwnerUPN))
+		return nil, ErrForbidden
+	}
+	if newStorageGiB <= ws.StorageGiB {
+		return nil, fmt.Errorf("storage resize is grow-only: requested %d GiB must exceed current %d GiB", newStorageGiB, ws.StorageGiB)
+	}
+	if newStorageGiB > 2048 {
+		return nil, fmt.Errorf("requested storage %d GiB exceeds 2048 GiB platform cap", newStorageGiB)
+	}
+	deltaGiB := newStorageGiB - ws.StorageGiB
+	if m.cfg.Quotas != nil {
+		eff := m.cfg.Quotas.EffectiveQuotaForUser(ws.OwnerUPN, groups)
+		if eff.MaxStorageGiB > 0 {
+			var totalStorage int
+			for _, other := range m.listForOwner(ws.OwnerUPN) {
+				totalStorage += other.StorageGiB
+			}
+			if totalStorage+deltaGiB > eff.MaxStorageGiB {
+				return nil, fmt.Errorf("storage quota exceeded for %s: %d + %d GiB > %d GiB max", ws.OwnerUPN, totalStorage, deltaGiB, eff.MaxStorageGiB)
+			}
+		}
+	}
+	if m.cfg.K8sStorage != nil && ws.PVCName != "" {
+		if resizer, ok := m.cfg.K8sStorage.(K8sPVCResizer); ok {
+			if ctx == nil {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+			}
+			if err := resizer.ResizeWorkspacePVC(ctx, ws.Namespace, ws.PVCName, newStorageGiB); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	oldGiB := ws.StorageGiB
+	m.mu.Lock()
+	m.persistMutationLocked(func(items map[string]*Workspace) {
+		if cur, exists := items[name]; exists && cur != nil {
+			cur.StorageGiB = newStorageGiB
+		}
+	})
+	var out Workspace
+	if cur, exists := m.items[name]; exists && cur != nil {
+		out = *cur
+	} else {
+		out = *ws
+		out.StorageGiB = newStorageGiB
+	}
+	m.mu.Unlock()
+
+	if m.cfg.BuildLogs != nil {
+		m.cfg.BuildLogs.Append(buildlog.Entry{
+			Workspace: name, Namespace: out.Namespace, Stage: "storage", Level: "info",
+			Message: fmt.Sprintf("Expanded dedicated PVC %s from %d GiB to %d GiB", out.PVCName, oldGiB, newStorageGiB),
+		})
+	}
+	m.recordAudit("workspace.storage.resized", actor, name, "allowed", fmt.Sprintf("storage_gib=%d->%d pvc=%s", oldGiB, newStorageGiB, out.PVCName))
+	m.notifyChange("workspace.storage.resized", &out)
+	return &out, nil
+}
+
 // HTTPHandler serves GET/POST /v1/ws (with owner/admin filtering and cursor pagination),
 // GET/DELETE /v1/ws/<name>, POST /v1/ws/<name>/{start,stop}, and POST /v1/ws/batch.
 func (m *Manager) HTTPHandler() http.Handler {
@@ -1627,6 +1731,26 @@ func (m *Manager) HTTPHandler() http.Handler {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(health)
+
+		case (r.Method == http.MethodPatch || r.Method == http.MethodPost) && action == "storage":
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			var req struct {
+				StorageGiB int `json:"storage_gib"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			ws, err := m.ResizeStorage(r.Context(), name, req.StorageGiB, actor, groups, isAdmin)
+			if err != nil {
+				code := httpStatusForWorkspaceErr(err, http.StatusBadRequest)
+				if strings.Contains(err.Error(), "quota") {
+					code = http.StatusForbidden
+				}
+				http.Error(w, err.Error(), code)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ws)
 
 		case r.Method == http.MethodPost && action == "stop":
 			ws, err := m.stopWithRole(name, actor, isAdmin)

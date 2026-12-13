@@ -101,6 +101,8 @@ type K8sVolumeSpec struct {
 	EnforceNetworkPolicy  bool
 	CAPubKeyPEM           string
 	ContainerImage        string
+	DotfilesRepo          string
+	PostStartScript       string
 	Command               []string
 	SnapshotName          string
 	SnapshotClass         string
@@ -529,6 +531,12 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 	if pub := strings.TrimSpace(spec.CAPubKeyPEM); pub != "" {
 		envVars = append(envVars, map[string]string{"name": "CHE_SSH_CA_PUBKEY", "value": pub})
 	}
+	if df := strings.TrimSpace(spec.DotfilesRepo); df != "" {
+		envVars = append(envVars, map[string]string{"name": "CHE_DOTFILES_REPO", "value": df})
+	}
+	if ps := strings.TrimSpace(spec.PostStartScript); ps != "" {
+		envVars = append(envVars, map[string]string{"name": "CHE_POST_START_SCRIPT", "value": ps})
+	}
 	container := map[string]any{
 		"name":            "workspace",
 		"image":           spec.ContainerImage,
@@ -900,6 +908,43 @@ type PodHealth struct {
 // that support live Pod health and OOMKilled diagnostics.
 type K8sPodHealthInspector interface {
 	GetWorkspacePodHealth(ctx context.Context, namespace, workspace string) (PodHealth, error)
+}
+
+// K8sPVCResizer is an optional interface implemented by K8s storage provisioners
+// that support online/offline grow-only PVC storage expansion.
+type K8sPVCResizer interface {
+	ResizeWorkspacePVC(ctx context.Context, namespace, pvcName string, newStorageGiB int) error
+}
+
+// ResizeWorkspacePVC patches spec.resources.requests.storage on an existing dedicated workspace PVC.
+func (p *HTTPK8sStorageProvisioner) ResizeWorkspacePVC(ctx context.Context, namespace, pvcName string, newStorageGiB int) error {
+	if err := ValidateWorkspaceNamespace(namespace); err != nil {
+		return err
+	}
+	if err := validateDNS1123Label(pvcName, "pvc"); err != nil {
+		return err
+	}
+	if newStorageGiB < 1 {
+		return fmt.Errorf("new storage size %d GiB must be >= 1", newStorageGiB)
+	}
+	patchDoc := map[string]any{
+		"spec": map[string]any{
+			"resources": map[string]any{
+				"requests": map[string]string{
+					"storage": fmt.Sprintf("%dGi", newStorageGiB),
+				},
+			},
+		},
+	}
+	path := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", url.PathEscape(namespace), url.PathEscape(pvcName))
+	code, raw, err := p.doJSON(ctx, http.MethodPatch, path, "application/merge-patch+json", patchDoc)
+	if err != nil {
+		return fmt.Errorf("patch PVC %s/%s: %w", namespace, pvcName, err)
+	}
+	if code != http.StatusOK && code != http.StatusCreated {
+		return fmt.Errorf("patch PVC %s/%s: HTTP %d: %s", namespace, pvcName, code, string(raw))
+	}
+	return nil
 }
 
 // GetWorkspacePodHealth queries the Kubernetes API for ws-<workspace> status and extracts

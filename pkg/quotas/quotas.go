@@ -71,6 +71,11 @@ type versionedKeyValuePersister interface {
 	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
 }
 
+type casKeyValuePersister interface {
+	versionedKeyValuePersister
+	CompareAndSwapJSON(key string, expectedRev uint64, val any) (uint64, error)
+}
+
 // Manager stores group quotas, per-user overrides, and workspace allocations with atomic JSON or PostgreSQL persistence.
 type Manager struct {
 	mu             sync.RWMutex
@@ -222,11 +227,63 @@ func (m *Manager) persistLocked() {
 		"allocations": m.allocations,
 	}
 	if m.persister != nil {
-		_ = m.persister.SaveJSON("quotas", snapshot)
-		if vp, ok := m.persister.(versionedKeyValuePersister); ok {
-			if rev, found, err := vp.PeekRevision("quotas"); err == nil && found {
+		if cp, ok := m.persister.(casKeyValuePersister); ok {
+			saved := false
+			for attempt := 0; attempt < 5; attempt++ {
+				newRev, err := cp.CompareAndSwapJSON("quotas", m.lastRev, snapshot)
+				if err == nil {
+					m.lastRev = newRev
+					m.lastSync = time.Now()
+					saved = true
+					break
+				}
+				var remote struct {
+					Quotas      map[string]GroupQuota `json:"quotas"`
+					UserQuotas  map[string]UserQuota  `json:"user_quotas"`
+					Allocations map[string]Allocation `json:"allocations"`
+				}
+				rev, found, loadErr := cp.LoadVersionedJSON("quotas", &remote)
+				if loadErr != nil {
+					break
+				}
+				if found {
+					for k, v := range remote.Quotas {
+						if _, exists := m.quotas[k]; !exists {
+							m.quotas[k] = v
+						}
+					}
+					for k, v := range remote.UserQuotas {
+						if _, exists := m.userQuotas[k]; !exists {
+							m.userQuotas[k] = v
+						}
+					}
+					for k, a := range remote.Allocations {
+						if _, exists := m.allocations[k]; !exists {
+							m.allocations[k] = a
+						}
+					}
+				}
 				m.lastRev = rev
-				m.lastSync = time.Now()
+				snapshot = map[string]any{
+					"quotas":      m.quotas,
+					"user_quotas": m.userQuotas,
+					"allocations": m.allocations,
+				}
+			}
+			if !saved {
+				_ = m.persister.SaveJSON("quotas", snapshot)
+				if rev, found, err := cp.PeekRevision("quotas"); err == nil && found {
+					m.lastRev = rev
+					m.lastSync = time.Now()
+				}
+			}
+		} else {
+			_ = m.persister.SaveJSON("quotas", snapshot)
+			if vp, ok := m.persister.(versionedKeyValuePersister); ok {
+				if rev, found, err := vp.PeekRevision("quotas"); err == nil && found {
+					m.lastRev = rev
+					m.lastSync = time.Now()
+				}
 			}
 		}
 	}

@@ -25,6 +25,9 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte
 	f.mu.Lock()
 	f.cmds = append(f.cmds, name+" "+strings.Join(args, " "))
 	f.mu.Unlock()
+	if name == "losetup" && len(args) >= 2 && args[0] == "-j" {
+		return []byte("/dev/loop7: [0042]:123 (" + args[1] + ")\n"), nil
+	}
 	return []byte("ok"), nil
 }
 
@@ -162,5 +165,65 @@ func TestCSIDriver_FullLifecycleLockingE2fsckAndExpand(t *testing.T) {
 	drv.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/csi.v1.Controller/DeleteVolume", grpcFrame(badReq)))
 	if recBad.Header().Get("Grpc-Status") == "0" {
 		t.Fatalf("expected path traversal volume_id rejected")
+	}
+	drv.stopAllHeartbeats()
+	drv2.stopAllHeartbeats()
+}
+
+func TestCSIDriver_LockHeartbeatAndNodeExpandVolume(t *testing.T) {
+	nfsDir := t.TempDir()
+	runner := &fakeRunner{}
+	drv := &csiDriver{
+		nodeID:      "node-hb",
+		nfsMountDir: nfsDir,
+		lockTTL:     90 * time.Millisecond,
+		runner:      runner,
+	}
+	defer drv.stopAllHeartbeats()
+
+	var createReq []byte
+	createReq = appendStringField(createReq, 1, "pvc-hb-1")
+	createReq = appendBytesField(createReq, 2, appendInt64Field(nil, 1, 2<<30))
+	rec := httptest.NewRecorder()
+	drv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/csi.v1.Controller/CreateVolume", grpcFrame(createReq)))
+	if rec.Header().Get("Grpc-Status") != "0" {
+		t.Fatalf("CreateVolume failed: %s", rec.Header().Get("Grpc-Message"))
+	}
+
+	target := filepath.Join(t.TempDir(), "mnt")
+	var pubReq []byte
+	pubReq = appendStringField(pubReq, 1, "pvc-hb-1")
+	pubReq = appendStringField(pubReq, 4, target)
+	recPub := httptest.NewRecorder()
+	drv.ServeHTTP(recPub, httptest.NewRequest(http.MethodPost, "/csi.v1.Node/NodePublishVolume", grpcFrame(pubReq)))
+	if recPub.Header().Get("Grpc-Status") != "0" {
+		t.Fatalf("NodePublishVolume failed: %s", recPub.Header().Get("Grpc-Message"))
+	}
+
+	// Wait longer than lockTTL (90ms): heartbeat (30ms) must keep the lock alive so node-other is still rejected!
+	time.Sleep(140 * time.Millisecond)
+	drvOther := &csiDriver{
+		nodeID:      "node-other",
+		nfsMountDir: nfsDir,
+		lockTTL:     90 * time.Millisecond,
+		runner:      &fakeRunner{},
+	}
+	recOther := httptest.NewRecorder()
+	drvOther.ServeHTTP(recOther, httptest.NewRequest(http.MethodPost, "/csi.v1.Node/NodePublishVolume", grpcFrame(pubReq)))
+	if recOther.Header().Get("Grpc-Status") == "0" {
+		t.Fatal("expected active heartbeat lock to prevent node-other from stealing mount")
+	}
+
+	// Online NodeExpandVolume -> losetup -c /dev/loop7 + resize2fs /dev/loop7
+	var nodeExpReq []byte
+	nodeExpReq = appendStringField(nodeExpReq, 1, "pvc-hb-1")
+	nodeExpReq = appendBytesField(nodeExpReq, 3, appendInt64Field(nil, 1, 6<<30))
+	recExp := httptest.NewRecorder()
+	drv.ServeHTTP(recExp, httptest.NewRequest(http.MethodPost, "/csi.v1.Node/NodeExpandVolume", grpcFrame(nodeExpReq)))
+	if recExp.Header().Get("Grpc-Status") != "0" {
+		t.Fatalf("NodeExpandVolume failed: %s", recExp.Header().Get("Grpc-Message"))
+	}
+	if !runner.hasCmd("losetup -c /dev/loop7") || !runner.hasCmd("resize2fs /dev/loop7") {
+		t.Fatalf("expected online losetup -c and resize2fs on /dev/loop7, got cmds=%v", runner.cmds)
 	}
 }

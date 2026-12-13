@@ -5,9 +5,11 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"log"
@@ -15,8 +17,10 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/samlsp"
@@ -277,12 +281,22 @@ func main() {
 		log.Printf("che-console %s listening on %s (auth=%v tls=%v trustForwarded=%v lifecycle=%s agent=%s)",
 			consoleVersion, cfg.Addr, cfg.RequireAuth, cfg.TLSCert != "", cfg.TrustForwardedHeaders, cfg.LifecycleURL, cfg.AgentURL)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		log.Printf("che-console: received shutdown signal, draining active connections (10s timeout)...")
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sctx)
+	}()
+
 	if cfg.TLSCert != "" && cfg.TLSKey != "" {
 		err = srv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)
 	} else {
 		err = srv.ListenAndServe()
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("che-console error: %v", err)
 	}
 }

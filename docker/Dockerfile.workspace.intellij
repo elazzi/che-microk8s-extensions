@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: EPL-2.0
+# IntelliJ IDEA / JetBrains Gateway Remote-Dev Enterprise Workspace Image.
+# Bundles OpenJDK 21, Maven, Gradle, and JetBrains backend runtime libraries
+# with writable /home/dev/.cache/JetBrains for arbitrary non-root UIDs [100000, 599999].
+ARG BASE_IMAGE=docker.io/library/che-workspace:v2.0.2
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+ENV XDG_CACHE_HOME=/home/dev/.cache
+ENV XDG_CONFIG_HOME=/home/dev/.config
+ENV XDG_DATA_HOME=/home/dev/.local/share
+
+RUN apt-get update -y && \
+    apt-get install -y --no-install-recommends \
+      openjdk-21-jdk maven gradle fontconfig libfreetype6 \
+      libxext6 libxrender1 libxtst6 libxi6 procps unzip zip && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /home/dev/.cache/JetBrains /home/dev/.config/JetBrains /home/dev/.local/share/JetBrains /home/dev/.m2 /home/dev/.gradle && \
+    chmod -R 0777 /home/dev/.cache /home/dev/.config /home/dev/.local /home/dev/.m2 /home/dev/.gradle
+
+WORKDIR /projects
+EXPOSE 2222 3100

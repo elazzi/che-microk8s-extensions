@@ -378,6 +378,10 @@
           <div class="sub" style="margin-top:4px">Immutable semver (e.g. <code>v1.0.0</code>).</div>
         </div>
       </div>
+      <div style="margin-top:8px">
+        <label for="tpl-post-start">Post-start shell hook <span style="font-weight:400;color:var(--muted)">(optional; executed asynchronously by <code>che-agent</code> on workspace start)</span></label>
+        <input id="tpl-post-start" placeholder="e.g. git config --global core.autocrlf input &amp;&amp; mvn -version"/>
+      </div>
 
       <div class="sub" style="font-weight:600;color:var(--text);margin:12px 0 6px">2. Team Access &amp; AI Assistant Policy</div>
       <div class="form-row" style="grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)">
@@ -906,6 +910,10 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       </div>
       <div><label for="cws-tpl">Template (Entra ID group-authorized)</label><select id="cws-tpl" onchange="syncPresetsForTemplate()"></select></div>
       <div><label for="cws-preset">Curated preset</label><select id="cws-preset"></select></div>
+      <div>
+        <label for="cws-dotfiles">Personal dotfiles Git repo <span style="font-weight:400;color:var(--muted)">(optional; cloned into <code>$HOME/.dotfiles</code>)</span></label>
+        <input id="cws-dotfiles" placeholder="https://github.com/your-org/dotfiles.git"/>
+      </div>
     </div>
     <div class="m-foot">
       <div id="cws-msg" class="msg"></div>
@@ -1292,6 +1300,7 @@ function renderWorkspaceRow(w) {
         <a class="btn btn-sm" href="${esc(webIdeUrl)}" target="_blank" rel="noopener" onclick="return openWorkspaceIDE(event,${jsArg(w.name)},'browser',${jsArg(webIdeUrl)},${running},${!!w.managed})" title="${esc(browserIdeTitle)}" aria-label="Browser IDE">${icon('globe')}<span class="lbl-narrow-hide">Browser IDE</span></a>
         <button class="btn btn-sm btn-icon" title="Build &amp; startup logs" aria-label="Logs" onclick="openLogsFor(${jsArg(w.name)})">${icon('terminal')}</button>
         <button class="btn btn-sm btn-icon" title="Share a port" aria-label="Port Share" onclick="openShareModal(${jsArg(w.name)})">${icon('share')}</button>
+        ${w.managed && isOwnerOrAdmin ? `<button class="btn btn-sm" title="Expand dedicated workspace PVC (grow-only)" onclick="resizeWorkspaceStorage(${jsArg(w.name)},${Number(w.storageGiB||10)})">+Disk</button>` : ''}
         ${lifecycle}
       </div></td>
     </tr>`;
@@ -2839,6 +2848,7 @@ async function publishTemplate() {
     template_name: name,
     version: ver,
     container_image: (document.getElementById('tpl-image')?.value || '').trim(),
+    post_start_script: (document.getElementById('tpl-post-start')?.value || '').trim(),
     allowed_entra_groups: document.getElementById('tpl-groups').value.split(',').map(s => s.trim()).filter(Boolean),
     copilot_policy: document.getElementById('tpl-copilot').value,
     active: true,
@@ -2928,7 +2938,8 @@ async function submitCreateWS() {
   const body = {
     name: document.getElementById('cws-name').value.trim(),
     template_name: document.getElementById('cws-tpl').value,
-    preset: document.getElementById('cws-preset').value
+    preset: document.getElementById('cws-preset').value,
+    dotfiles_repo: (document.getElementById('cws-dotfiles')?.value || '').trim()
   };
   const r = await fetch('/api/lifecycle/v1/ws', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (r.ok) {
@@ -3005,6 +3016,28 @@ async function deleteWS(name, btnEl) {
     if (btnEl) btnEl.disabled = false;
   }
 }
+async function resizeWorkspaceStorage(name, currentGiB) {
+  const cur = Math.max(1, Number(currentGiB) || 10);
+  const raw = prompt(`Expand persistent disk for "${name}" (currently ${cur} GiB).\nEnter new size in GiB (must be > ${cur}):`, String(cur + 10));
+  if (raw === null) return;
+  const nextGiB = parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(nextGiB) || nextGiB <= cur) {
+    toast(`New disk size must be an integer greater than ${cur} GiB.`, 'error');
+    return;
+  }
+  const r = await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/storage`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ storage_gib: nextGiB }),
+  });
+  if (!r.ok) {
+    toast(`Resize failed: ${await r.text()}`, 'error');
+    return;
+  }
+  toast(`Expanded "${name}" disk to ${nextGiB} GiB.`);
+  await refreshAll();
+}
+
 function formatBuildLogEntry(e) {
   return `${e.timestamp} [${e.stage}/${e.level}] ${e.message}`;
 }

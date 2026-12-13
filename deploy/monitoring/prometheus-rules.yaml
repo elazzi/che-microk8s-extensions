@@ -1,51 +1,58 @@
 # SPDX-License-Identifier: EPL-2.0
-# PrometheusRule alerting on unauthorized AI egress attempts, Entra group
-# template denials, SSH CA auth failures, and extension service downtime.
+# Prometheus alerting rules for Eclipse Che Enterprise Extensions (400+ user HA deployments).
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
-  name: che-microk8s-extensions-alerts
+  name: che-enterprise-alerts
   namespace: che-extensions
   labels:
     app.kubernetes.io/part-of: che-microk8s-extensions
 spec:
   groups:
-    - name: che-microk8s-security-and-ops
+    - name: che-control-plane-resilience
       interval: 30s
       rules:
-        - alert: CheCopilotProxyThirdPartyAIBlockedSpike
-          expr: sum(increase(che_copilot_egress_total{decision="denied"}[10m])) > 10
-          for: 2m
-          labels:
-            severity: warning
-            component: che-copilot-egress-proxy
-          annotations:
-            summary: "Spike in blocked non-Copilot AI egress attempts"
-            description: "More than 10 blocked egress CONNECT attempts occurred in the last 10m. Inspect JSONL audit logs for pod/user attribution."
-        - alert: ChePolicyWebhookTemplateDenialSpike
-          expr: sum(increase(che_policy_admissions_total{decision="denied"}[15m])) > 10
-          for: 2m
-          labels:
-            severity: warning
-            component: che-policy-webhook
-          annotations:
-            summary: "Elevated DevWorkspace admission denials (Entra group RBAC or BYO AI key policy)"
-            description: "More than 10 DevWorkspace admission requests were denied in 15m."
-        - alert: CheSSHCACertDeniedSpike
-          expr: sum(increase(che_ssh_ca_sign_requests_total{outcome="denied"}[10m])) > 5
-          for: 2m
-          labels:
-            severity: warning
-            component: che-ssh-ca
-          annotations:
-            summary: "Repeated rejected Entra ID JWTs at che-ssh-ca"
-            description: "More than 5 SSH certificate sign requests were rejected in 10m."
-        - alert: CheExtensionServiceDown
-          expr: up{namespace="che-extensions"} == 0
-          for: 3m
+        - alert: CheControlPlaneDown
+          expr: up{job=~"che-lifecycle-controller|che-console|che-ssh-relay"} == 0
+          for: 1m
           labels:
             severity: critical
-            component: che-extensions
           annotations:
-            summary: "Eclipse Che MicroK8s extension target down ({{ $labels.job }})"
-            description: "Prometheus cannot scrape /metrics for {{ $labels.instance }} in namespace che-extensions for >3m."
+            summary: "Eclipse Che control-plane target {{ $labels.job }} ({{ $labels.instance }}) is down"
+            description: "Scrape target has been unreachable for > 1 minute."
+
+        - alert: CheHighHTTP5xxRate
+          expr: sum(rate(che_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(che_http_requests_total[5m])), 1) > 0.02
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Elevated HTTP 5xx error rate (> 2%) on Che control plane"
+            description: "Investigate PostgreSQL connectivity, K8s API latency, or replica health."
+
+        - alert: CheWorkspaceCreateRateLimitSpike
+          expr: sum(increase(che_http_requests_total{path="/v1/ws",status="429"}[5m])) > 10
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Burst of HTTP 429 workspace creation rate-limit rejections"
+            description: "One or more users exceeded POST /v1/ws per-UPN rate limits."
+
+        - alert: CheWorkspaceOOMKilledSpike
+          expr: sum(increase(kube_pod_container_status_terminated_reason{namespace=~".*-che",reason="OOMKilled"}[15m])) > 3
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Multiple workspace pods OOMKilled in the last 15 minutes"
+            description: "Check template memory presets and lab_resource_cap settings."
+
+        - alert: CheHighLatencyP95
+          expr: histogram_quantile(0.95, sum(rate(che_http_request_duration_seconds_bucket[5m])) by (le)) > 1.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Che control-plane p95 HTTP latency > 1.5s"
+            description: "Check PostgreSQL connection pool saturation or K8s API responsiveness."

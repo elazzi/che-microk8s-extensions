@@ -31,6 +31,7 @@ type TemplateVersion struct {
 	TemplateName       string            `yaml:"template_name" json:"template_name"`
 	Version            string            `yaml:"version" json:"version"`
 	ContainerImage     string            `yaml:"container_image,omitempty" json:"container_image,omitempty"`
+	PostStartScript    string            `yaml:"post_start_script,omitempty" json:"post_start_script,omitempty"`
 	ChangeMessage      string            `yaml:"change_message,omitempty" json:"change_message,omitempty"`
 	AllowedEntraGroups []string          `yaml:"allowed_entra_groups,omitempty" json:"allowed_entra_groups,omitempty"`
 	CopilotPolicy      string            `yaml:"copilot_policy,omitempty" json:"copilot_policy,omitempty"`
@@ -51,6 +52,11 @@ type KeyValuePersister interface {
 type versionedKeyValuePersister interface {
 	PeekRevision(key string) (uint64, bool, error)
 	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
+}
+
+type casKeyValuePersister interface {
+	versionedKeyValuePersister
+	CompareAndSwapJSON(key string, expectedRev uint64, val any) (uint64, error)
 }
 
 type templatesSnapshot struct {
@@ -191,11 +197,55 @@ func (r *Registry) persistLocked() {
 		Active:   r.active,
 	}
 	if r.persister != nil {
-		_ = r.persister.SaveJSON("templates", snapshot)
-		if vp, ok := r.persister.(versionedKeyValuePersister); ok {
-			if rev, found, err := vp.PeekRevision("templates"); err == nil && found {
+		if cp, ok := r.persister.(casKeyValuePersister); ok {
+			saved := false
+			for attempt := 0; attempt < 5; attempt++ {
+				newRev, err := cp.CompareAndSwapJSON("templates", r.lastRev, snapshot)
+				if err == nil {
+					r.lastRev = newRev
+					r.lastSync = time.Now()
+					saved = true
+					break
+				}
+				var remote templatesSnapshot
+				rev, found, loadErr := cp.LoadVersionedJSON("templates", &remote)
+				if loadErr != nil {
+					break
+				}
+				if found {
+					for name, vers := range remote.Versions {
+						if r.versions[name] == nil {
+							r.versions[name] = make(map[string]*TemplateVersion, len(vers))
+						}
+						for ver, tv := range vers {
+							if _, exists := r.versions[name][ver]; !exists && tv != nil {
+								r.versions[name][ver] = tv
+							}
+						}
+					}
+					for name, act := range remote.Active {
+						if _, exists := r.active[name]; !exists {
+							r.active[name] = act
+						}
+					}
+				}
 				r.lastRev = rev
-				r.lastSync = time.Now()
+				snapshot = templatesSnapshot{Versions: r.versions, Active: r.active}
+			}
+			if !saved {
+				_ = r.persister.SaveJSON("templates", snapshot)
+				if rev, found, err := cp.PeekRevision("templates"); err == nil && found {
+					r.lastRev = rev
+					r.lastSync = time.Now()
+				}
+			}
+		} else {
+			_ = r.persister.SaveJSON("templates", snapshot)
+			if vp, ok := r.persister.(versionedKeyValuePersister); ok {
+				if rev, found, err := vp.PeekRevision("templates"); err == nil && found {
+					r.lastRev = rev
+					r.lastSync = time.Now()
+				}
 			}
 		}
 	}

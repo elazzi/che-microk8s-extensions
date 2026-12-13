@@ -762,6 +762,10 @@ func isDeveloperAllowedAPIRequest(method, path string, effectiveRole ...string) 
 			isGroupMemberMutationPath(path) {
 			return true
 		}
+	case http.MethodPatch:
+		if strings.HasPrefix(path, "/api/lifecycle/v1/ws/") || strings.HasPrefix(path, "/api/lifecycle/share/") {
+			return true
+		}
 	case http.MethodPut:
 		if strings.HasPrefix(path, "/api/lifecycle/share/") || isGroupMemberMutationPath(path) {
 			return true

@@ -1,0 +1,55 @@
+{
+  "title": "Eclipse Che Enterprise — 400-User HA Operations",
+  "uid": "che-enterprise-ha-ops",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["eclipse-che", "microk8s", "ha"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active Running Workspaces",
+      "gridPos": {"h": 6, "w": 6, "x": 0, "y": 0},
+      "targets": [{"expr": "sum(che_workspaces_running)", "refId": "A"}]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active SSH Relay Tunnels",
+      "gridPos": {"h": 6, "w": 6, "x": 6, "y": 0},
+      "targets": [{"expr": "sum(che_ssh_relay_active_tunnels)", "refId": "A"}]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Control Plane RPS",
+      "gridPos": {"h": 6, "w": 6, "x": 12, "y": 0},
+      "targets": [{"expr": "sum(rate(che_http_requests_total[1m]))", "refId": "A"}]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Workspace OOMKilled (15m)",
+      "gridPos": {"h": 6, "w": 6, "x": 18, "y": 0},
+      "targets": [{"expr": "sum(increase(kube_pod_container_status_terminated_reason{namespace=~\".*-che\",reason=\"OOMKilled\"}[15m]))", "refId": "A"}]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "HTTP Requests by Status Code",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 6},
+      "targets": [{"expr": "sum by (status) (rate(che_http_requests_total[1m]))", "legendFormat": "HTTP {{status}}", "refId": "A"}]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Control Plane Latency (p50 / p95)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 6},
+      "targets": [
+        {"expr": "histogram_quantile(0.50, sum(rate(che_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50", "refId": "A"},
+        {"expr": "histogram_quantile(0.95, sum(rate(che_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95", "refId": "B"}
+      ]
+    }
+  ]
+}

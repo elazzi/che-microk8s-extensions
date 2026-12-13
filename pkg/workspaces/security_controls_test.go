@@ -353,3 +353,105 @@ func TestGetWorkspacePodHealth_OOMAndImagePullBackOff(t *testing.T) {
 		t.Fatalf("unexpected health payload: %s (err=%v)", recAlice.Body.String(), err)
 	}
 }
+
+func TestHTTP_ResizeStorage_GrowOnlyQuotaAndACL(t *testing.T) {
+	var patchedStorage atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/persistentvolumeclaims/") {
+			var doc map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&doc)
+			if spec, ok := doc["spec"].(map[string]any); ok {
+				if res, ok := spec["resources"].(map[string]any); ok {
+					if req, ok := res["requests"].(map[string]any); ok {
+						patchedStorage.Store(req["storage"])
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"kind":"PersistentVolumeClaim"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":{"phase":"Running","podIP":"10.1.0.5"}}`))
+	}))
+	defer srv.Close()
+
+	prov, err := NewHTTPK8sStorageProvisioner(srv.URL, "tok", true, "")
+	if err != nil {
+		t.Fatalf("prov: %v", err)
+	}
+	tpls := templates.NewRegistry(nil)
+	_, _ = tpls.Publish(templates.TemplateVersion{TemplateName: "rs-tpl", Version: "v1", AllowedEntraGroups: []string{"devs"}})
+	mgr := NewManager(Config{WorkspacesRoot: t.TempDir(), Templates: tpls, K8sStorage: prov})
+	ws, err := mgr.Create(CreateRequest{Name: "disk-ws", TemplateName: "rs-tpl", StorageGiB: 10}, "alice@corp.internal", []string{"devs"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	h := mgr.HTTPHandler()
+
+	// Non-owner Bob -> 403
+	reqBob := httptest.NewRequest(http.MethodPatch, "/v1/ws/"+ws.Name+"/storage", bytes.NewBufferString(`{"storage_gib":20}`))
+	reqBob.Header.Set("X-Forwarded-Email", "bob@corp.internal")
+	recBob := httptest.NewRecorder()
+	h.ServeHTTP(recBob, reqBob)
+	if recBob.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-owner resize, got %d", recBob.Code)
+	}
+
+	// Shrink attempt -> 400
+	reqShrink := httptest.NewRequest(http.MethodPatch, "/v1/ws/"+ws.Name+"/storage", bytes.NewBufferString(`{"storage_gib":5}`))
+	reqShrink.Header.Set("X-Forwarded-Email", "alice@corp.internal")
+	recShrink := httptest.NewRecorder()
+	h.ServeHTTP(recShrink, reqShrink)
+	if recShrink.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for shrink attempt, got %d", recShrink.Code)
+	}
+
+	// Valid grow 10 -> 25 GiB -> 200 + K8s PVC patched to 25Gi
+	reqGrow := httptest.NewRequest(http.MethodPatch, "/v1/ws/"+ws.Name+"/storage", bytes.NewBufferString(`{"storage_gib":25}`))
+	reqGrow.Header.Set("X-Forwarded-Email", "alice@corp.internal")
+	recGrow := httptest.NewRecorder()
+	h.ServeHTTP(recGrow, reqGrow)
+	if recGrow.Code != http.StatusOK {
+		t.Fatalf("expected 200 for grow resize, got %d: %s", recGrow.Code, recGrow.Body.String())
+	}
+	if patchedStorage.Load() != "25Gi" {
+		t.Fatalf("expected K8s PVC patched to 25Gi, got %v", patchedStorage.Load())
+	}
+	updated, _ := mgr.Get(ws.Name)
+	if updated.StorageGiB != 25 {
+		t.Fatalf("expected persisted StorageGiB=25, got %d", updated.StorageGiB)
+	}
+}
+
+func TestValidateDotfilesRepoURLAndPostStartPropagation(t *testing.T) {
+	for _, bad := range []string{"http://insecure.example/df", "https://github.com/a/b;rm -rf /", "file:///etc/passwd"} {
+		if err := ValidateDotfilesRepoURL(bad); err == nil {
+			t.Fatalf("expected dotfiles URL %q rejected", bad)
+		}
+	}
+	for _, good := range []string{"", "https://github.com/org/dotfiles.git", "git@github.com:org/dotfiles.git"} {
+		if err := ValidateDotfilesRepoURL(good); err != nil {
+			t.Fatalf("expected dotfiles URL %q accepted, got %v", good, err)
+		}
+	}
+	tpls := templates.NewRegistry(nil)
+	_, _ = tpls.Publish(templates.TemplateVersion{
+		TemplateName:       "hook-tpl",
+		Version:            "v1",
+		AllowedEntraGroups: []string{"devs"},
+		PostStartScript:    "echo ready > /projects/.post-start",
+	})
+	mgr := NewManager(Config{WorkspacesRoot: t.TempDir(), Templates: tpls})
+	ws, err := mgr.Create(CreateRequest{
+		Name:         "hook-ws",
+		TemplateName: "hook-tpl",
+		DotfilesRepo: "https://github.com/org/dotfiles.git",
+	}, "alice@corp.internal", []string{"devs"})
+	if err != nil {
+		t.Fatalf("Create with dotfiles/post_start: %v", err)
+	}
+	if ws.DotfilesRepo != "https://github.com/org/dotfiles.git" || ws.PostStartScript != "echo ready > /projects/.post-start" {
+		t.Fatalf("expected dotfiles and post_start persisted, got %+v", ws)
+	}
+}

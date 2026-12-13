@@ -68,6 +68,66 @@ type csiDriver struct {
 	runner      cmdRunner
 	clock       func() time.Time
 	mu          sync.Mutex
+	heartbeats  map[string]context.CancelFunc
+}
+
+func (d *csiDriver) refreshVolumeLock(volID string) {
+	lp, err := d.lockPath(volID)
+	if err != nil {
+		return
+	}
+	payload, _ := json.Marshal(volumeLock{
+		NodeID:    d.nodeID,
+		VolumeID:  volID,
+		UpdatedAt: d.now(),
+	})
+	_ = os.WriteFile(lp, payload, 0o644)
+}
+
+func (d *csiDriver) startLockHeartbeatLocked(volID string) {
+	if d.heartbeats == nil {
+		d.heartbeats = make(map[string]context.CancelFunc)
+	}
+	if prev, ok := d.heartbeats[volID]; ok {
+		prev()
+	}
+	interval := d.effectiveLockTTL() / 3
+	if interval < 20*time.Millisecond {
+		interval = 20 * time.Millisecond
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	d.heartbeats[volID] = cancel
+	go func() {
+		tk := time.NewTicker(interval)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				d.refreshVolumeLock(volID)
+			}
+		}
+	}()
+}
+
+func (d *csiDriver) stopLockHeartbeatLocked(volID string) {
+	if d.heartbeats == nil {
+		return
+	}
+	if cancel, ok := d.heartbeats[volID]; ok {
+		cancel()
+		delete(d.heartbeats, volID)
+	}
+}
+
+func (d *csiDriver) stopAllHeartbeats() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, cancel := range d.heartbeats {
+		cancel()
+		delete(d.heartbeats, k)
+	}
 }
 
 func (d *csiDriver) now() time.Time {
@@ -339,6 +399,7 @@ func (d *csiDriver) publishVolume(ctx context.Context, volID, targetPath string)
 		return fmt.Errorf("loop-mount %s -> %s: %v: %s", img, targetPath, err, strings.TrimSpace(string(out)))
 	}
 	_ = os.Chmod(targetPath, 0o777)
+	d.startLockHeartbeatLocked(volID)
 	log.Printf("che-nfs-ext4-csi: mounted ext4 image %s -> %s", img, targetPath)
 	return nil
 }
@@ -350,6 +411,7 @@ func (d *csiDriver) unpublishVolume(ctx context.Context, volID, targetPath strin
 	if strings.TrimSpace(targetPath) == "" {
 		return errors.New("target_path is required")
 	}
+	d.stopLockHeartbeatLocked(volID)
 	if isMounted(targetPath) {
 		out, err := d.runner.Run(ctx, "umount", targetPath)
 		if err != nil && isMounted(targetPath) {
@@ -360,6 +422,57 @@ func (d *csiDriver) unpublishVolume(ctx context.Context, volID, targetPath strin
 	d.releaseVolumeLock(volID)
 	_ = os.Remove(targetPath)
 	return nil
+}
+
+// nodeExpandVolume performs live online ext4 expansion for a loop-mounted workspace volume
+// (losetup -c <loopdev> + online resize2fs <loopdev>), falling back cleanly when unmounted.
+func (d *csiDriver) nodeExpandVolume(ctx context.Context, volID string, newSizeBytes int64) (int64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if newSizeBytes < minSizeB {
+		return 0, fmt.Errorf("requested capacity %d below minimum %d", newSizeBytes, minSizeB)
+	}
+	if err := d.ensureNFSMounted(ctx); err != nil {
+		return 0, err
+	}
+	img, err := d.imgPath(volID)
+	if err != nil {
+		return 0, err
+	}
+	st, err := os.Stat(img)
+	if err != nil {
+		return 0, fmt.Errorf("stat disk image %s: %w", img, err)
+	}
+	if st.Size() < newSizeBytes {
+		if err := os.Truncate(img, newSizeBytes); err != nil {
+			return 0, fmt.Errorf("truncate expand %s: %w", img, err)
+		}
+	} else {
+		newSizeBytes = st.Size()
+	}
+
+	// Discover attached loop device for img; if mounted, refresh loop capacity + live resize2fs.
+	if out, err := d.runner.Run(ctx, "losetup", "-j", img); err == nil {
+		line := strings.TrimSpace(string(out))
+		if idx := strings.Index(line, ":"); idx > 0 {
+			loopDev := strings.TrimSpace(line[:idx])
+			if loopDev != "" {
+				if cOut, cErr := d.runner.Run(ctx, "losetup", "-c", loopDev); cErr != nil {
+					return 0, fmt.Errorf("losetup -c %s: %v: %s", loopDev, cErr, strings.TrimSpace(string(cOut)))
+				}
+				if rOut, rErr := d.runner.Run(ctx, "resize2fs", loopDev); rErr != nil {
+					return 0, fmt.Errorf("online resize2fs %s: %v: %s", loopDev, rErr, strings.TrimSpace(string(rOut)))
+				}
+				log.Printf("che-nfs-ext4-csi: online-expanded %s via %s to %d GiB", img, loopDev, newSizeBytes>>30)
+				return newSizeBytes, nil
+			}
+		}
+	}
+	if rOut, rErr := d.runner.Run(ctx, "resize2fs", img); rErr != nil {
+		return 0, fmt.Errorf("resize2fs %s: %v: %s", img, rErr, strings.TrimSpace(string(rOut)))
+	}
+	return newSizeBytes, nil
 }
 
 // --- Minimal Zero-Dependency Protobuf Wire Helpers ---
@@ -602,7 +715,35 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Node/NodeGetCapabilities":
-		writeGRPCResponse(w, nil, 0, "")
+		// EXPAND_VOLUME (3)
+		rpc := appendInt64Field(nil, 1, 3)
+		capMsg := appendBytesField(nil, 1, rpc)
+		resp := appendBytesField(nil, 1, capMsg)
+		writeGRPCResponse(w, resp, 0, "")
+
+	case "/csi.v1.Node/NodeExpandVolume":
+		var volID string
+		var reqBytesCap int64
+		for _, f := range fields {
+			if f.num == 1 && f.wireType == 2 {
+				volID = string(f.bytes)
+			} else if f.num == 3 && f.wireType == 2 {
+				if sub, err := decodeFields(f.bytes); err == nil {
+					for _, sf := range sub {
+						if sf.num == 1 && sf.wireType == 0 && int64(sf.varint) > 0 {
+							reqBytesCap = int64(sf.varint)
+						}
+					}
+				}
+			}
+		}
+		newCap, err := d.nodeExpandVolume(r.Context(), volID, reqBytesCap)
+		if err != nil {
+			writeGRPCResponse(w, nil, 13, err.Error())
+			return
+		}
+		resp := appendInt64Field(nil, 1, newCap)
+		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Node/NodePublishVolume":
 		var volID, targetPath string
@@ -683,6 +824,7 @@ func main() {
 	defer stop()
 	go func() {
 		<-ctx.Done()
+		drv.stopAllHeartbeats()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)

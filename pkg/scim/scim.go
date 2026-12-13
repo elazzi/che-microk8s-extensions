@@ -69,6 +69,11 @@ type versionedKeyValuePersister interface {
 	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
 }
 
+type casKeyValuePersister interface {
+	versionedKeyValuePersister
+	CompareAndSwapJSON(key string, expectedRev uint64, val any) (uint64, error)
+}
+
 type scimSnapshot struct {
 	Users   map[string]*User  `json:"users"`
 	Groups  map[string]*Group `json:"groups"`
@@ -252,11 +257,58 @@ func (s *Store) persistLocked() {
 		Seq:     s.seq,
 	}
 	if s.persister != nil {
-		_ = s.persister.SaveJSON("scim", snapshot)
-		if vp, ok := s.persister.(versionedKeyValuePersister); ok {
-			if rev, found, err := vp.PeekRevision("scim"); err == nil && found {
+		if cp, ok := s.persister.(casKeyValuePersister); ok {
+			saved := false
+			for attempt := 0; attempt < 5; attempt++ {
+				newRev, err := cp.CompareAndSwapJSON("scim", s.lastRev, snapshot)
+				if err == nil {
+					s.lastRev = newRev
+					s.lastSync = time.Now()
+					saved = true
+					break
+				}
+				var remote scimSnapshot
+				rev, found, loadErr := cp.LoadVersionedJSON("scim", &remote)
+				if loadErr != nil {
+					break
+				}
+				if found {
+					for k, u := range remote.Users {
+						if _, exists := s.users[k]; !exists && !s.deleted[k] {
+							s.users[k] = u
+						}
+					}
+					for k, g := range remote.Groups {
+						if _, exists := s.groups[k]; !exists {
+							s.groups[k] = g
+						}
+					}
+					for k, del := range remote.Deleted {
+						if del {
+							s.deleted[k] = true
+						}
+					}
+					if remote.Seq > s.seq {
+						s.seq = remote.Seq
+					}
+				}
 				s.lastRev = rev
-				s.lastSync = time.Now()
+				snapshot = scimSnapshot{Users: s.users, Groups: s.groups, Deleted: s.deleted, Seq: s.seq}
+			}
+			if !saved {
+				_ = s.persister.SaveJSON("scim", snapshot)
+				if rev, found, err := cp.PeekRevision("scim"); err == nil && found {
+					s.lastRev = rev
+					s.lastSync = time.Now()
+				}
+			}
+		} else {
+			_ = s.persister.SaveJSON("scim", snapshot)
+			if vp, ok := s.persister.(versionedKeyValuePersister); ok {
+				if rev, found, err := vp.PeekRevision("scim"); err == nil && found {
+					s.lastRev = rev
+					s.lastSync = time.Now()
+				}
 			}
 		}
 	}

@@ -40,6 +40,8 @@ type agentConfig struct {
 	DefaultShell       string
 	WorkDir            string
 	StartupScriptsFile string
+	DotfilesRepo       string
+	PostStartScript    string
 	ProbePortsSpec     string
 }
 
@@ -75,6 +77,8 @@ func parseConfig(args []string) (agentConfig, error) {
 	fs.StringVar(&cfg.DefaultShell, "shell", os.Getenv("CHE_AGENT_SHELL"), "Shell executable for SSH sessions")
 	fs.StringVar(&cfg.WorkDir, "workdir", os.Getenv("CHE_AGENT_WORKDIR"), "Default working directory for SSH sessions")
 	fs.StringVar(&cfg.StartupScriptsFile, "startup-scripts-file", os.Getenv("CHE_AGENT_STARTUP_SCRIPTS_FILE"), "Optional YAML file defining DAG-ordered startup LifecycleScripts")
+	fs.StringVar(&cfg.DotfilesRepo, "dotfiles-repo", os.Getenv("CHE_DOTFILES_REPO"), "Optional personal Git dotfiles repository cloned into $HOME/.dotfiles on startup")
+	fs.StringVar(&cfg.PostStartScript, "post-start-script", os.Getenv("CHE_POST_START_SCRIPT"), "Optional template post-start shell script executed asynchronously on startup")
 	fs.StringVar(&cfg.ProbePortsSpec, "probe-ports", os.Getenv("CHE_AGENT_PROBE_PORTS"), "Optional comma-separated name=port list probed by GET /telemetry (e.g. ssh=2222,che-code=3100)")
 
 	if err := fs.Parse(args); err != nil {
@@ -170,6 +174,17 @@ func runAgent(ctx context.Context, cfg agentConfig, ready chan<- agentBoundAddrs
 		cancel()
 		bgWG.Wait()
 		<-heartbeatDone
+	}
+
+	if bootstrap := buildBootstrapScripts(cfg.DotfilesRepo, cfg.PostStartScript); len(bootstrap) > 0 {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			log.Printf("che-agent: running %d bootstrap hook(s) (dotfiles/post_start) asynchronously", len(bootstrap))
+			if _, err := scriptRunner.RunDAG(runCtx, bootstrap); err != nil {
+				log.Printf("che-agent: bootstrap hooks finished with error: %v", err)
+			}
+		}()
 	}
 
 	if strings.TrimSpace(cfg.StartupScriptsFile) != "" {
@@ -292,6 +307,28 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func buildBootstrapScripts(dotfilesRepo, postStartScript string) []agent.LifecycleScript {
+	var scripts []agent.LifecycleScript
+	if repo := strings.TrimSpace(dotfilesRepo); repo != "" && (strings.HasPrefix(repo, "https://") || strings.HasPrefix(repo, "git@")) && !strings.ContainsAny(repo, " \t\r\n;|&$`()<>'\"\\") {
+		scripts = append(scripts, agent.LifecycleScript{
+			Name:    "dotfiles",
+			Timeout: 2 * time.Minute,
+			Command: fmt.Sprintf(
+				`if [ ! -d "$HOME/.dotfiles/.git" ]; then git clone --depth 1 '%s' "$HOME/.dotfiles"; fi && if [ -x "$HOME/.dotfiles/install.sh" ]; then "$HOME/.dotfiles/install.sh"; fi`,
+				repo,
+			),
+		})
+	}
+	if ps := strings.TrimSpace(postStartScript); ps != "" {
+		scripts = append(scripts, agent.LifecycleScript{
+			Name:    "post-start",
+			Timeout: 5 * time.Minute,
+			Command: ps,
+		})
+	}
+	return scripts
 }
 
 func envDurationOrDefault(key string, fallback time.Duration) time.Duration {
