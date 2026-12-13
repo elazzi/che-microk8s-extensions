@@ -298,3 +298,22 @@ func TestRegistry_MultiReplicaHASyncUpdateAllowedGroupsDeleteAndHTTPHandler(t *t
 		t.Fatal("expected error decoding corrupt templates state file")
 	}
 }
+
+func TestRegistry_AllowedImageRegistries(t *testing.T) {
+	r := NewRegistry(nil)
+	r.SetAllowedImageRegistries("registry.corp.internal/che/, docker.io/library/che-workspace")
+	if _, err := r.Publish(TemplateVersion{
+		TemplateName:   "blocked-tpl",
+		Version:        "v1.0.0",
+		ContainerImage: "evil.registry.io/hacker/shell:latest",
+	}); err == nil {
+		t.Fatal("expected unapproved image registry rejected")
+	}
+	if _, err := r.Publish(TemplateVersion{
+		TemplateName:   "approved-tpl",
+		Version:        "v1.0.0",
+		ContainerImage: "registry.corp.internal/che/go:v1",
+	}); err != nil {
+		t.Fatalf("expected approved image registry allowed: %v", err)
+	}
+}

@@ -119,6 +119,10 @@ type DeploymentSettings struct {
 	CopilotEnterpriseHost  string `json:"copilot_enterprise_host"`
 	BlockThirdPartyAI      bool   `json:"block_third_party_ai"`
 	RequireCatalogTemplate bool   `json:"require_catalog_template,omitempty"`
+	RequireActiveTemplate  bool   `json:"require_active_template_version,omitempty"`
+	EnforceNetworkPolicy   bool   `json:"enforce_network_policy,omitempty"`
+	AllowedImageRegistries string `json:"allowed_image_registries,omitempty"`
+	MaxPortShareLevel      string `json:"max_port_share_level,omitempty"`
 	DefaultIdleTTL         string `json:"default_idle_ttl"`
 	HardMaxDeadline        string `json:"hard_max_deadline"`
 	NotifyWebhookURL       string `json:"notify_webhook_url,omitempty"`
@@ -201,6 +205,10 @@ func NewStore() *Store {
 			CopilotEnterpriseHost:  "corp.ghe.com",
 			BlockThirdPartyAI:      true,
 			RequireCatalogTemplate: true,
+			RequireActiveTemplate:  false,
+			EnforceNetworkPolicy:   true,
+			AllowedImageRegistries: "",
+			MaxPortShareLevel:      "authenticated",
 			DefaultIdleTTL:         "30m",
 			HardMaxDeadline:        "12h",
 			NotifyWebhookURL:       "",

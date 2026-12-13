@@ -717,6 +717,14 @@ func (a *lifecycleApp) applyDeploymentSettings(ds enterprise.DeploymentSettings)
 			a.wsMgr.SetDefaultStorageGiB(ds.DefaultStorageGiB)
 		}
 		a.wsMgr.SetLabResourceCap(ds.LabResourceCap)
+		a.wsMgr.SetEnforceNetworkPolicy(ds.EnforceNetworkPolicy)
+		a.wsMgr.SetAllowedImageRegistries(ds.AllowedImageRegistries)
+	}
+	if a.templateReg != nil {
+		a.templateReg.SetAllowedImageRegistries(ds.AllowedImageRegistries)
+	}
+	if a.shareMgr != nil {
+		a.shareMgr.SetMaxVisibility(portshare.Visibility(ds.MaxPortShareLevel))
 	}
 	if a.sshRelay != nil {
 		if setter, ok := any(a.sshRelay).(interface{ SetAllowedTargetCIDR(string) error }); ok {
@@ -931,8 +939,9 @@ func (a *lifecycleApp) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"managed_workspaces": managedList,
 		"templates":          tplList,
 		"shares":             sharesList,
-		"quota_usage":        a.quotaMgr.Usage(actor, callerGroups),
-		"effective_groups":   effGroups,
+		"quota_usage":          a.quotaMgr.Usage(actor, callerGroups),
+		"effective_groups":     effGroups,
+		"agent_execution_mode": a.cfg.AgentExecMode,
 		"groups":             a.groupStore.ListForCaller(actor, role == "admin"),
 		"ha":                 haInfo,
 		"ssh_relay_default":  ds.SSHRelayDefault,

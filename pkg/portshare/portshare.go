@@ -78,6 +78,7 @@ type WorkspaceResolver func(workspace string) (ownerUPN, podIP string, found boo
 type Manager struct {
 	mu            sync.RWMutex
 	grants        map[string]*ShareGrant
+	maxVisibility Visibility
 	stateFile     string
 	persister     KeyValuePersister
 	lastRev       uint64
@@ -293,6 +294,40 @@ func NewManager(auditRec audit.Recorder, clock func() time.Time) *Manager {
 	}
 }
 
+func visibilityRank(v Visibility) int {
+	switch Visibility(strings.ToLower(strings.TrimSpace(string(v)))) {
+	case VisibilityOwner:
+		return 1
+	case VisibilityGroup:
+		return 2
+	case VisibilityAuthenticated:
+		return 3
+	case VisibilityPublic:
+		return 4
+	default:
+		return 0
+	}
+}
+
+// SetMaxVisibility dynamically enforces the cluster-wide maximum port-share visibility ceiling
+// (owner < group < authenticated < public). Empty string clears the ceiling.
+func (m *Manager) SetMaxVisibility(v Visibility) {
+	norm := Visibility(strings.ToLower(strings.TrimSpace(string(v))))
+	if norm != "" && visibilityRank(norm) == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.maxVisibility = norm
+	m.mu.Unlock()
+}
+
+// MaxVisibility returns the currently enforced maximum port-share visibility ceiling.
+func (m *Manager) MaxVisibility() Visibility {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.maxVisibility
+}
+
 // Upsert registers or updates a ShareGrant after validating the target against SSRF blocklists.
 func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
 	m.syncFromPersister(true)
@@ -325,6 +360,19 @@ func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
 	case VisibilityAuthenticated, VisibilityPublic:
 	default:
 		return nil, fmt.Errorf("unsupported visibility %q (allowed: owner, group, authenticated, public)", g.Visibility)
+	}
+	if maxV := m.MaxVisibility(); maxV != "" && visibilityRank(g.Visibility) > visibilityRank(maxV) {
+		if m.audit != nil {
+			_ = m.audit.Record(audit.Event{
+				Action:    "portshare.policy.denied",
+				Actor:     g.OwnerUPN,
+				Workspace: g.Workspace,
+				Namespace: g.Namespace,
+				Outcome:   "denied",
+				Reason:    fmt.Sprintf("visibility %q exceeds cluster ceiling %q", g.Visibility, maxV),
+			})
+		}
+		return nil, fmt.Errorf("port share visibility %q exceeds cluster policy ceiling %q", g.Visibility, maxV)
 	}
 	if g.CreatedAt.IsZero() {
 		g.CreatedAt = m.clock().UTC()

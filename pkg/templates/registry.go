@@ -61,9 +61,10 @@ type templatesSnapshot struct {
 // Registry manages immutable DevWorkspaceTemplate versions, active promotion,
 // preset resolution, and outdated-workspace checks.
 type Registry struct {
-	mu        sync.RWMutex
-	versions  map[string]map[string]*TemplateVersion // templateName -> version -> record
-	active    map[string]string                      // templateName -> active version
+	mu                sync.RWMutex
+	versions          map[string]map[string]*TemplateVersion // templateName -> version -> record
+	active            map[string]string                      // templateName -> active version
+	allowedRegistries []string
 	stateFile string
 	persister KeyValuePersister
 	lastRev   uint64
@@ -270,12 +271,46 @@ func NewRegistry(clock func() time.Time) *Registry {
 
 // Publish registers a new immutable TemplateVersion. Publishing an already-existing
 // (templateName, version) pair is rejected to preserve immutability.
+// SetAllowedImageRegistries configures comma-separated approved OCI image prefixes.
+// Empty string permits any container image.
+func (r *Registry) SetAllowedImageRegistries(raw string) {
+	var list []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			list = append(list, strings.ToLower(p))
+		}
+	}
+	r.mu.Lock()
+	r.allowedRegistries = list
+	r.mu.Unlock()
+}
+
+func (r *Registry) checkImageAllowed(img string) error {
+	img = strings.TrimSpace(img)
+	r.mu.RLock()
+	allowed := r.allowedRegistries
+	r.mu.RUnlock()
+	if img == "" || len(allowed) == 0 {
+		return nil
+	}
+	lower := strings.ToLower(img)
+	for _, prefix := range allowed {
+		if strings.HasPrefix(lower, prefix) {
+			return nil
+		}
+	}
+	return fmt.Errorf("container image %q is blocked by allowed_image_registries policy %v", img, allowed)
+}
+
 func (r *Registry) Publish(tv TemplateVersion) (*TemplateVersion, error) {
 	r.syncFromPersister(true)
 	name := strings.TrimSpace(tv.TemplateName)
 	ver := strings.TrimSpace(tv.Version)
 	if name == "" || ver == "" {
 		return nil, fmt.Errorf("template_name and version are required")
+	}
+	if err := r.checkImageAllowed(tv.ContainerImage); err != nil {
+		return nil, err
 	}
 	tv.TemplateName = name
 	tv.Version = ver

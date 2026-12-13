@@ -437,3 +437,33 @@ func (s *simpleShareKV) SaveJSON(key string, val any) error {
 	s.m[key] = raw
 	return nil
 }
+
+func TestManager_MaxVisibilityCeiling(t *testing.T) {
+	m := NewManager(nil, nil)
+	m.SetMaxVisibility(VisibilityGroup)
+	if got := m.MaxVisibility(); got != VisibilityGroup {
+		t.Fatalf("MaxVisibility = %q, want group", got)
+	}
+	// Public share must be rejected when ceiling is group
+	if _, err := m.Upsert(ShareGrant{
+		ID:         "s-pub",
+		Workspace:  "ws-1",
+		OwnerUPN:   "dev@corp.internal",
+		TargetIP:   "127.0.0.1",
+		TargetPort: 8080,
+		Visibility: VisibilityPublic,
+	}); err == nil {
+		t.Fatal("expected public share rejected above group ceiling")
+	}
+	// Owner share is allowed under group ceiling
+	if _, err := m.Upsert(ShareGrant{
+		ID:         "s-own",
+		Workspace:  "ws-1",
+		OwnerUPN:   "dev@corp.internal",
+		TargetIP:   "127.0.0.1",
+		TargetPort: 8080,
+		Visibility: VisibilityOwner,
+	}); err != nil {
+		t.Fatalf("owner share under group ceiling failed: %v", err)
+	}
+}

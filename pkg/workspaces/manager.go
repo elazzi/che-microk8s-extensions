@@ -125,9 +125,11 @@ type Manager struct {
 	stateFile         string
 	lastRev           uint64
 	lastSync          time.Time
-	defaultStorageGiB int
-	labResourceCap    bool
-	dynamicStorageFn  func() (storageClass, snapshotClass string)
+	defaultStorageGiB    int
+	labResourceCap       bool
+	enforceNetworkPolicy bool
+	allowedRegistries    []string
+	dynamicStorageFn     func() (storageClass, snapshotClass string)
 	onActivity        func(owner, workspace, template, ideType string, copilot, prebuild bool, activeMinutes float64)
 }
 
@@ -163,6 +165,67 @@ func (m *Manager) effectiveLabResourceCap() bool {
 	v := m.labResourceCap
 	m.mu.RUnlock()
 	return v || m.cfg.LabResourceCap
+}
+
+// SetEnforceNetworkPolicy toggles automatic Zero-Trust Kubernetes NetworkPolicy reconciliation in <user>-<hash8>-che namespaces.
+func (m *Manager) SetEnforceNetworkPolicy(enabled bool) {
+	m.mu.Lock()
+	m.enforceNetworkPolicy = enabled
+	m.mu.Unlock()
+}
+
+func (m *Manager) effectiveEnforceNetworkPolicy() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.enforceNetworkPolicy
+}
+
+// SetAllowedImageRegistries configures comma-separated approved OCI image prefixes enforced on workspace creation.
+func (m *Manager) SetAllowedImageRegistries(raw string) {
+	var list []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			list = append(list, strings.ToLower(p))
+		}
+	}
+	m.mu.Lock()
+	m.allowedRegistries = list
+	m.mu.Unlock()
+}
+
+func (m *Manager) checkImageAllowed(img string) error {
+	img = strings.TrimSpace(img)
+	m.mu.RLock()
+	allowed := m.allowedRegistries
+	m.mu.RUnlock()
+	if img == "" || len(allowed) == 0 {
+		return nil
+	}
+	lower := strings.ToLower(img)
+	for _, prefix := range allowed {
+		if strings.HasPrefix(lower, prefix) {
+			return nil
+		}
+	}
+	return fmt.Errorf("container image %q is blocked by cluster allowed_image_registries policy %v", img, allowed)
+}
+
+// StopByOwner immediately stops all running workspaces owned by ownerUPN (used on user suspension/offboarding).
+func (m *Manager) StopByOwner(ownerUPN, actor string) int {
+	owner := strings.TrimSpace(ownerUPN)
+	if owner == "" {
+		return 0
+	}
+	all := m.List()
+	stopped := 0
+	for _, w := range all {
+		if strings.EqualFold(w.OwnerUPN, owner) && w.Status != "stopped" {
+			if _, err := m.stopWithRole(w.Name, actor, true); err == nil {
+				stopped++
+			}
+		}
+	}
+	return stopped
 }
 
 // SetDynamicStorageConfig registers a callback returning live Deployment Settings storage/snapshot
@@ -681,6 +744,10 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		}
 		copilotPol = tv.CopilotPolicy
 	}
+	if err := m.checkImageAllowed(tplImage); err != nil {
+		m.recordAudit("security.image_registry.denied", actor, name, "denied", err.Error())
+		return nil, err
+	}
 
 	cpu := req.CPU
 	mem := req.MemoryGiB
@@ -809,8 +876,9 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			MemoryGiB:      mem,
 			UID:            uid,
 			LabResourceCap: m.effectiveLabResourceCap(),
-			InPodAgent:     inPod,
-			CAPubKeyPEM:    caPubPEM,
+			InPodAgent:           inPod,
+			EnforceNetworkPolicy: m.effectiveEnforceNetworkPolicy(),
+			CAPubKeyPEM:          caPubPEM,
 			ContainerImage: tplImage,
 			EffectiveQuota: effQuota,
 		}
@@ -1073,8 +1141,9 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 			MemoryGiB:      cp.MemoryGiB,
 			UID:            uid,
 			LabResourceCap: m.effectiveLabResourceCap(),
-			InPodAgent:     inPod,
-			CAPubKeyPEM:    caPubPEM,
+			InPodAgent:           inPod,
+			EnforceNetworkPolicy: m.effectiveEnforceNetworkPolicy(),
+			CAPubKeyPEM:          caPubPEM,
 			ContainerImage: startImg,
 			EffectiveQuota: effQuota,
 		})
@@ -1231,6 +1300,33 @@ func (m *Manager) HTTPHandler() http.Handler {
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
+	})
+
+	mux.HandleFunc("/v1/ws/stop-by-owner", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		actor, _, role := callerRoleFromHeaders(r)
+		if !strings.EqualFold(role, "admin") {
+			http.Error(w, `{"error":"admin role required"}`, http.StatusForbidden)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		var req struct {
+			OwnerUPN string `json:"owner_upn"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.OwnerUPN) == "" {
+			http.Error(w, `{"error":"owner_upn is required"}`, http.StatusBadRequest)
+			return
+		}
+		n := m.StopByOwner(req.OwnerUPN, actor)
+		m.recordAudit("security.user.workspaces_stopped", actor, "", "allowed", fmt.Sprintf("owner=%s stopped=%d", strings.TrimSpace(req.OwnerUPN), n))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"owner_upn":     strings.TrimSpace(req.OwnerUPN),
+			"stopped_count": n,
+		})
 	})
 
 	mux.HandleFunc("/v1/ws/batch", func(w http.ResponseWriter, r *http.Request) {

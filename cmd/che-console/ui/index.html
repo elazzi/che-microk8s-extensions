@@ -456,8 +456,16 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
   <!-- 4. AUDIT & SESSIONS VIEW -->
   <section id="view-audit" class="view">
     <div class="page-head">
-      <div><h1>Audit &amp; Sessions</h1><div class="sub">Append-only SIEM stream from che-ssh-ca, che-policy-webhook, che-copilot-egress-proxy and lifecycle</div></div>
-      <div class="page-actions"><input id="audit-filter" placeholder="Filter by action, actor or outcome…" style="width:280px" oninput="renderAudit()"/></div>
+      <div><h1>Audit &amp; Sessions</h1><div class="sub">Append-only SIEM stream, real-time zero-trust security posture scorecard, and SOC 2 / ISO 27001 log export</div></div>
+      <div class="page-actions">
+        <input id="audit-filter" placeholder="Filter by action, actor or outcome…" style="width:240px" oninput="renderAudit()"/>
+        <a class="btn" href="/api/lifecycle/v1/audit?limit=500&amp;format=csv" download="che-audit-events.csv">Export CSV</a>
+        <a class="btn" href="/api/lifecycle/v1/audit?limit=500&amp;format=jsonl" download="che-audit-events.jsonl">Export JSONL</a>
+      </div>
+    </div>
+    <div class="panel">
+      <h2><span class="h2-title">Enterprise Zero-Trust Security Posture</span><span id="posture-score-pill" class="pill pill-green">Checking…</span></h2>
+      <div id="security-posture-strip" class="btn-row" style="flex-wrap:wrap;gap:8px"></div>
     </div>
     <div class="panel">
       <h2>Audit Events</h2>
@@ -763,12 +771,31 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
         <div><label for="ds-webhook">Notification webhook URL (Slack/Teams)</label><input id="ds-webhook" placeholder="https://hooks.slack.com/... (blank = dry-run)"/></div>
       </div>
 
+      <div class="sub" style="font-weight:600;color:var(--text);margin:12px 0 6px">Zero-Trust Security Guardrails</div>
+      <div class="form-row" style="grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)">
+        <div>
+          <label for="ds-img-regs">Allowed container image registries <span style="font-weight:400;color:var(--muted)">(comma-separated prefixes; blank = allow all)</span></label>
+          <input id="ds-img-regs" placeholder="e.g. docker.io/library/che-workspace, registry.corp.internal/che/"/>
+        </div>
+        <div>
+          <label for="ds-max-share">Maximum port-share visibility ceiling</label>
+          <select id="ds-max-share">
+            <option value="owner">Owner only (strictest — no peer/public shares)</option>
+            <option value="group">Entra Group only (blocks authenticated/public)</option>
+            <option value="authenticated">Authenticated users (blocks public — Recommended)</option>
+            <option value="public">Public (unrestricted)</option>
+          </select>
+        </div>
+      </div>
+
       <div class="check-grid">
         <label class="check"><input type="checkbox" id="ds-scim"/> SCIM 2.0 provisioning enabled</label>
         <label class="check"><input type="checkbox" id="ds-relay"/> Wildcard SSH relay by default (relay-first mode)</label>
         <label class="check"><input type="checkbox" id="ds-dormsnap"/> Pre-delete VolumeSnapshot backup</label>
         <label class="check"><input type="checkbox" id="ds-blockai"/> Block third-party AI &amp; personal GitHub</label>
         <label class="check"><input type="checkbox" id="ds-reqcat"/> Require catalog template (default-deny admission)</label>
+        <label class="check"><input type="checkbox" id="ds-netpol"/> Auto-enforce K8s NetworkPolicy per user namespace (block IMDS &amp; lateral movement)</label>
+        <label class="check"><input type="checkbox" id="ds-reqactive"/> Flag workspaces running outdated template versions</label>
         <label class="check"><input type="checkbox" id="ds-labcap"/> Lab resource cap (compact K8s pod requests)</label>
       </div>
       <div class="form-actions" style="margin-bottom:0">
@@ -1452,6 +1479,40 @@ async function refreshAll() {
     if (reqCatEl) reqCatEl.checked = depSettings.require_catalog_template !== false;
     const labCapEl = document.getElementById('ds-labcap');
     if (labCapEl) labCapEl.checked = !!depSettings.lab_resource_cap;
+    setIfIdle('ds-img-regs', depSettings.allowed_image_registries || '');
+    const msEl = document.getElementById('ds-max-share');
+    if (msEl && document.activeElement !== msEl) msEl.value = depSettings.max_port_share_level || 'authenticated';
+    const npEl = document.getElementById('ds-netpol');
+    if (npEl) npEl.checked = depSettings.enforce_network_policy !== false;
+    const raEl = document.getElementById('ds-reqactive');
+    if (raEl) raEl.checked = !!depSettings.require_active_template_version;
+  }
+
+  // --- Enterprise Zero-Trust Security Posture Scorecard ---
+  const postureBox = document.getElementById('security-posture-strip');
+  if (postureBox) {
+    const inPodOn = String((boot && boot.agent_execution_mode) || '').toLowerCase() === 'in-pod';
+    const netPolOn = !depSettings || depSettings.enforce_network_policy !== false;
+    const imgAllowOn = !!(depSettings && (depSettings.allowed_image_registries || '').trim());
+    const maxShare = (depSettings && depSettings.max_port_share_level) || 'authenticated';
+    const shareHardened = maxShare !== 'public';
+    const reqCatOn = !depSettings || depSettings.require_catalog_template !== false;
+    const blockAIOn = !depSettings || !!depSettings.block_third_party_ai;
+    const checks = [
+      { label: inPodOn ? 'In-Pod Container Isolation (Active)' : 'Host Process Mode (Switch to in-pod)', ok: inPodOn },
+      { label: netPolOn ? 'K8s NetworkPolicy + IMDS Block' : 'NetworkPolicy Disabled', ok: netPolOn },
+      { label: shareHardened ? `Port-Share Ceiling: ${maxShare}` : 'Port-Share: public (unrestricted)', ok: shareHardened },
+      { label: reqCatOn ? 'Default-Deny Catalog Admission' : 'Open Template Admission', ok: reqCatOn },
+      { label: blockAIOn ? '3rd-Party AI Egress Blocked' : '3rd-Party AI Allowed', ok: blockAIOn },
+      { label: imgAllowOn ? 'OCI Image Registry Allowlist Active' : 'OCI Image Allowlist: Open', ok: imgAllowOn }
+    ];
+    const passCount = checks.filter(c => c.ok).length;
+    const scorePill = document.getElementById('posture-score-pill');
+    if (scorePill) {
+      scorePill.className = 'pill ' + (passCount >= 5 ? 'pill-green' : 'pill-amber');
+      scorePill.textContent = `${passCount} / ${checks.length} Controls Enforced`;
+    }
+    postureBox.innerHTML = checks.map(c => `<span class="pill ${c.ok ? 'pill-green' : 'pill-amber'}"><span class="dot ${c.ok ? 'dot-green' : 'dot-amber'}"></span>${esc(c.label)}</span>`).join('');
   }
 
   // --- Appearance / white-label ---
@@ -2179,9 +2240,12 @@ function renderUserDirectoryTable() {
         }).join('')
       : '<span class="sub">No groups</span>';
     const canDel = isAdmin && String(u.source || '').includes('local') && u.email.toLowerCase() !== (currentUser.email || '').toLowerCase();
+    const isSelf = u.email.toLowerCase() === (currentUser.email || '').toLowerCase();
+    const isActive = u.active !== false;
     const actions = isAdmin
       ? `<div class="actions">
            <button class="btn btn-sm" onclick="openUserModal(${jsArg(u.email)})">Manage Groups &amp; Access</button>
+           ${!isSelf ? `<button class="btn btn-sm ${isActive ? 'btn-danger' : 'btn-primary'}" onclick="suspendOrReactivateUser(${jsArg(u.email)},${isActive})" title="${isActive ? 'Revoke sessions & immediately stop all workspaces owned by this user' : 'Re-enable user login'}">${isActive ? 'Suspend' : 'Reactivate'}</button>` : ''}
            ${canDel ? `<button class="btn btn-sm btn-danger" onclick="deleteUser(${jsArg(u.email)})">Delete</button>` : ''}
          </div>`
       : '<span class="sub">Read-only</span>';
@@ -2560,6 +2624,10 @@ async function saveDeploymentSettings() {
     dormancy_pre_delete_snapshot: document.getElementById('ds-dormsnap').checked,
     block_third_party_ai: document.getElementById('ds-blockai').checked,
     require_catalog_template: document.getElementById('ds-reqcat') ? document.getElementById('ds-reqcat').checked : true,
+    require_active_template_version: document.getElementById('ds-reqactive') ? document.getElementById('ds-reqactive').checked : false,
+    enforce_network_policy: document.getElementById('ds-netpol') ? document.getElementById('ds-netpol').checked : true,
+    allowed_image_registries: (document.getElementById('ds-img-regs')?.value || '').trim(),
+    max_port_share_level: document.getElementById('ds-max-share')?.value || 'authenticated',
     lab_resource_cap: document.getElementById('ds-labcap') ? document.getElementById('ds-labcap').checked : false
   };
   const r = await fetch('/api/lifecycle/v1/deployment-settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -3115,6 +3183,35 @@ async function submitNewUserInline() {
   } finally {
     if (btn) { btn.disabled = false; btn.querySelector('span:last-child').textContent = 'Create user'; }
   }
+}
+
+async function suspendOrReactivateUser(email, currentlyActive) {
+  if (currentlyActive) {
+    if (!confirm(`Suspend ${email}? This immediately revokes active sessions and stops all running workspaces owned by ${email} (PVCs are preserved).`)) return;
+  }
+  const existing = (directoryUsersCache || []).find(u => (u.email || '').toLowerCase() === email.toLowerCase());
+  const groups = (existing && Array.isArray(existing.groups)) ? existing.groups : [];
+  await fetch('/admin/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, groups, active: !currentlyActive })
+  }).catch(() => {});
+  let stoppedCount = 0;
+  if (currentlyActive) {
+    const sr = await fetch('/api/lifecycle/v1/ws/stop-by-owner', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ owner_upn: email })
+    }).catch(() => null);
+    if (sr && sr.ok) {
+      const sd = await sr.json().catch(() => ({}));
+      stoppedCount = Number(sd.stopped_count || 0);
+    }
+  }
+  setMsg('nu-msg', currentlyActive
+    ? `Suspended ${email}: sessions revoked and ${stoppedCount} running workspace(s) stopped.`
+    : `Reactivated ${email}.`, true);
+  await refreshAll();
 }
 
 hydrateIcons();

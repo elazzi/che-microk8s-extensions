@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -464,6 +465,32 @@ func (l *Logger) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	events := l.Recent(limit, filter)
+
+	switch strings.ToLower(strings.TrimSpace(q.Get("format"))) {
+	case "csv":
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="che-audit-events.csv"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{"timestamp", "action", "actor", "workspace", "namespace", "outcome", "source_ip", "reason"})
+		for _, e := range events {
+			_ = cw.Write([]string{e.Timestamp, e.Action, e.Actor, e.Workspace, e.Namespace, e.Outcome, e.SourceIP, e.Reason})
+		}
+		cw.Flush()
+		return
+	case "jsonl", "ndjson":
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="che-audit-events.jsonl"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		for _, e := range events {
+			_ = enc.Encode(e)
+		}
+		return
+	}
+
 	resp := struct {
 		Count  int     `json:"count"`
 		Events []Event `json:"events"`

@@ -384,3 +384,34 @@ func TestLogger_StartupRehydrationAuditStoreSyncAndHTTPBounds(t *testing.T) {
 		t.Fatal("expected error recording to closed logger")
 	}
 }
+
+func TestLogger_ExportCSVAndJSONL(t *testing.T) {
+	l, err := NewLogger(Config{RingCapacity: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	_ = l.Record(Event{Action: "security.test", Actor: "admin@corp.internal", Workspace: "ws-1", Outcome: "allowed", Reason: "ok"})
+
+	h := l.HTTPHandler()
+	for _, tc := range []struct {
+		fmt     string
+		wantCT  string
+		wantSub string
+	}{
+		{"csv", "text/csv", "timestamp,action,actor,workspace"},
+		{"jsonl", "application/x-ndjson", `"action":"security.test"`},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/audit?format="+tc.fmt, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("format=%s status=%d", tc.fmt, rec.Code)
+		}
+		if !strings.Contains(rec.Header().Get("Content-Type"), tc.wantCT) {
+			t.Fatalf("format=%s Content-Type=%q", tc.fmt, rec.Header().Get("Content-Type"))
+		}
+		if !strings.Contains(rec.Body.String(), tc.wantSub) {
+			t.Fatalf("format=%s body missing %q: %s", tc.fmt, tc.wantSub, rec.Body.String())
+		}
+	}
+}

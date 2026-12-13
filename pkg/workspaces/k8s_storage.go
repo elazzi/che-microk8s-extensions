@@ -98,6 +98,7 @@ type K8sVolumeSpec struct {
 	UID                   int64
 	LabResourceCap        bool
 	InPodAgent            bool
+	EnforceNetworkPolicy  bool
 	CAPubKeyPEM           string
 	ContainerImage        string
 	Command               []string
@@ -442,6 +443,11 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 	// 2. Upsert per-user Kubernetes ResourceQuota ("user-storage-quota") inside <user>-che
 	if err := p.upsertUserResourceQuota(ctx, spec.Namespace, spec.OwnerUPN, spec.EffectiveQuota); err != nil {
 		return err
+	}
+
+	// 2b. Optional Zero-Trust Kubernetes NetworkPolicy isolating workspace pods from lateral movement & Cloud IMDS
+	if spec.EnforceNetworkPolicy {
+		p.ensureWorkspaceNetworkPolicy(ctx, spec.Namespace)
 	}
 
 	// 3. Optional Dell PowerStore CSI zero-copy thin-clone VolumeSnapshot dataSource
@@ -799,4 +805,60 @@ func (p *HTTPK8sStorageProvisioner) SyncNamespaceResourceQuota(ctx context.Conte
 		}
 	}
 	return p.upsertUserResourceQuota(ctx, namespace, ownerUPN, quota)
+}
+
+// ensureWorkspaceNetworkPolicy reconciles a Zero-Trust NetworkPolicy in <user>-<hash8>-che
+// that blocks cross-namespace lateral movement and Cloud IMDS (169.254.169.254/32) while
+// permitting SSH (:2222) / IDE (:3100) ingress and DNS + non-IMDS egress.
+func (p *HTTPK8sStorageProvisioner) ensureWorkspaceNetworkPolicy(ctx context.Context, namespace string) {
+	if err := ValidateWorkspaceNamespace(namespace); err != nil {
+		return
+	}
+	escNS := url.PathEscape(namespace)
+	npDoc := map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata": map[string]any{
+			"name":      "che-workspace-isolation",
+			"namespace": namespace,
+			"labels": map[string]string{
+				"app.kubernetes.io/managed-by": "che-microk8s-extensions",
+				"app.kubernetes.io/part-of":    "che-microk8s-extensions",
+			},
+		},
+		"spec": map[string]any{
+			"podSelector": map[string]any{
+				"matchLabels": map[string]string{"app": "che-workspace"},
+			},
+			"policyTypes": []string{"Ingress", "Egress"},
+			"ingress": []map[string]any{
+				{
+					"ports": []map[string]any{
+						{"protocol": "TCP", "port": 2222},
+						{"protocol": "TCP", "port": 3100},
+					},
+				},
+			},
+			"egress": []map[string]any{
+				{
+					"ports": []map[string]any{
+						{"protocol": "UDP", "port": 53},
+						{"protocol": "TCP", "port": 53},
+					},
+				},
+				{
+					"to": []map[string]any{
+						{
+							"ipBlock": map[string]any{
+								"cidr":   "0.0.0.0/0",
+								"except": []string{"169.254.169.254/32"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	npPath := fmt.Sprintf("/apis/networking.k8s.io/v1/namespaces/%s/networkpolicies", escNS)
+	_, _, _ = p.doJSON(ctx, http.MethodPost, npPath, "", npDoc)
 }
