@@ -124,8 +124,11 @@ type lifecycleApp struct {
 
 	handler http.Handler
 
-	isLeader atomic.Bool
-	leaseTTL time.Duration
+	isLeader             atomic.Bool
+	leaseTTL             time.Duration
+	hbClient             *http.Client
+	lastHBPollDurationMs atomic.Int64
+	lastHBPollCount      atomic.Int64
 
 	settingsMu   sync.Mutex
 	lastSettings enterprise.DeploymentSettings
@@ -966,6 +969,7 @@ func (a *lifecycleApp) buildMux() *http.ServeMux {
 	m := http.NewServeMux()
 	m.Handle("/v1/events/stream", a.eventHub)
 	m.HandleFunc("/v1/ha/status", a.handleHAStatus)
+	m.HandleFunc("/metrics", a.handleMetrics)
 	m.HandleFunc("/v1/bootstrap", a.handleBootstrap)
 
 	// Internal-token-only control-plane endpoints.
@@ -1046,55 +1050,134 @@ func (a *lifecycleApp) inPodHeartbeatLoop(ctx context.Context) {
 	}
 }
 
+func (a *lifecycleApp) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	allWS := a.wsMgr.List()
+	runningWS := 0
+	for _, ws := range allWS {
+		if strings.EqualFold(ws.Status, "running") {
+			runningWS++
+		}
+	}
+	sharesCount := 0
+	if a.shareMgr != nil {
+		sharesCount = len(a.shareMgr.List())
+	}
+	leaderVal := 0
+	if a.isLeader.Load() {
+		leaderVal = 1
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintf(w, "# HELP che_workspaces_total Total managed workspaces\n# TYPE che_workspaces_total gauge\nche_workspaces_total %d\n", len(allWS))
+	fmt.Fprintf(w, "# HELP che_workspaces_running Currently running workspaces\n# TYPE che_workspaces_running gauge\nche_workspaces_running %d\n", runningWS)
+	fmt.Fprintf(w, "# HELP che_portshares_active Active port-share grants\n# TYPE che_portshares_active gauge\nche_portshares_active %d\n", sharesCount)
+	fmt.Fprintf(w, "# HELP che_ha_is_leader Whether this replica holds the HA leader lease (1=leader, 0=standby)\n# TYPE che_ha_is_leader gauge\nche_ha_is_leader %d\n", leaderVal)
+	fmt.Fprintf(w, "# HELP che_heartbeat_poll_duration_seconds Duration of the last concurrent in-pod heartbeat poll cycle\n# TYPE che_heartbeat_poll_duration_seconds gauge\nche_heartbeat_poll_duration_seconds %.6f\n", float64(a.lastHBPollDurationMs.Load())/1000.0)
+	fmt.Fprintf(w, "# HELP che_heartbeat_polled_pods Number of in-pod workspaces polled in the last cycle\n# TYPE che_heartbeat_polled_pods gauge\nche_heartbeat_polled_pods %d\n", a.lastHBPollCount.Load())
+}
+
 func (a *lifecycleApp) pollInPodHeartbeats(ctx context.Context) {
 	if a.wsMgr == nil || a.ctrl == nil {
 		return
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
+	start := time.Now()
+	var targets []workspaces.Workspace
 	for _, ws := range a.wsMgr.List() {
 		if !strings.EqualFold(ws.Status, "running") || ws.AgentMode != "in-pod" || strings.TrimSpace(ws.PodIP) == "" {
 			continue
 		}
-		probeURL := fmt.Sprintf("http://%s:13333/telemetry", strings.TrimSpace(ws.PodIP))
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		var snap struct {
-			ActiveConnections int               `json:"active_connections"`
-			TotalEvents       uint64            `json:"total_events"`
-			LastActivity      time.Time         `json:"last_activity"`
-			SourceCounts      map[string]uint64 `json:"source_counts"`
-		}
-		if resp.StatusCode == http.StatusOK {
-			_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&snap)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			continue
-		}
-		now := time.Now().UTC()
-		lastAct := snap.LastActivity
-		if lastAct.IsZero() {
-			lastAct = now
-		}
-		_, _ = a.ctrl.RecordActivity(lifecycle.ActivityHeartbeat{
-			Workspace:         ws.Name,
-			Namespace:         ws.Namespace,
-			Actor:             ws.OwnerUPN,
-			Owner:             ws.OwnerUPN,
-			Source:            "in-pod-agent",
-			LastActivity:      lastAct,
-			ActiveConnections: snap.ActiveConnections,
-			TotalEvents:       snap.TotalEvents,
-			SourceCounts:      snap.SourceCounts,
-			Timestamp:         now,
-		})
+		targets = append(targets, ws)
 	}
+	if len(targets) == 0 {
+		a.lastHBPollCount.Store(0)
+		a.lastHBPollDurationMs.Store(time.Since(start).Milliseconds())
+		return
+	}
+	client := a.hbClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: 2 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        256,
+				MaxIdleConnsPerHost: 64,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		}
+		a.hbClient = client
+	}
+
+	const maxWorkers = 32
+	workers := len(targets)
+	if workers > maxWorkers {
+		workers = maxWorkers
+	}
+	jobs := make(chan workspaces.Workspace, len(targets))
+	for _, ws := range targets {
+		jobs <- ws
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	batch := make([]lifecycle.ActivityHeartbeat, 0, len(targets))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for ws := range jobs {
+				probeURL := fmt.Sprintf("http://%s:13333/telemetry", strings.TrimSpace(ws.PodIP))
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+				if err != nil {
+					continue
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					continue
+				}
+				var snap struct {
+					ActiveConnections int               `json:"active_connections"`
+					TotalEvents       uint64            `json:"total_events"`
+					LastActivity      time.Time         `json:"last_activity"`
+					SourceCounts      map[string]uint64 `json:"source_counts"`
+				}
+				if resp.StatusCode == http.StatusOK {
+					_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&snap)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					continue
+				}
+				now := time.Now().UTC()
+				lastAct := snap.LastActivity
+				if lastAct.IsZero() {
+					lastAct = now
+				}
+				mu.Lock()
+				batch = append(batch, lifecycle.ActivityHeartbeat{
+					Workspace:         ws.Name,
+					Namespace:         ws.Namespace,
+					Actor:             ws.OwnerUPN,
+					Owner:             ws.OwnerUPN,
+					Source:            "in-pod-agent",
+					LastActivity:      lastAct,
+					ActiveConnections: snap.ActiveConnections,
+					TotalEvents:       snap.TotalEvents,
+					SourceCounts:      snap.SourceCounts,
+					Timestamp:         now,
+				})
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if len(batch) > 0 {
+		a.ctrl.RecordActivityBatch(batch)
+	}
+	a.lastHBPollCount.Store(int64(len(batch)))
+	a.lastHBPollDurationMs.Store(time.Since(start).Milliseconds())
 }
 
 func (a *lifecycleApp) dormancyLoop(ctx context.Context) {

@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -59,9 +62,15 @@ func openPostgresStore(driverName, dsn string) (*PostgresStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open postgres connection: %w", err)
 	}
-	db.SetMaxOpenConns(32)
-	db.SetMaxIdleConns(16)
-	db.SetConnMaxLifetime(15 * time.Minute)
+	maxOpen := 64
+	if raw := strings.TrimSpace(os.Getenv("CHE_PG_MAX_OPEN_CONNS")); raw != "" {
+		if n, convErr := strconv.Atoi(raw); convErr == nil && n >= 8 && n <= 500 {
+			maxOpen = n
+		}
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxOpen / 2)
+	db.SetConnMaxLifetime(30 * time.Minute)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

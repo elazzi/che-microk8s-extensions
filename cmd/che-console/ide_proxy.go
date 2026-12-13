@@ -61,8 +61,13 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 	}
 
 	lcBase := strings.TrimRight(strings.TrimSpace(lifecycleURL), "/")
-	httpClient := &http.Client{Timeout: 2 * time.Second}
-	insightClient := &http.Client{Timeout: 600 * time.Millisecond}
+	pooledTransport := &http.Transport{
+		MaxIdleConns:        512,
+		MaxIdleConnsPerHost: 128,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	httpClient := &http.Client{Timeout: 2 * time.Second, Transport: pooledTransport}
+	insightClient := &http.Client{Timeout: 600 * time.Millisecond, Transport: pooledTransport}
 	var routeCache sync.Map    // lower(wsName) -> cachedWSRoute
 	var insightsDedup sync.Map // lower(actor)+"|"+lower(wsName) -> nextRecordAt (time.Time)
 
@@ -214,6 +219,7 @@ func newAuthenticatedIDEProxy(vscodeUpstream, lifecycleURL string) http.Handler 
 			return v.(*httputil.ReverseProxy)
 		}
 		rp := httputil.NewSingleHostReverseProxy(target)
+		rp.Transport = pooledTransport
 		origDirector := rp.Director
 		rp.Director = func(req *http.Request) {
 			origHost := req.Host

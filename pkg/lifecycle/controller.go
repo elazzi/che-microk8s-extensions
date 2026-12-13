@@ -385,25 +385,61 @@ func NewController(cfg Config) (*Controller, error) {
 }
 
 // RecordActivity ingests a workspace activity heartbeat, enforcing the 5% debounce window
+// RecordActivity updates workspace activity state, applying the 5% TTL debounce
 // on LastActivityAt bumps and preserving hard compliance MaxDeadline.
 func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error) {
+	if strings.TrimSpace(hb.Workspace) == "" || strings.TrimSpace(hb.Namespace) == "" {
+		return WorkspaceState{}, fmt.Errorf("workspace and namespace are required")
+	}
+	now := c.clock().UTC()
+	c.syncFromPersister(true)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ws, err := c.recordActivityLocked(hb, now)
+	if err != nil {
+		return WorkspaceState{}, err
+	}
+	c.persistLocked()
+	return ws, nil
+}
+
+// RecordActivityBatch records a slice of workspace heartbeats in a single HA
+// sync + single persistence flush, avoiding O(N) full-blob DB write amplification
+// when polling 400+ in-pod workspaces every sweep interval.
+func (c *Controller) RecordActivityBatch(hbs []ActivityHeartbeat) int {
+	if len(hbs) == 0 {
+		return 0
+	}
+	now := c.clock().UTC()
+	c.syncFromPersister(true)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	recorded := 0
+	for _, hb := range hbs {
+		if _, err := c.recordActivityLocked(hb, now); err == nil {
+			recorded++
+		}
+	}
+	if recorded > 0 {
+		c.persistLocked()
+	}
+	return recorded
+}
+
+func (c *Controller) recordActivityLocked(hb ActivityHeartbeat, now time.Time) (WorkspaceState, error) {
 	wsName := strings.TrimSpace(hb.Workspace)
 	ns := strings.TrimSpace(hb.Namespace)
 	if wsName == "" || ns == "" {
 		return WorkspaceState{}, fmt.Errorf("workspace and namespace are required")
 	}
 
-	now := c.clock().UTC()
 	actor := strings.TrimSpace(hb.Actor)
 	if actor == "" {
 		actor = strings.TrimSpace(hb.Owner)
 	}
 
-	// Determine effective activity timestamp:
-	// - Active open connections (e.g., active SSH/port-forward session) always mean live activity now.
-	// - When last_activity is omitted, treat the heartbeat arrival time as live activity now.
-	// - When che-agent pushes periodic snapshots with an explicit last_activity and 0 active connections,
-	//   respect last_activity (clamped to <= now) so idle workspaces naturally expire!
 	activityTime := now
 	if hb.ActiveConnections <= 0 && !hb.LastActivity.IsZero() {
 		la := hb.LastActivity.UTC()
@@ -412,12 +448,7 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 		}
 	}
 
-	c.syncFromPersister(true)
-
 	key := workspaceKey(ns, wsName)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	idleTTL := c.defaultIdleTTL
 	if hb.IdleTTLSeconds > 0 {
@@ -446,7 +477,6 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 			ActivityBumps:     1,
 		}
 		c.workspaces[key] = ws
-		c.persistLocked()
 		return *ws, nil
 	}
 
@@ -502,7 +532,6 @@ func (c *Controller) RecordActivity(hb ActivityHeartbeat) (WorkspaceState, error
 	ws.ActiveConnections = hb.ActiveConnections
 	ws.IdleDeadline = ws.LastActivityAt.Add(ws.IdleTTL)
 	ws.HeartbeatCount++
-	c.persistLocked()
 
 	return *ws, nil
 }

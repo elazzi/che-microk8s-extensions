@@ -1611,10 +1611,13 @@ async function refreshAll() {
     if (prev && wsIndex.has(prev)) shareSel.value = prev;
   }
 
-  document.getElementById('shares-table').innerHTML = (Array.isArray(shares) ? shares : []).map(s => `
+  document.getElementById('shares-table').innerHTML = (Array.isArray(shares) ? shares : []).map(s => {
+    const canRevoke = isAdmin || (s.owner_upn && currentUser.email && s.owner_upn.toLowerCase() === currentUser.email.toLowerCase());
+    return `
     <tr><td><code>${esc(s.id)}</code></td><td>${esc(s.workspace)}</td><td><code>${esc(s.target_ip)}:${esc(s.target_port)}</code></td>
     <td><span class="pill pill-blue">${esc(s.visibility)}</span></td><td><code>${esc((s.allowed_entra_groups || []).join(', ') || '—')}</code></td>
-    <td><a href="/share/${encodeURIComponent(s.id)}/" target="_blank" rel="noopener"><code>/share/${esc(s.id)}/</code></a></td><td class="right"><button class="btn btn-sm btn-danger" onclick="deleteShare(${jsArg(s.id)})">Revoke</button></td></tr>`).join('') ||
+    <td><a href="/share/${encodeURIComponent(s.id)}/" target="_blank" rel="noopener"><code>/share/${esc(s.id)}/</code></a></td><td class="right">${canRevoke ? `<button class="btn btn-sm btn-danger" onclick="deleteShare(${jsArg(s.id)})">Revoke</button>` : '<span class="sub">shared</span>'}</td></tr>`;
+  }).join('') ||
     emptyRow(7, 'No active port shares', 'Use Share Port to expose a workspace port behind Entra ID ACLs.');
 
   document.getElementById('templates-table').innerHTML = templates.map(t => `
