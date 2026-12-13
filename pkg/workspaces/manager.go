@@ -34,7 +34,8 @@ import (
 )
 
 var (
-	validNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`)
+	validNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,50}[a-z0-9]$`)
+	userSlugRe  = regexp.MustCompile(`[^a-z0-9]+`)
 
 	// ErrNotFound indicates the requested workspace does not exist.
 	ErrNotFound = errors.New("workspace not found")
@@ -707,14 +708,70 @@ func (m *Manager) canManageTeamWorkspace(actor, ownerUPN string, isAdmin bool) b
 // Create validates Entra group template ACL + quota, claims an optional Dell PowerStore
 // VolumeSnapshot thin-clone prebuild, provisions the per-user K8s Namespace/RoleBinding/ResourceQuota/PVC/Pod
 // with a unique UID, safely seeds 50M-LOC Git/VSCode watcher settings, and registers sshrelay.
-func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Workspace, error) {
-	name := strings.ToLower(strings.TrimSpace(req.Name))
-	if !validNameRe.MatchString(name) {
-		return nil, fmt.Errorf("invalid workspace name %q (lowercase alphanumeric and hyphens, 3-40 chars)", req.Name)
-	}
+// CanonicalWorkspaceName enforces the mandatory "<username>-<uid>-<customtext>"
+// naming convention server-side from the authenticated actor UPN so users cannot
+// spoof another user's prefix or collide with another user's workspace name.
+func CanonicalWorkspaceName(actor, rawCustom string) (string, int64, error) {
 	actor = strings.TrimSpace(actor)
 	if actor == "" {
 		actor = "ubuntu@corp.internal"
+	}
+	localPart := actor
+	if at := strings.IndexByte(localPart, '@'); at > 0 {
+		localPart = localPart[:at]
+	}
+	userSlug := strings.Trim(userSlugRe.ReplaceAllString(strings.ToLower(localPart), "-"), "-")
+	if userSlug == "" {
+		userSlug = "user"
+	}
+	if len(userSlug) > 16 {
+		userSlug = strings.TrimRight(userSlug[:16], "-")
+	}
+
+	custom := strings.ToLower(strings.TrimSpace(rawCustom))
+	if !validNameRe.MatchString(custom) {
+		return "", 0, fmt.Errorf("invalid workspace name %q (lowercase alphanumeric and hyphens, 3-52 chars)", rawCustom)
+	}
+	// If the caller already included their own "<userSlug>-<6digits>-" prefix, strip it
+	// so we never double-prefix while still rejecting any other user's prefix spoofing.
+	ownPrefix := userSlug + "-"
+	if strings.HasPrefix(custom, ownPrefix) {
+		rest := custom[len(ownPrefix):]
+		if idx := strings.IndexByte(rest, '-'); idx == 6 {
+			if parsedUID, err := strconv.ParseInt(rest[:6], 10, 64); err == nil && parsedUID >= 100000 && parsedUID <= 599999 && len(rest[7:]) >= 1 {
+				custom = rest[7:]
+			}
+		}
+	}
+	custom = strings.Trim(userSlugRe.ReplaceAllString(custom, "-"), "-")
+	if custom == "" {
+		return "", 0, fmt.Errorf("invalid workspace custom text %q", rawCustom)
+	}
+
+	uid := WorkspaceUID(actor, custom)
+	prefix := fmt.Sprintf("%s-%d-", userSlug, uid)
+	maxCustom := 48 - len(prefix)
+	if maxCustom < 3 {
+		maxCustom = 3
+	}
+	if len(custom) > maxCustom {
+		custom = strings.TrimRight(custom[:maxCustom], "-")
+	}
+	canonical := prefix + custom
+	if !validNameRe.MatchString(canonical) {
+		return "", 0, fmt.Errorf("invalid canonical workspace name %q", canonical)
+	}
+	return canonical, uid, nil
+}
+
+func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Workspace, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = "ubuntu@corp.internal"
+	}
+	name, uid, err := CanonicalWorkspaceName(actor, req.Name)
+	if err != nil {
+		return nil, err
 	}
 
 	m.syncFromPersister(true)
@@ -798,7 +855,6 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 
 	userNS := UserNamespaceForUPN(actor)
 	pvcName := "ws-" + name + "-pvc"
-	uid := WorkspaceUID(actor, name)
 	inPod := strings.EqualFold(m.cfg.AgentExecutionMode, "in-pod")
 
 	workDir := "/projects"

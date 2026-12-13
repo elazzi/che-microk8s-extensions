@@ -54,18 +54,18 @@ func TestWorkspaces_CreateEnforcesEntraACLQuotaAndLifecycle(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(ws.WorkDir, "hello.py")); err != nil {
 		t.Fatalf("expected starter hello.py in %s: %v", ws.WorkDir, err)
 	}
-	if _, ok := relay.Lookup("ws-python"); !ok {
-		t.Fatal("expected ws-python registered in sshrelay")
+	if _, ok := relay.Lookup(ws.Name); !ok {
+		t.Fatalf("expected %s registered in sshrelay", ws.Name)
 	}
 
 	// 3. Second workspace hits max_workspaces=1 quota -> rejected; after Delete -> released!
 	if _, err := mgr.Create(CreateRequest{Name: "ws-second", TemplateName: "python-ds"}, "alice@corp.internal", []string{"local-devs"}); err == nil || !strings.Contains(err.Error(), "quota") {
 		t.Fatalf("expected quota rejection, got %v", err)
 	}
-	if _, err := mgr.Stop("WS-PYTHON", "alice@corp.internal"); err != nil {
+	if _, err := mgr.Stop(strings.ToUpper(ws.Name), "alice@corp.internal"); err != nil {
 		t.Fatalf("case-insensitive stop failed: %v", err)
 	}
-	if err := mgr.Delete("WS-PYTHON", "alice@corp.internal"); err != nil {
+	if err := mgr.Delete(strings.ToUpper(ws.Name), "alice@corp.internal"); err != nil {
 		t.Fatalf("case-insensitive delete failed: %v", err)
 	}
 }
@@ -125,7 +125,7 @@ func TestWorkspaces_K8sNamespaceResourceQuotaDedicatedPVCAndStoppedStorage(t *te
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if ws.Namespace != aliceNS || ws.PVCName != "ws-ws-ml-pvc" || ws.VolumeBackend != "k8s-pvc" {
+	if ws.Namespace != aliceNS || ws.PVCName != "ws-"+ws.Name+"-pvc" || ws.VolumeBackend != "k8s-pvc" {
 		t.Fatalf("unexpected K8s workspace metadata: %+v", ws)
 	}
 	if !sawRoleBinding {
@@ -148,7 +148,7 @@ func TestWorkspaces_K8sNamespaceResourceQuotaDedicatedPVCAndStoppedStorage(t *te
 	}
 
 	// Stop workspace: deletes Pod ONLY (keeps dedicated PVC) AND keeps 50 GiB counted in Quotas!
-	if _, err := mgr.Stop("ws-ml", "alice@corp.internal"); err != nil {
+	if _, err := mgr.Stop(ws.Name, "alice@corp.internal"); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	usageStopped := qMgr.Usage("alice@corp.internal", []string{"local-devs"})
@@ -157,7 +157,7 @@ func TestWorkspaces_K8sNamespaceResourceQuotaDedicatedPVCAndStoppedStorage(t *te
 	}
 
 	// Delete workspace: deletes Pod + PVC AND frees 50 GiB storage!
-	if err := mgr.Delete("ws-ml", "alice@corp.internal"); err != nil {
+	if err := mgr.Delete(ws.Name, "alice@corp.internal"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	usageDeleted := qMgr.Usage("alice@corp.internal", []string{"local-devs"})
@@ -167,7 +167,7 @@ func TestWorkspaces_K8sNamespaceResourceQuotaDedicatedPVCAndStoppedStorage(t *te
 	mu.Lock()
 	joined := strings.Join(calls, " | ")
 	mu.Unlock()
-	if !strings.Contains(joined, "DELETE /api/v1/namespaces/"+aliceNS+"/persistentvolumeclaims/ws-ws-ml-pvc") {
+	if !strings.Contains(joined, "DELETE /api/v1/namespaces/"+aliceNS+"/persistentvolumeclaims/ws-"+ws.Name+"-pvc") {
 		t.Fatalf("expected dedicated PVC DELETE call, got: %s", joined)
 	}
 }
@@ -218,25 +218,25 @@ func TestWorkspaces_IDORAuthorizationCollisionAndReservedNamespaces(t *testing.T
 	// 4. Verify Horizontal IDOR protection across direct methods and HTTPHandler()
 	root := t.TempDir()
 	mgr := NewManager(Config{WorkspacesRoot: root})
-	_, err := mgr.Create(CreateRequest{Name: "alice-secret-ws"}, "alice@corp.internal", nil)
+	aliceWS, err := mgr.Create(CreateRequest{Name: "alice-secret-ws"}, "alice@corp.internal", nil)
 	if err != nil {
 		t.Fatalf("create alice ws: %v", err)
 	}
-	_, err = mgr.Create(CreateRequest{Name: "bob-ws"}, "bob@corp.internal", nil)
+	bobWS, err := mgr.Create(CreateRequest{Name: "bob-ws"}, "bob@corp.internal", nil)
 	if err != nil {
 		t.Fatalf("create bob ws: %v", err)
 	}
 
-	if _, err := mgr.Stop("alice-secret-ws", "bob@corp.internal"); !errors.Is(err, ErrForbidden) {
+	if _, err := mgr.Stop(aliceWS.Name, "bob@corp.internal"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden when Bob stops Alice's workspace, got %v", err)
 	}
-	if err := mgr.Delete("alice-secret-ws", "bob@corp.internal"); !errors.Is(err, ErrForbidden) {
+	if err := mgr.Delete(aliceWS.Name, "bob@corp.internal"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden when Bob deletes Alice's workspace, got %v", err)
 	}
 
 	h := mgr.HTTPHandler()
 
-	// Bob GET /v1/ws -> sees ONLY bob-ws, NOT alice-secret-ws!
+	// Bob GET /v1/ws -> sees ONLY bobWS, NOT aliceWS!
 	listReq := httptest.NewRequest(http.MethodGet, "/v1/ws", nil)
 	listReq.Header.Set("X-Forwarded-Email", "bob@corp.internal")
 	listReq.Header.Set("X-Che-Role", "user")
@@ -244,12 +244,12 @@ func TestWorkspaces_IDORAuthorizationCollisionAndReservedNamespaces(t *testing.T
 	h.ServeHTTP(listRec, listReq)
 	var bobList []Workspace
 	_ = json.NewDecoder(listRec.Body).Decode(&bobList)
-	if len(bobList) != 1 || bobList[0].Name != "bob-ws" {
-		t.Fatalf("expected Bob to see only bob-ws, got %+v", bobList)
+	if len(bobList) != 1 || bobList[0].Name != bobWS.Name {
+		t.Fatalf("expected Bob to see only %s, got %+v", bobWS.Name, bobList)
 	}
 
-	// Bob GET /v1/ws/alice-secret-ws -> 403 Forbidden
-	getReq := httptest.NewRequest(http.MethodGet, "/v1/ws/alice-secret-ws", nil)
+	// Bob GET /v1/ws/<aliceWS> -> 403 Forbidden
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/ws/"+aliceWS.Name, nil)
 	getReq.Header.Set("X-Forwarded-Email", "bob@corp.internal")
 	getReq.Header.Set("X-Che-Role", "user")
 	getRec := httptest.NewRecorder()
@@ -258,8 +258,8 @@ func TestWorkspaces_IDORAuthorizationCollisionAndReservedNamespaces(t *testing.T
 		t.Fatalf("expected 403 Forbidden on cross-user GET, got %d", getRec.Code)
 	}
 
-	// Bob DELETE /v1/ws/alice-secret-ws -> 403 Forbidden
-	delReq := httptest.NewRequest(http.MethodDelete, "/v1/ws/alice-secret-ws", nil)
+	// Bob DELETE /v1/ws/<aliceWS> -> 403 Forbidden
+	delReq := httptest.NewRequest(http.MethodDelete, "/v1/ws/"+aliceWS.Name, nil)
 	delReq.Header.Set("X-Forwarded-Email", "bob@corp.internal")
 	delReq.Header.Set("X-Che-Role", "user")
 	delRec := httptest.NewRecorder()
@@ -268,8 +268,8 @@ func TestWorkspaces_IDORAuthorizationCollisionAndReservedNamespaces(t *testing.T
 		t.Fatalf("expected 403 Forbidden on cross-user DELETE, got %d", delRec.Code)
 	}
 
-	// Bob POST /v1/ws/batch delete alice-secret-ws -> 403 Forbidden
-	batchReq := httptest.NewRequest(http.MethodPost, "/v1/ws/batch", bytes.NewBufferString(`{"action":"delete","names":["alice-secret-ws"]}`))
+	// Bob POST /v1/ws/batch delete <aliceWS> -> 403 Forbidden
+	batchReq := httptest.NewRequest(http.MethodPost, "/v1/ws/batch", bytes.NewBufferString(`{"action":"delete","names":["`+aliceWS.Name+`"]}`))
 	batchReq.Header.Set("X-Forwarded-Email", "bob@corp.internal")
 	batchReq.Header.Set("X-Che-Role", "user")
 	batchRec := httptest.NewRecorder()
@@ -279,7 +279,7 @@ func TestWorkspaces_IDORAuthorizationCollisionAndReservedNamespaces(t *testing.T
 	}
 
 	// Platform Admin (X-Che-Role: admin) CAN stop & delete Alice's workspace
-	adminStop := httptest.NewRequest(http.MethodPost, "/v1/ws/ALICE-SECRET-WS/stop", nil)
+	adminStop := httptest.NewRequest(http.MethodPost, "/v1/ws/"+strings.ToUpper(aliceWS.Name)+"/stop", nil)
 	adminStop.Header.Set("X-Forwarded-Email", "admin@corp.internal")
 	adminStop.Header.Set("X-Che-Role", "admin")
 	adminStopRec := httptest.NewRecorder()
@@ -405,7 +405,7 @@ func TestWorkspaces_50MLOC_UniqueUIDs_InPodRouting_ThinClonePrebuild_AndPaginati
 	if err != nil {
 		t.Fatalf("Create in-pod thin-cloned workspace: %v", err)
 	}
-	if !sawVSC || !sawVS || pvcDataSource["name"] != "snap-ws-core" {
+	if !sawVSC || !sawVS || pvcDataSource["name"] != "snap-"+ws.Name {
 		t.Fatalf("expected cross-namespace PowerStore thin-clone VSC+VS+PVC dataSource, got vsc=%v vs=%v ds=%+v", sawVSC, sawVS, pvcDataSource)
 	}
 	if podLimits["cpu"] != "16" || podLimits["memory"] != "48Gi" {
@@ -414,7 +414,7 @@ func TestWorkspaces_50MLOC_UniqueUIDs_InPodRouting_ThinClonePrebuild_AndPaginati
 	if int64(podUID) != ws.UID || ws.PodIP != "10.220.42.88" || ws.IDEPort != 3100 {
 		t.Fatalf("unexpected in-pod UID/PodIP/IDEPort: podUID=%v ws=%+v", podUID, ws)
 	}
-	ep, ok := relay.Lookup("ws-core")
+	ep, ok := relay.Lookup(ws.Name)
 	if !ok || ep.Host != "10.220.42.88" || ep.Port != 2222 {
 		t.Fatalf("expected sshrelay pointing to in-pod 10.220.42.88:2222, got %+v (ok=%v)", ep, ok)
 	}
@@ -429,7 +429,7 @@ func TestWorkspaces_50MLOC_UniqueUIDs_InPodRouting_ThinClonePrebuild_AndPaginati
 		t.Fatalf("unexpected page2=%+v cur2=%q", page2, cur2)
 	}
 
-	if err := mgr.Delete("ws-core", "bob@corp.internal"); err != nil {
+	if err := mgr.Delete(ws.Name, "bob@corp.internal"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	avail := pool.Available()

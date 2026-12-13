@@ -899,7 +899,11 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cws-title">
     <div class="m-head"><h2 id="cws-title">Create Workspace</h2><button class="btn btn-icon btn-ghost" onclick="closeCreateWS()" aria-label="Close"><span class="ic" data-ic="x"></span></button></div>
     <div class="m-body">
-      <div><label for="cws-name">Workspace name</label><input id="cws-name" placeholder="ws-python-ml" value="ws-python-ml"/></div>
+      <div>
+        <label for="cws-name">Workspace custom name</label>
+        <input id="cws-name" placeholder="java-api" value="java-api" oninput="updateCreateWSNamePreview()"/>
+        <div id="cws-name-preview" class="sub" style="margin-top:4px">Server-enforced name: <code>&lt;user&gt;-&lt;uid&gt;-java-api</code></div>
+      </div>
       <div><label for="cws-tpl">Template (Entra ID group-authorized)</label><select id="cws-tpl" onchange="syncPresetsForTemplate()"></select></div>
       <div><label for="cws-preset">Curated preset</label><select id="cws-preset"></select></div>
     </div>
@@ -2910,7 +2914,15 @@ async function submitShare() {
   }
 }
 
-function openCreateWS() { document.getElementById('create-ws-modal').classList.add('open'); setMsg('cws-msg', ''); }
+function updateCreateWSNamePreview() {
+  const prev = document.getElementById('cws-name-preview');
+  if (!prev) return;
+  const rawEmail = (currentUser && currentUser.email) ? currentUser.email : 'user';
+  const userSlug = rawEmail.split('@')[0].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 16) || 'user';
+  const custom = (document.getElementById('cws-name')?.value || 'custom').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'custom';
+  prev.innerHTML = `Server-enforced name: <code>${esc(userSlug)}-&lt;uid&gt;-${esc(custom)}</code> (cannot be spoofed)`;
+}
+function openCreateWS() { document.getElementById('create-ws-modal').classList.add('open'); setMsg('cws-msg', ''); updateCreateWSNamePreview(); }
 function closeCreateWS() { document.getElementById('create-ws-modal').classList.remove('open'); }
 async function submitCreateWS() {
   const body = {

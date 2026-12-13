@@ -496,10 +496,10 @@ func TestWorkspaceLifecycle_DeleteRemovesGhostHeartbeatAndRecordsInsights(t *tes
 	eventually(t, 2*time.Second, "sibling replica sees insights", func() bool { return b.insightStore.Summarize().TotalSamples >= 1 })
 
 	// Heartbeat arrives on replica B; the workspace is visible on A (shared lifecycle_state).
-	mustStatus(t, call(t, b, http.MethodPost, "/v1/activity", lifecycle.ActivityHeartbeat{Workspace: "ghost-ws", Namespace: created.Namespace, Actor: "alice@corp.internal"}), http.StatusOK)
+	mustStatus(t, call(t, b, http.MethodPost, "/v1/activity", lifecycle.ActivityHeartbeat{Workspace: created.Name, Namespace: created.Namespace, Actor: "alice@corp.internal"}), http.StatusOK)
 	eventually(t, 2*time.Second, "heartbeat visible cluster-wide", func() bool {
 		for _, w := range a.ctrl.Workspaces() {
-			if w.Workspace == "ghost-ws" {
+			if w.Workspace == created.Name {
 				return true
 			}
 		}
@@ -507,21 +507,21 @@ func TestWorkspaceLifecycle_DeleteRemovesGhostHeartbeatAndRecordsInsights(t *tes
 	})
 
 	// A stop/start cycle also works (workspaces.Start path) and records another sample.
-	mustStatus(t, call(t, a, http.MethodPost, "/v1/ws/ghost-ws/stop", nil, asUser("alice@corp.internal")), http.StatusOK)
-	mustStatus(t, call(t, b, http.MethodPost, "/v1/ws/ghost-ws/start", nil, asUser("alice@corp.internal", "local-devs")), http.StatusOK)
+	mustStatus(t, call(t, a, http.MethodPost, "/v1/ws/"+created.Name+"/stop", nil, asUser("alice@corp.internal")), http.StatusOK)
+	mustStatus(t, call(t, b, http.MethodPost, "/v1/ws/"+created.Name+"/start", nil, asUser("alice@corp.internal", "local-devs")), http.StatusOK)
 
-	mustStatus(t, call(t, b, http.MethodDelete, "/v1/ws/ghost-ws", nil, asUser("alice@corp.internal")), http.StatusOK)
+	mustStatus(t, call(t, b, http.MethodDelete, "/v1/ws/"+created.Name, nil, asUser("alice@corp.internal")), http.StatusOK)
 	for _, app := range []*lifecycleApp{a, b} {
 		eventually(t, 2*time.Second, "no ghost EXTERNAL heartbeat row remains", func() bool {
 			for _, w := range app.ctrl.Workspaces() {
-				if w.Workspace == "ghost-ws" {
+				if w.Workspace == created.Name {
 					return false
 				}
 			}
 			return true
 		})
 		eventually(t, 2*time.Second, "workspace record gone on every replica", func() bool {
-			_, ok := app.wsMgr.Get("ghost-ws")
+			_, ok := app.wsMgr.Get(created.Name)
 			return !ok
 		})
 	}

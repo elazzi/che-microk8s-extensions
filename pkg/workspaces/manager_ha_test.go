@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -291,21 +292,21 @@ func TestWorkspaces_HAStartStopBatchDynamicStorageQuotaSyncAndActivity(t *testin
 		Relay:              relayB,
 		Persister:          persister,
 	})
-	if _, ok := mgrB.Get("ws-dyn-ha"); !ok {
-		t.Fatalf("expected replica B to hydrate ws-dyn-ha from persister")
+	if _, ok := mgrB.Get(ws.Name); !ok {
+		t.Fatalf("expected replica B to hydrate %s from persister", ws.Name)
 	}
 
 	// Stop on Replica A -> Start on Replica A (unauthorized user denied, Team Leader permitted!)
-	if _, err := mgrA.Stop("ws-dyn-ha", "alice@corp.internal"); err != nil {
+	if _, err := mgrA.Stop(ws.Name, "alice@corp.internal"); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if _, err := mgrA.Start("ws-dyn-ha", "intruder@corp.internal", nil); err == nil {
+	if _, err := mgrA.Start(ws.Name, "intruder@corp.internal", nil); err == nil {
 		t.Fatalf("expected ErrForbidden when intruder starts Alice's workspace")
 	}
 	if _, err := mgrA.Start("no-such-ws", "alice@corp.internal", nil); err == nil {
 		t.Fatalf("expected ErrNotFound starting missing workspace")
 	}
-	restarted, err := mgrA.Start("ws-dyn-ha", "lead@corp.internal", nil)
+	restarted, err := mgrA.Start(ws.Name, "lead@corp.internal", nil)
 	if err != nil || restarted.Status != "running" || restarted.PodIP != "10.220.11.44" {
 		t.Fatalf("Team Leader Start failed: ws=%+v err=%v", restarted, err)
 	}
@@ -320,7 +321,7 @@ func TestWorkspaces_HAStartStopBatchDynamicStorageQuotaSyncAndActivity(t *testin
 	}
 
 	// HTTPHandler full matrix: pagination, POST /v1/ws, /v1/ws/<name>/stop, /v1/ws/<name>/start, /v1/ws/batch (stop, start, unsupported, delete)
-	_, _ = mgrA.Create(CreateRequest{Name: "ws-dyn-ha-2", CPU: 2, MemoryGiB: 4, StorageGiB: 20}, "alice@corp.internal", nil)
+	ws2, _ := mgrA.Create(CreateRequest{Name: "ws-dyn-ha-2", CPU: 2, MemoryGiB: 4, StorageGiB: 20}, "alice@corp.internal", nil)
 	h := mgrA.HTTPHandler()
 	doHTTP := func(method, path, body, email, role string) *httptest.ResponseRecorder {
 		var r *http.Request
@@ -350,16 +351,19 @@ func TestWorkspaces_HAStartStopBatchDynamicStorageQuotaSyncAndActivity(t *testin
 	if rec := doHTTP(http.MethodPost, "/v1/ws", "{bad", "alice@corp.internal", "user"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on bad JSON POST /v1/ws, got %d", rec.Code)
 	}
-	if rec := doHTTP(http.MethodPost, "/v1/ws", `{"name":"ws-http-3","cpu":2,"memory_gib":4,"storage_gib":20}`, "alice@corp.internal", "user"); rec.Code != http.StatusCreated {
-		t.Fatalf("expected 201 on POST /v1/ws, got %d: %s", rec.Code, rec.Body.String())
+	recCreate3 := doHTTP(http.MethodPost, "/v1/ws", `{"name":"ws-http-3","cpu":2,"memory_gib":4,"storage_gib":20}`, "alice@corp.internal", "user")
+	if recCreate3.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on POST /v1/ws, got %d: %s", recCreate3.Code, recCreate3.Body.String())
 	}
-	if rec := doHTTP(http.MethodPost, "/v1/ws/ws-http-3/stop", "", "alice@corp.internal", "user"); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on POST /v1/ws/ws-http-3/stop, got %d", rec.Code)
+	var ws3 Workspace
+	_ = json.Unmarshal(recCreate3.Body.Bytes(), &ws3)
+	if rec := doHTTP(http.MethodPost, "/v1/ws/"+ws3.Name+"/stop", "", "alice@corp.internal", "user"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /v1/ws/%s/stop, got %d", ws3.Name, rec.Code)
 	}
-	if rec := doHTTP(http.MethodPost, "/v1/ws/ws-http-3/start", "", "alice@corp.internal", "user"); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on POST /v1/ws/ws-http-3/start, got %d: %s", rec.Code, rec.Body.String())
+	if rec := doHTTP(http.MethodPost, "/v1/ws/"+ws3.Name+"/start", "", "alice@corp.internal", "user"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /v1/ws/%s/start, got %d: %s", ws3.Name, rec.Code, rec.Body.String())
 	}
-	if rec := doHTTP(http.MethodPatch, "/v1/ws/ws-http-3/unknown", "", "alice@corp.internal", "user"); rec.Code != http.StatusNotFound {
+	if rec := doHTTP(http.MethodPatch, "/v1/ws/"+ws3.Name+"/unknown", "", "alice@corp.internal", "user"); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on unknown sub-action, got %d", rec.Code)
 	}
 
@@ -367,22 +371,22 @@ func TestWorkspaces_HAStartStopBatchDynamicStorageQuotaSyncAndActivity(t *testin
 	if rec := doHTTP(http.MethodGet, "/v1/ws/batch", "", "alice@corp.internal", "user"); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 on GET /v1/ws/batch, got %d", rec.Code)
 	}
-	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", `{"action":"stop","names":["ws-http-3"]}`, "", "user"); rec.Code != http.StatusForbidden {
+	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", fmt.Sprintf(`{"action":"stop","names":[%q]}`, ws3.Name), "", "user"); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on anonymous non-admin batch call, got %d", rec.Code)
 	}
-	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", `{"action":"stop","names":["ws-http-3","ws-dyn-ha-2"]}`, "alice@corp.internal", "user"); rec.Code != http.StatusOK {
+	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", fmt.Sprintf(`{"action":"stop","names":[%q,%q]}`, ws3.Name, ws2.Name), "alice@corp.internal", "user"); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on batch stop, got %d", rec.Code)
 	}
-	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", `{"action":"start","names":["ws-http-3","ws-dyn-ha-2"]}`, "alice@corp.internal", "user"); rec.Code != http.StatusOK {
+	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", fmt.Sprintf(`{"action":"start","names":[%q,%q]}`, ws3.Name, ws2.Name), "alice@corp.internal", "user"); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on batch start, got %d", rec.Code)
 	}
-	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", `{"action":"bogus","names":["ws-http-3"]}`, "alice@corp.internal", "user"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "unsupported batch action") {
+	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", fmt.Sprintf(`{"action":"bogus","names":[%q]}`, ws3.Name), "alice@corp.internal", "user"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "unsupported batch action") {
 		t.Fatalf("expected unsupported batch action result, got %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", `{"action":"delete","names":["ws-http-3","ws-dyn-ha-2"]}`, "alice@corp.internal", "user"); rec.Code != http.StatusOK {
+	if rec := doHTTP(http.MethodPost, "/v1/ws/batch", fmt.Sprintf(`{"action":"delete","names":[%q,%q]}`, ws3.Name, ws2.Name), "alice@corp.internal", "user"); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on batch delete, got %d", rec.Code)
 	}
-	if rec := doHTTP(http.MethodDelete, "/v1/ws/ws-dyn-ha", "", "alice@corp.internal", "user"); rec.Code != http.StatusOK {
+	if rec := doHTTP(http.MethodDelete, "/v1/ws/"+ws.Name, "", "alice@corp.internal", "user"); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on single DELETE, got %d", rec.Code)
 	}
 	if changeEvents.Load() == 0 {
@@ -428,10 +432,10 @@ func TestWorkspaces_LocalProcessSpawnEnsureAgentAndK8sTLSCA(t *testing.T) {
 	}
 
 	// Stop kills the spawned process; Start respawns via ensureAgentLocked!
-	if _, err := mgr.Stop("ws-local-proc", "local@corp.internal"); err != nil {
+	if _, err := mgr.Stop(ws.Name, "local@corp.internal"); err != nil {
 		t.Fatalf("Stop local-process ws: %v", err)
 	}
-	if _, err := mgr.Start("ws-local-proc", "local@corp.internal", nil); err != nil {
+	if _, err := mgr.Start(ws.Name, "local@corp.internal", nil); err != nil {
 		t.Fatalf("Start local-process ws: %v", err)
 	}
 
@@ -445,7 +449,7 @@ func TestWorkspaces_LocalProcessSpawnEnsureAgentAndK8sTLSCA(t *testing.T) {
 		mgr.mu.Unlock()
 	}
 
-	if err := mgr.Delete("ws-local-proc", "local@corp.internal"); err != nil {
+	if err := mgr.Delete(ws.Name, "local@corp.internal"); err != nil {
 		t.Fatalf("Delete local-process ws: %v", err)
 	}
 

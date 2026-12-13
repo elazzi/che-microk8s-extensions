@@ -52,13 +52,15 @@ func TestMCPTools_AllTenToolsAdminAndOwnerScoped(t *testing.T) {
 	app := newTestApp(t, newMemStore(t))
 	publishTemplate(t, app.templateReg, "pub-tpl")
 	publishTemplate(t, app.templateReg, "grp-tpl", "team-a")
-	mustStatus(t, createWorkspace(t, app, "alice-ws", "pub-tpl", "alice@corp.internal"), http.StatusCreated)
+	aliceRec := createWorkspace(t, app, "alice-ws", "pub-tpl", "alice@corp.internal")
+	mustStatus(t, aliceRec, http.StatusCreated)
+	aliceWS := decode[workspaces.Workspace](t, aliceRec)
 	mustStatus(t, createWorkspace(t, app, "bob-ws", "pub-tpl", "bob@corp.internal"), http.StatusCreated)
 	// A heartbeat-only (unmanaged) workspace actor-owned by alice.
 	if _, err := app.ctrl.RecordActivity(lifecycle.ActivityHeartbeat{Workspace: "alice-hb", Namespace: "ns", Actor: "alice@corp.internal"}); err != nil {
 		t.Fatal(err)
 	}
-	share := portshare.ShareGrant{ID: "alice-share", Workspace: "alice-ws", Namespace: "ns", OwnerUPN: "alice@corp.internal", TargetIP: "127.0.0.1", TargetPort: 13100, Visibility: "owner"}
+	share := portshare.ShareGrant{ID: "alice-share", Workspace: aliceWS.Name, Namespace: "ns", OwnerUPN: "alice@corp.internal", TargetIP: "127.0.0.1", TargetPort: 13100, Visibility: "owner"}
 	mustStatus(t, call(t, app, http.MethodPost, "/v1/shares", share, asUser("alice@corp.internal")), http.StatusCreated)
 
 	tools, raw := mcpCall(t, app, "tools/list", nil, asAdmin())
@@ -138,13 +140,13 @@ func TestMCPTools_AllTenToolsAdminAndOwnerScoped(t *testing.T) {
 	if text, _ := callTool("che_list_shares", nil, asUser("")); strings.Contains(text, "alice-share") {
 		t.Fatalf("anonymous must not list shares: %s", text)
 	}
-	if text, isErr := callTool("che_build_logs", map[string]any{"workspace": "alice-ws"}, asUser("alice@corp.internal")); isErr {
+	if text, isErr := callTool("che_build_logs", map[string]any{"workspace": aliceWS.Name}, asUser("alice@corp.internal")); isErr {
 		t.Fatalf("owner must read own build logs: %s", text)
 	}
-	if text, isErr := callTool("che_build_logs", map[string]any{"workspace": "alice-ws"}, asUser("bob@corp.internal")); !isErr || !strings.Contains(text, "forbidden") {
+	if text, isErr := callTool("che_build_logs", map[string]any{"workspace": aliceWS.Name}, asUser("bob@corp.internal")); !isErr || !strings.Contains(text, "forbidden") {
 		t.Fatalf("non-owner must be forbidden from build logs: %s", text)
 	}
-	if text, isErr := callTool("che_build_logs", map[string]any{"workspace": "alice-ws"}, asUser("")); !isErr || !strings.Contains(text, "forbidden") {
+	if text, isErr := callTool("che_build_logs", map[string]any{"workspace": aliceWS.Name}, asUser("")); !isErr || !strings.Contains(text, "forbidden") {
 		t.Fatalf("anonymous must be forbidden from build logs: %s", text)
 	}
 	for _, adminOnly := range []string{"che_prebuild_status", "che_quota_status", "che_usage_insights", "che_scim_groups", "che_audit_recent"} {
@@ -219,7 +221,7 @@ func TestDormancy_TwoStageSweepMarksSnapshotsAndAutoDeletes(t *testing.T) {
 	rec := createWorkspace(t, app, "dormant-ws", "dorm-tpl", "alice@corp.internal")
 	mustStatus(t, rec, http.StatusCreated)
 	ws := decode[workspaces.Workspace](t, rec)
-	if _, err := app.ctrl.RecordActivity(lifecycle.ActivityHeartbeat{Workspace: "dormant-ws", Namespace: ws.Namespace, Actor: "alice@corp.internal"}); err != nil {
+	if _, err := app.ctrl.RecordActivity(lifecycle.ActivityHeartbeat{Workspace: ws.Name, Namespace: ws.Namespace, Actor: "alice@corp.internal"}); err != nil {
 		t.Fatal(err)
 	}
 	app.entStore.SetDeploymentSettings(app.entStore.GetDeploymentSettings())
@@ -228,7 +230,7 @@ func TestDormancy_TwoStageSweepMarksSnapshotsAndAutoDeletes(t *testing.T) {
 
 	hasAction := func(action string) bool {
 		for _, e := range app.auditLog.Recent(100, audit.Filter{Action: action}) {
-			if e.Workspace == "dormant-ws" {
+			if e.Workspace == ws.Name {
 				return true
 			}
 		}
@@ -238,7 +240,7 @@ func TestDormancy_TwoStageSweepMarksSnapshotsAndAutoDeletes(t *testing.T) {
 	if !hasAction("workspace.dormant") {
 		t.Fatal("expected workspace.dormant audit event after idle >= DormancyAfter")
 	}
-	if _, ok := app.wsMgr.Get("dormant-ws"); !ok {
+	if _, ok := app.wsMgr.Get(ws.Name); !ok {
 		t.Fatal("workspace must still exist during the grace period")
 	}
 	shift(2 * time.Hour)
@@ -246,11 +248,11 @@ func TestDormancy_TwoStageSweepMarksSnapshotsAndAutoDeletes(t *testing.T) {
 	if !hasAction("workspace.autodelete") || !hasAction("workspace.dormancy.snapshot") {
 		t.Fatal("expected snapshot + autodelete after grace period")
 	}
-	if _, ok := app.wsMgr.Get("dormant-ws"); ok {
+	if _, ok := app.wsMgr.Get(ws.Name); ok {
 		t.Fatal("dormant workspace must be deleted after grace period")
 	}
 	// Records for vanished heartbeats are garbage collected and nil reconciler is tolerated.
-	app.ctrl.RemoveWorkspace("dormant-ws")
+	app.ctrl.RemoveWorkspace(ws.Name)
 	app.dormancySweep(context.Background())
 	if len(app.dormRecords) != 0 {
 		t.Fatalf("dormancy records must be pruned: %d", len(app.dormRecords))

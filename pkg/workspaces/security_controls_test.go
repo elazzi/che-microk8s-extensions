@@ -106,18 +106,27 @@ func TestImageRegistryAllowlistAndStopByOwner(t *testing.T) {
 		t.Fatalf("expected disallowed image to be rejected")
 	}
 
-	// 2. Allowed image succeeds for Alice & Bob
-	if _, err := mgr.Create(CreateRequest{
+	// 2. Allowed image succeeds for Alice & Bob (server enforces <username>-<uid>-<custom>!)
+	aliceCreated, err := mgr.Create(CreateRequest{
 		Name:         "ws-alice-1",
 		TemplateName: "good-img-tpl",
-	}, "alice@corp.internal", nil); err != nil {
+	}, "alice@corp.internal", nil)
+	if err != nil {
 		t.Fatalf("Create ws-alice-1: %v", err)
 	}
-	if _, err := mgr.Create(CreateRequest{
-		Name:         "ws-bob-1",
+	if !strings.HasPrefix(aliceCreated.Name, "alice-") || !strings.HasSuffix(aliceCreated.Name, "-ws-alice-1") {
+		t.Fatalf("expected canonical <user>-<uid>-<custom> name, got %q", aliceCreated.Name)
+	}
+	bobCreated, err := mgr.Create(CreateRequest{
+		Name:         "admin-999999-spoof",
 		TemplateName: "good-img-tpl",
-	}, "bob@corp.internal", nil); err != nil {
-		t.Fatalf("Create ws-bob-1: %v", err)
+	}, "bob@corp.internal", nil)
+	if err != nil {
+		t.Fatalf("Create bob ws: %v", err)
+	}
+	// Verify Bob CANNOT spoof admin's prefix — server forces bob-<uid>-...
+	if !strings.HasPrefix(bobCreated.Name, "bob-") {
+		t.Fatalf("expected server to force bob-<uid>- prefix even on spoof attempt, got %q", bobCreated.Name)
 	}
 
 	// 3. HTTP POST /v1/ws/stop-by-owner: non-admin forbidden, admin stops only Alice's workspaces
@@ -142,12 +151,12 @@ func TestImageRegistryAllowlistAndStopByOwner(t *testing.T) {
 		t.Fatalf("expected 200 for admin stop-by-owner, got %d: %s", recAdmin.Code, recAdmin.Body.String())
 	}
 
-	aliceWS, _ := mgr.Get("ws-alice-1")
-	bobWS, _ := mgr.Get("ws-bob-1")
+	aliceWS, _ := mgr.Get(aliceCreated.Name)
+	bobWS, _ := mgr.Get(bobCreated.Name)
 	if !strings.EqualFold(aliceWS.Status, "stopped") {
-		t.Fatalf("expected ws-alice-1 stopped, got %s", aliceWS.Status)
+		t.Fatalf("expected %s stopped, got %s", aliceCreated.Name, aliceWS.Status)
 	}
 	if !strings.EqualFold(bobWS.Status, "running") {
-		t.Fatalf("expected ws-bob-1 still running, got %s", bobWS.Status)
+		t.Fatalf("expected %s still running, got %s", bobCreated.Name, bobWS.Status)
 	}
 }
