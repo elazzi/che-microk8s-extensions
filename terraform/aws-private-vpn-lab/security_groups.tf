@@ -117,8 +117,16 @@ resource "aws_security_group" "microk8s_private" {
     }
   }
 
+  ingress {
+    description = "Intra-cluster MicroK8s control plane, dqlite, kubelet, and Calico pod networking between private nodes"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    self        = true
+  }
+
   egress {
-    description = "Outbound package, container image, and Copilot Enterprise HTTPS egress via NAT Gateway"
+    description = "Outbound package, container image, EFS NFSv4.1, and Copilot Enterprise HTTPS egress"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
@@ -127,6 +135,40 @@ resource "aws_security_group" "microk8s_private" {
 
   tags = {
     Name = "${var.project_name}-microk8s-private-sg"
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# Encrypted AWS EFS security group: NFSv4.1 (TCP 2049) strictly from private MicroK8s nodes.
+resource "aws_security_group" "efs" {
+  count = var.enable_shared_efs ? 1 : 0
+
+  name_prefix            = "${var.project_name}-efs-"
+  description            = "Allow NFSv4.1 (TCP 2049) strictly from private MicroK8s cluster nodes"
+  vpc_id                 = aws_vpc.this.id
+  revoke_rules_on_delete = true
+
+  ingress {
+    description     = "NFSv4.1 from private MicroK8s cluster nodes"
+    from_port       = 2049
+    to_port         = 2049
+    protocol        = "tcp"
+    security_groups = [aws_security_group.microk8s_private.id]
+  }
+
+  egress {
+    description = "Allow EFS return traffic within VPC"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = [var.vpc_cidr]
+  }
+
+  tags = {
+    Name = "${var.project_name}-efs-sg"
   }
 
   lifecycle {

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: EPL-2.0
+#
+# Ubuntu 24.04 LTS Cloud-Init Bootstrap for Private MicroK8s Worker Node
+# Joins the multi-node cluster and mounts shared NFSv4 storage for cross-node workspace mobility.
+
+set -euo pipefail
+set +x
+umask 077
+
+mkdir -p /var/log
+touch /var/log/che-worker-cloud-init.log
+chmod 0600 /var/log/che-worker-cloud-init.log
+exec > >(tee -a /var/log/che-worker-cloud-init.log) 2>&1
+
+echo "[che-worker-bootstrap] Starting MicroK8s worker cloud-init at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get -y \
+  -o Dpkg::Options::="--force-confdef" \
+  -o Dpkg::Options::="--force-confold" \
+  upgrade
+apt-get install -y --no-install-recommends \
+  ca-certificates \
+  curl \
+  nfs-common \
+  snapd
+
+cat >/etc/sysctl.d/99-che-50mloc.conf <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+fs.inotify.max_user_watches = 4194304
+fs.inotify.max_user_instances = 16384
+fs.inotify.max_queued_events = 262144
+vm.max_map_count = 1048576
+EOF
+chmod 0644 /etc/sysctl.d/99-che-50mloc.conf
+sysctl --system
+
+systemctl enable --now snapd.socket
+snap wait system seed.loaded || true
+
+if ! snap list microk8s >/dev/null 2>&1; then
+  snap install microk8s --classic --channel="${microk8s_channel}"
+fi
+if id -u ubuntu >/dev/null 2>&1; then
+  usermod -aG microk8s ubuntu || true
+fi
+
+microk8s status --wait-ready --timeout 300
+
+# Mount shared storage (EFS or Node 1 private NFSv4 server)
+EFS_DNS="${efs_dns_name}"
+NFS_SERVER_IP="${nfs_server_ip}"
+mkdir -p /mnt/che-shared-nfs
+if [ -n "$${EFS_DNS}" ]; then
+  if ! grep -q "$${EFS_DNS}" /etc/fstab; then
+    echo "$${EFS_DNS}:/ /mnt/che-shared-nfs nfs4 nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport,_netdev 0 0" >> /etc/fstab
+  fi
+else
+  if ! grep -q "$${NFS_SERVER_IP}:/srv/che-shared-nfs" /etc/fstab; then
+    echo "$${NFS_SERVER_IP}:/srv/che-shared-nfs /mnt/che-shared-nfs nfs4 nfsvers=4.1,hard,timeo=600,retrans=2,_netdev 0 0" >> /etc/fstab
+  fi
+fi
+for _ in $(seq 1 60); do
+  if mountpoint -q /mnt/che-shared-nfs || mount /mnt/che-shared-nfs; then
+    break
+  fi
+  sleep 5
+done
+echo "[che-worker-bootstrap] MicroK8s worker & shared NFSv4 storage ready at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

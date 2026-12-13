@@ -35,6 +35,8 @@ apt-get install -y --no-install-recommends \
   curl \
   git \
   jq \
+  nfs-common \
+  nfs-kernel-server \
   openssh-client \
   openssl \
   python3 \
@@ -94,6 +96,189 @@ for _ in $(seq 1 60); do
   fi
   sleep 2
 done
+
+# Mount shared storage (AWS EFS when enabled, or dedicated encrypted gp3 EBS exported via private NFSv4)
+# and deploy dynamic StorageClass so workspace PVCs seamlessly follow pods across MicroK8s nodes.
+EFS_DNS="${efs_dns_name}"
+PRIVATE_SUBNET_CIDR="${private_subnet_cidr}"
+NODE1_IP="$(hostname -I | awk '{print $1}')"
+NFS_SERVER_HOST=""
+NFS_EXPORT_PATH=""
+WORKSPACE_STORAGE_CLASS="che-shared-nfs"
+
+if [ -n "$${EFS_DNS}" ]; then
+  WORKSPACE_STORAGE_CLASS="che-shared-efs"
+  NFS_SERVER_HOST="$${EFS_DNS}"
+  NFS_EXPORT_PATH="/pvs"
+  mkdir -p /mnt/che-shared-efs
+  if ! grep -q "$${EFS_DNS}" /etc/fstab; then
+    echo "$${EFS_DNS}:/ /mnt/che-shared-efs nfs4 nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport,_netdev 0 0" >> /etc/fstab
+  fi
+  for _ in $(seq 1 30); do
+    if mountpoint -q /mnt/che-shared-efs || mount /mnt/che-shared-efs; then
+      break
+    fi
+    sleep 3
+  done
+  mkdir -p /mnt/che-shared-efs/pvs
+  chmod 0777 /mnt/che-shared-efs/pvs
+else
+  WORKSPACE_STORAGE_CLASS="che-shared-nfs"
+  NFS_SERVER_HOST="$${NODE1_IP}"
+  NFS_EXPORT_PATH="/srv/che-shared-nfs/pvs"
+  mkdir -p /srv/che-shared-nfs
+  DATA_DEV=""
+  for _ in $(seq 1 30); do
+    for cand in /dev/nvme1n1 /dev/xvdf /dev/sdf; do
+      if [ -b "$${cand}" ]; then
+        DATA_DEV="$${cand}"
+        break
+      fi
+    done
+    [ -n "$${DATA_DEV}" ] && break
+    sleep 2
+  done
+  if [ -n "$${DATA_DEV}" ]; then
+    if ! blkid "$${DATA_DEV}" >/dev/null 2>&1; then
+      mkfs.ext4 -F -L che-shared-nfs "$${DATA_DEV}"
+    fi
+    DATA_UUID="$(blkid -s UUID -o value "$${DATA_DEV}")"
+    if ! grep -q "$${DATA_UUID}" /etc/fstab; then
+      echo "UUID=$${DATA_UUID} /srv/che-shared-nfs ext4 defaults,nofail 0 2" >> /etc/fstab
+    fi
+    mountpoint -q /srv/che-shared-nfs || mount /srv/che-shared-nfs
+  fi
+  mkdir -p /srv/che-shared-nfs/pvs
+  chmod 0777 /srv/che-shared-nfs /srv/che-shared-nfs/pvs
+  cat >/etc/exports <<EOF_EXP
+/srv/che-shared-nfs $${PRIVATE_SUBNET_CIDR}(rw,sync,no_subtree_check,no_root_squash)
+EOF_EXP
+  systemctl enable --now nfs-kernel-server
+  exportfs -ra
+  echo "[che-bootstrap] Private NFSv4 server exporting /srv/che-shared-nfs to $${PRIVATE_SUBNET_CIDR} on $${NODE1_IP}"
+fi
+
+microk8s kubectl apply -f - <<EOF_EFS
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nfs-client-provisioner
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nfs-client-provisioner-runner
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: run-nfs-client-provisioner
+subjects:
+  - kind: ServiceAccount
+    name: nfs-client-provisioner
+    namespace: kube-system
+roleRef:
+  kind: ClusterRole
+  name: nfs-client-provisioner-runner
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: leader-locking-nfs-client-provisioner
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: leader-locking-nfs-client-provisioner
+  namespace: kube-system
+subjects:
+  - kind: ServiceAccount
+    name: nfs-client-provisioner
+    namespace: kube-system
+roleRef:
+  kind: Role
+  name: leader-locking-nfs-client-provisioner
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nfs-client-provisioner
+  namespace: kube-system
+  labels:
+    app: nfs-client-provisioner
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: nfs-client-provisioner
+  template:
+    metadata:
+      labels:
+        app: nfs-client-provisioner
+    spec:
+      serviceAccountName: nfs-client-provisioner
+      containers:
+        - name: nfs-client-provisioner
+          image: registry.k8s.io/sig-storage/nfs-subdir-external-provisioner:v4.0.2
+          volumeMounts:
+            - name: nfs-client-root
+              mountPath: /persistentvolumes
+          env:
+            - name: PROVISIONER_NAME
+              value: che.eclipse.org/shared-nfs
+            - name: NFS_SERVER
+              value: "$${NFS_SERVER_HOST}"
+            - name: NFS_PATH
+              value: "$${NFS_EXPORT_PATH}"
+      volumes:
+        - name: nfs-client-root
+          nfs:
+            server: "$${NFS_SERVER_HOST}"
+            path: "$${NFS_EXPORT_PATH}"
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: $${WORKSPACE_STORAGE_CLASS}
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: che.eclipse.org/shared-nfs
+parameters:
+  archiveOnDelete: "false"
+  pathPattern: "\$${.PVC.namespace}-\$${.PVC.name}"
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+EOF_EFS
+
+microk8s kubectl patch storageclass microk8s-hostpath -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}' || true
+microk8s kubectl -n kube-system rollout status deployment/nfs-client-provisioner --timeout=180s
+echo "[che-bootstrap] Shared StorageClass $${WORKSPACE_STORAGE_CLASS} active ($${NFS_SERVER_HOST}:$${NFS_EXPORT_PATH})"
 
 # Apply che-extensions namespace & least-privilege ServiceAccount/che-lifecycle-sa RBAC
 microk8s kubectl apply -f - <<'EOF'
@@ -521,7 +706,7 @@ CHE_INTERNAL_API_TOKEN=${internal_api_token}
 CHE_SSH_RELAY_TOKEN=${ssh_relay_token}
 SCIM_BEARER_TOKEN=${scim_bearer_token}
 POLICY_STAMP_SECRET=${policy_stamp_secret}
-CHE_WORKSPACE_STORAGE_CLASS=microk8s-hostpath
+CHE_WORKSPACE_STORAGE_CLASS=$${WORKSPACE_STORAGE_CLASS}
 CHE_LAB_RESOURCE_CAP=true
 LIFECYCLE_DRY_RUN=true
 KUBE_API_URL=https://127.0.0.1:16443
@@ -531,7 +716,7 @@ ENTRA_TENANT_ID=00000000-0000-0000-0000-000000000000
 ENTRA_AUDIENCE=che-microk8s-lab
 COPILOT_ENTERPRISE_DOMAINS=${copilot_enterprise_domain}
 COPILOT_ENTERPRISE_DOMAIN_ONLY=true
-CHE_CONSOLE_AUTH_USERS=${bootstrap_admin_email}:${bootstrap_admin_password}:che-admins,local-devs,local-copilot
+CHE_CONSOLE_AUTH_USERS=${bootstrap_admin_email}:${bootstrap_admin_password}:che-admins,local-devs,local-copilot;${bootstrap_dev_email}:${bootstrap_dev_password}:local-devs,local-copilot
 CHE_SECRETS_EOF
 chmod 0600 /opt/che-microk8s/cfg/secrets.env
 

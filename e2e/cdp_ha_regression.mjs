@@ -809,8 +809,6 @@ async function main() {
     // Open /ide/<wsAdmin>/ briefly in a secondary tab inside the same authenticated BrowserContext to trigger real OpenVSCode WS upgrade & Insights sample
     const ideTarget = await cdp.send('Target.createTarget', {
       url: `${BASE_URL}/ide/${encodeURIComponent(NAMES.wsAdmin)}/`,
-      width: 1440,
-      height: 960,
       browserContextId,
     });
     const ideAttach = await cdp.send('Target.attachToTarget', { targetId: ideTarget.targetId, flatten: true });

@@ -72,10 +72,50 @@ variable "enable_split_tunnel" {
   default     = true
 }
 
+variable "enable_vpn_cloudwatch_logs" {
+  description = "Enable AWS Client VPN CloudWatch connection logging (requires logs:CreateLogGroup IAM permission)."
+  type        = bool
+  default     = false
+}
+
 variable "microk8s_instance_type" {
-  description = "EC2 instance type for the private Ubuntu 24.04 LTS MicroK8s workload node."
+  description = "EC2 instance type for the private Ubuntu 24.04 LTS MicroK8s control-plane node."
   type        = string
   default     = "t3.large"
+}
+
+variable "microk8s_worker_count" {
+  description = "Number of additional private Ubuntu 24.04 LTS MicroK8s worker nodes joined to the cluster (0 for single-node, >=1 for multi-node)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.microk8s_worker_count >= 0 && var.microk8s_worker_count <= 5 && floor(var.microk8s_worker_count) == var.microk8s_worker_count
+    error_message = "microk8s_worker_count must be an integer between 0 and 5."
+  }
+}
+
+variable "microk8s_worker_instance_type" {
+  description = "EC2 instance type for private Ubuntu 24.04 LTS MicroK8s worker nodes."
+  type        = string
+  default     = "t3.large"
+}
+
+variable "enable_shared_efs" {
+  description = "Optionally provision an encrypted AWS EFS filesystem (requires elasticfilesystem:* IAM). When false, a dedicated encrypted gp3 EBS volume is exported via private NFSv4 (che-shared-nfs) across all MicroK8s nodes."
+  type        = bool
+  default     = false
+}
+
+variable "shared_nfs_volume_gib" {
+  description = "Size (GiB) of the dedicated encrypted gp3 EBS volume exported over private NFSv4 across all MicroK8s nodes when enable_shared_efs = false."
+  type        = number
+  default     = 100
+
+  validation {
+    condition     = var.shared_nfs_volume_gib >= 20 && floor(var.shared_nfs_volume_gib) == var.shared_nfs_volume_gib
+    error_message = "shared_nfs_volume_gib must be an integer >= 20 GiB."
+  }
 }
 
 variable "microk8s_root_volume_gib" {
@@ -153,6 +193,17 @@ variable "bootstrap_admin_email" {
   validation {
     condition     = can(regex("^[^:@\\s]+@[^:@\\s]+\\.[^:@\\s]+$", var.bootstrap_admin_email))
     error_message = "bootstrap_admin_email must be a valid email address without colons or whitespace."
+  }
+}
+
+variable "bootstrap_dev_email" {
+  description = "Initial local developer email seeded into CHE_CONSOLE_AUTH_USERS (non-admin, local-devs + local-copilot groups) with a cryptographically random password."
+  type        = string
+  default     = "dev@corp.internal"
+
+  validation {
+    condition     = can(regex("^[^:@\\s]+@[^:@\\s]+\\.[^:@\\s]+$", var.bootstrap_dev_email))
+    error_message = "bootstrap_dev_email must be a valid email address without colons or whitespace."
   }
 }
 

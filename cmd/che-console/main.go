@@ -78,6 +78,7 @@ func newConsoleHandler(lifecycleURL, agentURL, vscodeWebURL, vscodeSSHURI string
 	}
 	ideProxy := newAuthenticatedIDEProxy(upstream, lifecycleURL)
 	mux.Handle("/ide/", ideProxy)
+	mux.Handle("/cli/", newCLIInstallHandler(defaultCLIBinDir(), os.Getenv("CHE_CONSOLE_PUBLIC_BASE_URL"), os.Getenv("CHE_SSH_RELAY_PUBLIC_URL"), os.Getenv("CHE_SSH_CA_PUBLIC_URL")))
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		rep := consoleReplicaID()

@@ -121,6 +121,8 @@ resource "aws_acm_certificate" "vpn_client" {
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_log_group" "client_vpn" {
+  count = var.enable_vpn_cloudwatch_logs ? 1 : 0
+
   name              = "/aws/clientvpn/${var.project_name}"
   retention_in_days = 14
 
@@ -130,8 +132,10 @@ resource "aws_cloudwatch_log_group" "client_vpn" {
 }
 
 resource "aws_cloudwatch_log_stream" "client_vpn" {
+  count = var.enable_vpn_cloudwatch_logs ? 1 : 0
+
   name           = "connections"
-  log_group_name = aws_cloudwatch_log_group.client_vpn.name
+  log_group_name = aws_cloudwatch_log_group.client_vpn[0].name
 }
 
 resource "aws_ec2_client_vpn_endpoint" "this" {
@@ -151,9 +155,9 @@ resource "aws_ec2_client_vpn_endpoint" "this" {
   }
 
   connection_log_options {
-    enabled               = true
-    cloudwatch_log_group  = aws_cloudwatch_log_group.client_vpn.name
-    cloudwatch_log_stream = aws_cloudwatch_log_stream.client_vpn.name
+    enabled               = var.enable_vpn_cloudwatch_logs
+    cloudwatch_log_group  = var.enable_vpn_cloudwatch_logs ? aws_cloudwatch_log_group.client_vpn[0].name : null
+    cloudwatch_log_stream = var.enable_vpn_cloudwatch_logs ? aws_cloudwatch_log_stream.client_vpn[0].name : null
   }
 
   tags = {

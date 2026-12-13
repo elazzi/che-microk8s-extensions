@@ -288,6 +288,7 @@
       <div><h1>Workspaces</h1><div class="sub">Wildcard SSH relay (Entra Ed25519 CA) · Dell PowerStore CSI · Zero-trust Copilot egress</div></div>
       <div class="page-actions">
         <button class="btn" onclick="refreshAll()"><span class="ic" data-ic="refresh"></span>Refresh</button>
+        <button id="btn-cli-setup" class="btn" onclick="openCLISetupModal()"><span class="ic" data-ic="terminal"></span>Setup Local VS Code</button>
         <button id="btn-top-share" class="btn" onclick="openShareModal()"><span class="ic" data-ic="share"></span>Share Port</button>
         <button id="btn-create-ws" class="btn btn-primary" onclick="openCreateWS()"><span class="ic" data-ic="plus"></span>Create Workspace</button>
       </div>
@@ -677,6 +678,37 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
     </div>
   </section>
 </main>
+</div>
+
+<!-- Setup Local VS Code CLI Modal -->
+<div id="cli-setup-modal" class="overlay" onclick="if(event.target===this)closeCLISetupModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cli-setup-title">
+    <div class="m-head"><h2 id="cli-setup-title">Setup Local VS Code Remote-SSH</h2><button class="btn btn-icon btn-ghost" onclick="closeCLISetupModal()" aria-label="Close"><span class="ic" data-ic="x"></span></button></div>
+    <div class="m-body">
+      <div class="sub" style="margin-bottom:4px">Installs the static <code>che-ssh-auth</code> binary, verifies its SHA-256 checksum against <code>/cli/SHA256SUMS</code>, and configures wildcard <code>Host che.*</code> in your <code>~/.ssh/config</code> (zero embedded secrets).</div>
+      <div>
+        <label for="cli-cmd-unix">Linux / macOS (Terminal)</label>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="cli-cmd-unix" readonly style="font-family:var(--mono);font-size:12px"/>
+          <button class="btn" type="button" onclick="copyCLICmd('cli-cmd-unix')">Copy</button>
+        </div>
+      </div>
+      <div>
+        <label for="cli-cmd-win">Windows (PowerShell)</label>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="cli-cmd-win" readonly style="font-family:var(--mono);font-size:12px"/>
+          <button class="btn" type="button" onclick="copyCLICmd('cli-cmd-win')">Copy</button>
+        </div>
+      </div>
+      <div class="sub">After installing, click <strong>Open in VS Code</strong> on any workspace row or run <code>ssh che.&lt;workspace&gt;</code>. Verify checksums at <a id="cli-sums-link" href="/cli/SHA256SUMS" target="_blank" rel="noopener">/cli/SHA256SUMS</a>.</div>
+    </div>
+    <div class="m-foot">
+      <div id="cli-setup-msg" class="msg"></div>
+      <div class="btn-row">
+        <button class="btn btn-primary" onclick="closeCLISetupModal()">Done</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <!-- Create Workspace Modal -->
@@ -2507,8 +2539,39 @@ function closeLogs() {
   document.getElementById('log-drawer').classList.remove('open');
 }
 
+function openCLISetupModal() {
+  const origin = window.location.origin;
+  const uEl = document.getElementById('cli-cmd-unix');
+  const wEl = document.getElementById('cli-cmd-win');
+  const sEl = document.getElementById('cli-sums-link');
+  if (uEl) uEl.value = `curl -fsSL ${origin}/cli/install.sh | sh`;
+  if (wEl) wEl.value = `irm ${origin}/cli/install.ps1 | iex`;
+  if (sEl) { sEl.href = `${origin}/cli/SHA256SUMS`; sEl.textContent = `${origin}/cli/SHA256SUMS`; }
+  const msg = document.getElementById('cli-setup-msg');
+  if (msg) { msg.textContent = ''; msg.className = 'msg'; }
+  document.getElementById('cli-setup-modal').classList.add('open');
+}
+
+function closeCLISetupModal() {
+  const m = document.getElementById('cli-setup-modal');
+  if (m) m.classList.remove('open');
+}
+
+async function copyCLICmd(inputId) {
+  const el = document.getElementById(inputId);
+  if (!el) return;
+  try {
+    await navigator.clipboard.writeText(el.value);
+    const msg = document.getElementById('cli-setup-msg');
+    if (msg) { msg.textContent = 'Copied command to clipboard.'; msg.className = 'msg ok'; }
+  } catch {
+    el.select();
+    document.execCommand('copy');
+  }
+}
+
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { closeCreateWS(); closeShareModal(); closeLogs(); closeGroupModal(); closeUserModal(); }
+  if (e.key === 'Escape') { closeCreateWS(); closeShareModal(); closeLogs(); closeGroupModal(); closeUserModal(); closeCLISetupModal(); }
 });
 window.addEventListener('hashchange', () => showTab((location.hash || '').replace(/^#\/?/, '')));
 

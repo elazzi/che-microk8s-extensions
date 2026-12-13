@@ -21,8 +21,38 @@ output "microk8s_instance_id" {
 }
 
 output "microk8s_private_ip" {
-  description = "Private VPC IPv4 address of the MicroK8s node (reachable over AWS Client VPN)."
+  description = "Private VPC IPv4 address of the MicroK8s control-plane node (reachable over AWS Client VPN)."
   value       = aws_instance.microk8s.private_ip
+}
+
+output "microk8s_worker_instance_ids" {
+  description = "EC2 instance IDs of the private MicroK8s worker nodes."
+  value       = aws_instance.microk8s_worker[*].id
+}
+
+output "microk8s_worker_private_ips" {
+  description = "Private VPC IPv4 addresses of the MicroK8s worker nodes (reachable over AWS Client VPN)."
+  value       = aws_instance.microk8s_worker[*].private_ip
+}
+
+output "efs_file_system_id" {
+  description = "ID of the encrypted AWS EFS shared storage filesystem (null when enable_shared_efs = false)."
+  value       = var.enable_shared_efs ? aws_efs_file_system.shared[0].id : null
+}
+
+output "efs_dns_name" {
+  description = "NFSv4.1 DNS endpoint of the shared AWS EFS filesystem (null when enable_shared_efs = false)."
+  value       = var.enable_shared_efs ? aws_efs_file_system.shared[0].dns_name : null
+}
+
+output "shared_nfs_ebs_volume_id" {
+  description = "Encrypted gp3 EBS volume ID backing the private NFSv4 shared StorageClass (null when enable_shared_efs = true)."
+  value       = var.enable_shared_efs ? null : aws_ebs_volume.shared_nfs[0].id
+}
+
+output "shared_storage_class" {
+  description = "Default Kubernetes StorageClass shared across all MicroK8s nodes for cross-node workspace mobility."
+  value       = var.enable_shared_efs ? "che-shared-efs" : "che-shared-nfs"
 }
 
 output "bastion_public_ip" {
@@ -68,6 +98,17 @@ output "bootstrap_admin_email" {
 output "bootstrap_admin_password" {
   description = "Cryptographically generated bootstrap administrator password (inspect via: terraform output -raw bootstrap_admin_password)."
   value       = random_password.admin_password.result
+  sensitive   = true
+}
+
+output "bootstrap_dev_email" {
+  description = "Initial local developer email seeded into Che Console (non-admin)."
+  value       = var.bootstrap_dev_email
+}
+
+output "bootstrap_dev_password" {
+  description = "Cryptographically generated bootstrap developer password (inspect via: terraform output -raw bootstrap_dev_password)."
+  value       = random_password.dev_password.result
   sensitive   = true
 }
 

@@ -1368,6 +1368,13 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 			return
 		}
 
+		// Public self-service CLI installer & allowlisted che-ssh-auth binary downloads (/cli/*):
+		// read-only GET/HEAD only, zero embedded secrets, strict filename allowlist in cli_install.go.
+		if strings.HasPrefix(r.URL.Path, "/cli/") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		// Public / ACL-enforced Port Share proxy (/share/<id>/...):
 		// If the caller holds a valid session cookie, inject verified caller headers;
 		// if unauthenticated, still proxy with X-Che-Internal-Token and empty caller headers
