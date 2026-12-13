@@ -1014,6 +1014,7 @@ func (a *lifecycleApp) leaderStep(ctx context.Context, sweepCancel *context.Canc
 			sctx, cancel := context.WithCancel(ctx)
 			*sweepCancel = cancel
 			go a.ctrl.Run(sctx)
+			go a.inPodHeartbeatLoop(sctx)
 			if a.cfg.DormancyEnabled {
 				go a.dormancyLoop(sctx)
 			}
@@ -1024,6 +1025,75 @@ func (a *lifecycleApp) leaderStep(ctx context.Context, sweepCancel *context.Canc
 	if *sweepCancel != nil {
 		(*sweepCancel)()
 		*sweepCancel = nil
+	}
+}
+
+func (a *lifecycleApp) inPodHeartbeatLoop(ctx context.Context) {
+	every := a.cfg.CheckInterval
+	if every <= 0 || every > 15*time.Second {
+		every = 15 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	a.pollInPodHeartbeats(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.pollInPodHeartbeats(ctx)
+		}
+	}
+}
+
+func (a *lifecycleApp) pollInPodHeartbeats(ctx context.Context) {
+	if a.wsMgr == nil || a.ctrl == nil {
+		return
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, ws := range a.wsMgr.List() {
+		if !strings.EqualFold(ws.Status, "running") || ws.AgentMode != "in-pod" || strings.TrimSpace(ws.PodIP) == "" {
+			continue
+		}
+		probeURL := fmt.Sprintf("http://%s:13333/telemetry", strings.TrimSpace(ws.PodIP))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		var snap struct {
+			ActiveConnections int               `json:"active_connections"`
+			TotalEvents       uint64            `json:"total_events"`
+			LastActivity      time.Time         `json:"last_activity"`
+			SourceCounts      map[string]uint64 `json:"source_counts"`
+		}
+		if resp.StatusCode == http.StatusOK {
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&snap)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			continue
+		}
+		now := time.Now().UTC()
+		lastAct := snap.LastActivity
+		if lastAct.IsZero() {
+			lastAct = now
+		}
+		_, _ = a.ctrl.RecordActivity(lifecycle.ActivityHeartbeat{
+			Workspace:         ws.Name,
+			Namespace:         ws.Namespace,
+			Actor:             ws.OwnerUPN,
+			Owner:             ws.OwnerUPN,
+			Source:            "in-pod-agent",
+			LastActivity:      lastAct,
+			ActiveConnections: snap.ActiveConnections,
+			TotalEvents:       snap.TotalEvents,
+			SourceCounts:      snap.SourceCounts,
+			Timestamp:         now,
+		})
 	}
 }
 

@@ -513,7 +513,7 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 		if spec.InPodAgent && strings.TrimSpace(spec.CAPubKeyPEM) != "" {
 			cmd = []string{
 				"sh", "-c",
-				`mkdir -p /projects /projects/.home /tmp/che && printf '%s\n' "$CHE_SSH_CA_PUBKEY" > /tmp/che/ca_ed25519.pub && if [ -x /opt/openvscode-server/bin/openvscode-server ]; then /opt/openvscode-server/bin/openvscode-server --host 0.0.0.0 --port 3100 --without-connection-token --server-base-path "$CHE_IDE_BASE_PATH" --default-folder /projects >/tmp/che/openvscode.log 2>&1 & fi && exec /usr/local/bin/che-agent --ssh-addr 0.0.0.0:2222 --http-addr 127.0.0.1:13333 --ca-pubkey-file /tmp/che/ca_ed25519.pub --host-key-file /projects/.home/ssh_host_ed25519 --owner-upn "$CHE_WORKSPACE_OWNER_UPN" --workspace "$CHE_WORKSPACE_NAME" --namespace "$CHE_WORKSPACE_NAMESPACE" --workdir /projects`,
+				`mkdir -p /projects /projects/.home /tmp/che && printf '%s\n' "$CHE_SSH_CA_PUBKEY" > /tmp/che/ca_ed25519.pub && if [ -x /opt/openvscode-server/bin/openvscode-server ]; then /opt/openvscode-server/bin/openvscode-server --host 0.0.0.0 --port 3100 --without-connection-token --server-base-path "$CHE_IDE_BASE_PATH" --default-folder /projects >/tmp/che/openvscode.log 2>&1 & fi && exec /usr/local/bin/che-agent --ssh-addr 0.0.0.0:2222 --http-addr 0.0.0.0:13333 --ca-pubkey-file /tmp/che/ca_ed25519.pub --host-key-file /projects/.home/ssh_host_ed25519 --owner-upn "$CHE_WORKSPACE_OWNER_UPN" --workspace "$CHE_WORKSPACE_NAME" --namespace "$CHE_WORKSPACE_NAMESPACE" --workdir /projects`,
 			}
 		} else {
 			cmd = []string{"sh", "-c", "echo WORKSPACE_DEDICATED_PVC_READY > /projects/.pvc-ready && sleep 86400"}
@@ -838,6 +838,8 @@ func (p *HTTPK8sStorageProvisioner) ensureWorkspaceNetworkPolicy(ctx context.Con
 					"ports": []map[string]any{
 						{"protocol": "TCP", "port": 2222},
 						{"protocol": "TCP", "port": 3100},
+						{"protocol": "TCP", "port": 13333},
+						{"protocol": "TCP", "port": 3000, "endPort": 9999},
 					},
 				},
 			},
@@ -866,8 +868,15 @@ func (p *HTTPK8sStorageProvisioner) ensureWorkspaceNetworkPolicy(ctx context.Con
 	if err != nil {
 		return fmt.Errorf("create NetworkPolicy che-workspace-isolation in %s: %w", namespace, err)
 	}
-	if code != http.StatusCreated && code != http.StatusOK && code != http.StatusConflict {
-		return fmt.Errorf("create NetworkPolicy che-workspace-isolation in %s: HTTP %d: %s", namespace, code, string(raw))
+	if code == http.StatusConflict {
+		putPath := npPath + "/che-workspace-isolation"
+		code, raw, err = p.doJSON(ctx, http.MethodPut, putPath, "", npDoc)
+		if err != nil {
+			return fmt.Errorf("update NetworkPolicy che-workspace-isolation in %s: %w", namespace, err)
+		}
+	}
+	if code != http.StatusCreated && code != http.StatusOK {
+		return fmt.Errorf("reconcile NetworkPolicy che-workspace-isolation in %s: HTTP %d: %s", namespace, code, string(raw))
 	}
 	return nil
 }

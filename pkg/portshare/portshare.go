@@ -454,13 +454,24 @@ func (m *Manager) List() []ShareGrant {
 	m.syncFromPersister(false)
 	now := m.clock().UTC()
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	resolver := m.resolver
 	out := make([]ShareGrant, 0, len(m.grants))
 	for _, g := range m.grants {
 		if !g.ExpiresAt.IsZero() && !now.Before(g.ExpiresAt) {
 			continue
 		}
-		out = append(out, cloneGrant(*g))
+		cp := cloneGrant(*g)
+		out = append(out, cp)
+	}
+	m.mu.RUnlock()
+	if resolver != nil {
+		for i := range out {
+			if strings.TrimSpace(out[i].Workspace) != "" {
+				if _, livePodIP, found := resolver(out[i].Workspace); found && strings.TrimSpace(livePodIP) != "" {
+					out[i].TargetIP = strings.TrimSpace(livePodIP)
+				}
+			}
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
@@ -577,15 +588,26 @@ func (m *Manager) ServeShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Dynamically resolve the workspace's live pod IP so shares survive Stop/Start and node rescheduling.
+	targetIP := grant.TargetIP
+	m.mu.RLock()
+	resolver := m.resolver
+	m.mu.RUnlock()
+	if resolver != nil && strings.TrimSpace(grant.Workspace) != "" {
+		if _, livePodIP, found := resolver(grant.Workspace); found && strings.TrimSpace(livePodIP) != "" {
+			targetIP = strings.TrimSpace(livePodIP)
+		}
+	}
+
 	// Re-validate grant target before proxying in case shares.json on disk was tampered with.
-	if err := netguard.ValidateHostPort(r.Context(), grant.TargetIP, grant.TargetPort, true, netguard.ControlPlaneLoopbackPorts...); err != nil {
+	if err := netguard.ValidateHostPort(r.Context(), targetIP, grant.TargetPort, true, netguard.ControlPlaneLoopbackPorts...); err != nil {
 		http.Error(w, "blocked share target", http.StatusForbidden)
 		return
 	}
 
 	targetURL := &url.URL{
 		Scheme: "http",
-		Host:   fmt.Sprintf("%s:%d", grant.TargetIP, grant.TargetPort),
+		Host:   fmt.Sprintf("%s:%d", targetIP, grant.TargetPort),
 	}
 	proxy := httputil.NewSingleHostReverseProxy(targetURL)
 	proxy.Transport = m.safeTransport
