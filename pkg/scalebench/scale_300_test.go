@@ -152,7 +152,7 @@ func TestScale_300ConcurrentDevelopers_50MLOC_EndToEnd(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			user := fmt.Sprintf("dev-%03d@corp.internal", idx)
-			wsName := fmt.Sprintf("ws-50m-%03d", idx)
+			wsName, _, _ := workspaces.CanonicalWorkspaceName(fmt.Sprintf("dev-%03d@corp.internal", idx), fmt.Sprintf("ws-50m-%03d", idx))
 			_, err := wsMgr.Create(workspaces.CreateRequest{
 				Name:         wsName,
 				TemplateName: "monorepo-50mloc",
@@ -179,11 +179,12 @@ func TestScale_300ConcurrentDevelopers_50MLOC_EndToEnd(t *testing.T) {
 	// 4. Verify O(1) lookup p99 latency (< 5ms) and 6-page cursor pagination across all 300 workspaces
 	latencies := make([]time.Duration, totalUsers)
 	for i := 0; i < totalUsers; i++ {
+		canonName, _, _ := workspaces.CanonicalWorkspaceName(fmt.Sprintf("dev-%03d@corp.internal", i), fmt.Sprintf("ws-50m-%03d", i))
 		t0 := time.Now()
-		ws, ok := wsMgr.Get(fmt.Sprintf("ws-50m-%03d", i))
+		ws, ok := wsMgr.Get(canonName)
 		latencies[i] = time.Since(t0)
 		if !ok || ws.StorageGiB != 150 || ws.ThinCloneSnapshot == "" {
-			t.Fatalf("lookup ws-50m-%03d failed: ok=%v ws=%+v", i, ok, ws)
+			t.Fatalf("lookup %s failed: ok=%v ws=%+v", canonName, ok, ws)
 		}
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
@@ -212,7 +213,7 @@ func TestScale_300ConcurrentDevelopers_50MLOC_EndToEnd(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			user := fmt.Sprintf("dev-%03d@corp.internal", idx)
-			wsName := fmt.Sprintf("ws-50m-%03d", idx)
+			wsName, _, _ := workspaces.CanonicalWorkspaceName(user, fmt.Sprintf("ws-50m-%03d", idx))
 			if _, err := wsMgr.Stop(wsName, user); err != nil {
 				t.Errorf("Stop %s: %v", wsName, err)
 			}
@@ -253,7 +254,7 @@ func TestScale_300ConcurrentDevelopers_50MLOC_EndToEnd(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			wsName := fmt.Sprintf("ws-50m-%03d", idx)
+			wsName, _, _ := workspaces.CanonicalWorkspaceName(fmt.Sprintf("dev-%03d@corp.internal", idx), fmt.Sprintf("ws-50m-%03d", idx))
 			conn, br, err := sshrelay.DialRelay(relaySrv.URL, wsName, "scale-relay-tok")
 			if err != nil {
 				relayErrs <- err
