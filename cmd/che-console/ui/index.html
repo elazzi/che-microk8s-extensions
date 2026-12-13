@@ -334,21 +334,78 @@
   <!-- 2. TEMPLATES & PRESETS VIEW -->
   <section id="view-templates" class="view">
     <div class="page-head">
-      <div><h1>Templates &amp; Curated Presets</h1><div class="sub">Immutable DevWorkspaceTemplate versions, Entra ID group ACLs and PowerStore prebuild presets</div></div>
+      <div><h1>Templates &amp; Curated Presets</h1><div class="sub">Build reusable workspace blueprints with approved sizes, team access rules, and AI assistant policies</div></div>
     </div>
     <div id="admin-publish-panel" class="panel tpl-admin-or-admin-only">
-      <h2>Publish Template Version</h2>
-      <div class="form-row">
-        <div><label for="tpl-name">Template name</label><input id="tpl-name" value="local-dev-copilot"/></div>
-        <div><label for="tpl-ver">Version</label><input id="tpl-ver" value="v1.1.0"/></div>
-        <div><label for="tpl-groups">Allowed Entra groups</label><input id="tpl-groups" value="local-devs"/></div>
-        <div><label for="tpl-copilot">Copilot policy</label><select id="tpl-copilot"><option value="group-required">group-required</option><option value="allowed">allowed</option><option value="denied">denied</option></select></div>
+      <h2><span class="h2-title">Create &amp; Publish Workspace Template</span><span class="pill pill-blue">Guided Builder</span></h2>
+      <div class="callout" style="margin-bottom:14px">
+        <span class="ic" data-ic="info"></span>
+        <span><strong>How templates work:</strong> A template defines a ready-to-code environment (CPU, RAM, disk presets) and which teams can launch it. Published versions are immutable—to update an existing template later, simply bump the version (e.g. <code>v1.0.0</code> &rarr; <code>v1.1.0</code>).</span>
       </div>
+
       <div style="margin-bottom:14px">
-        <label for="tpl-presets">Curated presets — one per line: <code>name:CPU:RAM:STORAGE[:prebuilds]</code></label>
-        <textarea id="tpl-presets" rows="3">standard-4cpu:4:8Gi:30Gi:0
-large-16cpu:16:32Gi:60Gi:2</textarea>
+        <div class="sub" style="font-weight:600;color:var(--text);margin-bottom:6px">Quick-Start Blueprints <span style="font-weight:400;color:var(--muted)">(click one to pre-fill recommended settings)</span></div>
+        <div class="btn-row" style="flex-wrap:wrap">
+          <button type="button" class="btn btn-sm" onclick="applyTemplateBlueprint('go')">Go + Copilot</button>
+          <button type="button" class="btn btn-sm" onclick="applyTemplateBlueprint('python')">Python / Data Science</button>
+          <button type="button" class="btn btn-sm" onclick="applyTemplateBlueprint('java')">Java 21 / Spring (IntelliJ)</button>
+          <button type="button" class="btn btn-sm" onclick="applyTemplateBlueprint('node')">Node.js / TypeScript</button>
+        </div>
       </div>
+
+      <div class="sub" style="font-weight:600;color:var(--text);margin:10px 0 6px">1. Template Identity &amp; Version</div>
+      <div class="form-row" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)">
+        <div>
+          <label for="tpl-name">Template name</label>
+          <input id="tpl-name" value="local-dev-copilot" placeholder="e.g. java-21-spring" oninput="updateTemplatePreview()"/>
+          <div class="sub" style="margin-top:4px">Lowercase letters, numbers, and hyphens only. Shown to developers in <strong>+ Create Workspace</strong>.</div>
+        </div>
+        <div>
+          <label for="tpl-ver">Version tag</label>
+          <input id="tpl-ver" value="v1.1.0" placeholder="e.g. v1.0.0" oninput="updateTemplatePreview()"/>
+          <div class="sub" style="margin-top:4px">Semantic version (<code>v1.0.0</code>, <code>v1.1.0</code>). Publishing automatically promotes this version as active.</div>
+        </div>
+      </div>
+
+      <div class="sub" style="font-weight:600;color:var(--text);margin:12px 0 6px">2. Team Access &amp; AI Assistant Policy</div>
+      <div class="form-row" style="grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)">
+        <div>
+          <label for="tpl-groups">Allowed groups <span style="font-weight:400;color:var(--muted)">(comma-separated; leave blank = everyone)</span></label>
+          <input id="tpl-groups" value="local-devs" placeholder="e.g. che-admins, local-devs" oninput="renderTemplateGroupChips();updateTemplatePreview()"/>
+          <div id="tpl-group-chips" class="btn-row" style="flex-wrap:wrap;margin-top:6px;gap:6px"></div>
+          <div class="sub" style="margin-top:4px">Click any group pill above to add or remove access. Only members of these groups can launch this template.</div>
+        </div>
+        <div>
+          <label for="tpl-copilot">GitHub Copilot Enterprise policy</label>
+          <select id="tpl-copilot" onchange="updateTemplatePreview()">
+            <option value="group-required">Group-Required — Only Copilot-entitled groups (Recommended)</option>
+            <option value="allowed">Allowed — Enabled for all users of this template</option>
+            <option value="denied">Denied — AI assistants blocked (Air-gapped / Restricted)</option>
+          </select>
+          <div class="sub" style="margin-top:4px">Enforced live by the admission webhook &amp; L7 egress proxy.</div>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;margin:14px 0 6px">
+        <div class="sub" style="font-weight:600;color:var(--text);margin:0">3. Workspace Size Presets <span style="font-weight:400;color:var(--muted)">(first row is the default size developers see)</span></div>
+        <button type="button" class="btn btn-sm" onclick="addTemplatePresetRow()"><span class="ic" data-ic="plus"></span>Add Size Preset</button>
+      </div>
+      <div class="table-wrap" style="margin-bottom:10px">
+        <table>
+          <thead><tr><th>Preset Name</th><th>vCPU</th><th>RAM (GiB)</th><th>Storage PVC (GiB)</th><th>Warm Prebuilds</th><th class="right">Remove</th></tr></thead>
+          <tbody id="tpl-preset-rows"></tbody>
+        </table>
+      </div>
+      <details style="margin-bottom:12px">
+        <summary class="sub" style="cursor:pointer;user-select:none">Advanced: edit raw preset text (<code>name:CPU:RAM:STORAGE[:prebuilds]</code>)</summary>
+        <div style="margin-top:8px">
+          <textarea id="tpl-presets" rows="3" oninput="syncPresetRowsFromTextarea();updateTemplatePreview()">standard-4cpu:4:8Gi:30Gi:0
+large-16cpu:16:32Gi:60Gi:2</textarea>
+        </div>
+      </details>
+
+      <div id="tpl-preview" class="callout" style="margin-bottom:12px"></div>
+
       <div class="form-actions" style="margin-bottom:0">
         <button id="btn-publish-tpl" class="btn btn-primary" onclick="publishTemplate()">Publish &amp; Promote Version</button>
         <span id="tpl-msg" class="msg"></span>
@@ -1301,6 +1358,7 @@ async function refreshAll() {
   if (canViewGroups) {
     renderUsersAndGroupsView();
   }
+  renderTemplateGroupChips();
 
   // --- Cluster deployment settings (identity fields are synced from the OIDC card) ---
   if (isAdmin && depSettings && Object.keys(depSettings).length) {
@@ -2470,27 +2528,181 @@ function renderAudit() {
     emptyRow(6, q ? 'No events match this filter' : 'No audit events yet', q ? '' : 'Security-relevant actions will stream here in real time.');
 }
 
-async function publishTemplate() {
-  const presetLines = (document.getElementById('tpl-presets')?.value || '').split('\n').map(l => l.trim()).filter(Boolean);
-  const presets = presetLines.map((line, idx) => {
+const TEMPLATE_BLUEPRINTS = {
+  go: {
+    name: 'go-enterprise', ver: 'v1.0.0', groups: 'che-admins, local-devs', copilot: 'group-required',
+    presets: [
+      { name: 'standard', cpu: 4, ram: 8, stor: 30, pb: 0 },
+      { name: 'monorepo-large', cpu: 16, ram: 32, stor: 100, pb: 2 }
+    ]
+  },
+  python: {
+    name: 'python-ml', ver: 'v1.0.0', groups: 'che-admins, local-devs', copilot: 'group-required',
+    presets: [
+      { name: 'notebook-4cpu', cpu: 4, ram: 16, stor: 50, pb: 0 },
+      { name: 'data-16cpu', cpu: 16, ram: 64, stor: 150, pb: 1 }
+    ]
+  },
+  java: {
+    name: 'java-21-spring', ver: 'v1.0.0', groups: 'che-admins, local-devs', copilot: 'group-required',
+    presets: [
+      { name: 'intellij-8cpu', cpu: 8, ram: 16, stor: 60, pb: 1 },
+      { name: 'monorepo-16cpu', cpu: 16, ram: 32, stor: 120, pb: 2 }
+    ]
+  },
+  node: {
+    name: 'node-ts-web', ver: 'v1.0.0', groups: 'che-admins, local-devs', copilot: 'allowed',
+    presets: [
+      { name: 'web-2cpu', cpu: 2, ram: 4, stor: 20, pb: 0 },
+      { name: 'fullstack-8cpu', cpu: 8, ram: 16, stor: 50, pb: 0 }
+    ]
+  }
+};
+
+let tplPresetItems = [];
+
+function parsePresetsTextarea() {
+  const lines = (document.getElementById('tpl-presets')?.value || '').split('\n').map(l => l.trim()).filter(Boolean);
+  return lines.map((line, idx) => {
     const [name, cpu, ram, stor, pb] = line.split(':').map(x => (x || '').trim());
+    const num = (v, fb) => { const n = parseInt(String(v || '').replace(/[^0-9]/g, ''), 10); return n > 0 ? n : fb; };
     return {
       name: name || ('preset-' + (idx + 1)),
+      cpu: num(cpu, 4),
+      ram: num(ram, 8),
+      stor: num(stor, 30),
+      pb: Math.max(0, parseInt(String(pb || '0').replace(/[^0-9]/g, ''), 10) || 0)
+    };
+  });
+}
+
+function syncTextareaFromPresetRows() {
+  const ta = document.getElementById('tpl-presets');
+  if (!ta) return;
+  ta.value = tplPresetItems.map(p => `${p.name || 'standard'}:${p.cpu || 4}:${p.ram || 8}Gi:${p.stor || 30}Gi:${p.pb || 0}`).join('\n');
+  updateTemplatePreview();
+}
+
+function renderTemplatePresetRows() {
+  const tb = document.getElementById('tpl-preset-rows');
+  if (!tb) return;
+  if (!tplPresetItems.length) tplPresetItems = [{ name: 'standard', cpu: 4, ram: 8, stor: 30, pb: 0 }];
+  tb.innerHTML = tplPresetItems.map((p, idx) => `
+    <tr>
+      <td><input value="${esc(p.name)}" placeholder="standard" oninput="tplPresetItems[${idx}].name=this.value.trim();syncTextareaFromPresetRows()"/></td>
+      <td><input type="number" min="1" max="128" value="${esc(String(p.cpu))}" style="width:76px" oninput="tplPresetItems[${idx}].cpu=Math.max(1,Number(this.value)||1);syncTextareaFromPresetRows()"/></td>
+      <td><input type="number" min="1" max="512" value="${esc(String(p.ram))}" style="width:84px" oninput="tplPresetItems[${idx}].ram=Math.max(1,Number(this.value)||1);syncTextareaFromPresetRows()"/></td>
+      <td><input type="number" min="5" max="2000" value="${esc(String(p.stor))}" style="width:92px" oninput="tplPresetItems[${idx}].stor=Math.max(5,Number(this.value)||10);syncTextareaFromPresetRows()"/></td>
+      <td><input type="number" min="0" max="32" value="${esc(String(p.pb))}" style="width:76px" oninput="tplPresetItems[${idx}].pb=Math.max(0,Number(this.value)||0);syncTextareaFromPresetRows()"/></td>
+      <td class="right"><button type="button" class="btn btn-sm btn-danger" ${tplPresetItems.length <= 1 ? 'disabled' : ''} onclick="removeTemplatePresetRow(${idx})">Remove</button></td>
+    </tr>`).join('');
+}
+
+function syncPresetRowsFromTextarea() {
+  tplPresetItems = parsePresetsTextarea();
+  renderTemplatePresetRows();
+}
+
+function addTemplatePresetRow() {
+  tplPresetItems.push({ name: 'custom-' + (tplPresetItems.length + 1), cpu: 8, ram: 16, stor: 50, pb: 0 });
+  renderTemplatePresetRows();
+  syncTextareaFromPresetRows();
+}
+
+function removeTemplatePresetRow(idx) {
+  if (tplPresetItems.length <= 1) return;
+  tplPresetItems.splice(idx, 1);
+  renderTemplatePresetRows();
+  syncTextareaFromPresetRows();
+}
+
+function applyTemplateBlueprint(key) {
+  const bp = TEMPLATE_BLUEPRINTS[key];
+  if (!bp) return;
+  document.getElementById('tpl-name').value = bp.name;
+  document.getElementById('tpl-ver').value = bp.ver;
+  document.getElementById('tpl-groups').value = bp.groups;
+  document.getElementById('tpl-copilot').value = bp.copilot;
+  tplPresetItems = bp.presets.map(p => ({ ...p }));
+  renderTemplatePresetRows();
+  syncTextareaFromPresetRows();
+  renderTemplateGroupChips();
+  setMsg('tpl-msg', `Loaded "${bp.name}" starter blueprint — review & click Publish.`, true);
+}
+
+function toggleTemplateGroup(groupName) {
+  const el = document.getElementById('tpl-groups');
+  if (!el) return;
+  const cur = el.value.split(',').map(s => s.trim()).filter(Boolean);
+  const idx = cur.findIndex(g => g.toLowerCase() === groupName.toLowerCase());
+  if (idx >= 0) cur.splice(idx, 1);
+  else cur.push(groupName);
+  el.value = cur.join(', ');
+  renderTemplateGroupChips();
+  updateTemplatePreview();
+}
+
+function renderTemplateGroupChips() {
+  const box = document.getElementById('tpl-group-chips');
+  if (!box) return;
+  const selected = new Set((document.getElementById('tpl-groups')?.value || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+  const known = new Set(['che-admins', 'local-devs', 'local-copilot']);
+  (groupsCache || []).forEach(g => { if (g && g.name) known.add(g.name); });
+  box.innerHTML = Array.from(known).sort().map(g => {
+    const on = selected.has(g.toLowerCase());
+    return `<button type="button" class="src-chip ${on ? 'active' : ''}" onclick="toggleTemplateGroup(${jsArg(g)})">${on ? '✓ ' : '+ '}${esc(g)}</button>`;
+  }).join('');
+}
+
+function updateTemplatePreview() {
+  const prev = document.getElementById('tpl-preview');
+  if (!prev) return;
+  const name = (document.getElementById('tpl-name')?.value || '').trim() || '<template-name>';
+  const ver = (document.getElementById('tpl-ver')?.value || '').trim() || 'v1.0.0';
+  const groups = (document.getElementById('tpl-groups')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  const copilot = document.getElementById('tpl-copilot')?.value || 'group-required';
+  const presets = parsePresetsTextarea();
+  const who = groups.length ? `members of <strong>${groups.map(esc).join(', ')}</strong>` : '<strong>all authenticated users</strong>';
+  const sizeList = presets.map(p => `<code>${esc(p.name)}</code> (${p.cpu} vCPU, ${p.ram} GiB RAM, ${p.stor} GiB disk${p.pb ? ', ' + p.pb + ' prebuilds' : ''})`).join(' · ');
+  prev.innerHTML = `<span class="ic" data-ic="layers"></span><span><strong>Developer Preview:</strong> Publishes <code>${esc(name)}@${esc(ver)}</code> for ${who} · Copilot: <code>${esc(copilot)}</code> · Sizes: ${sizeList || 'none'}</span>`;
+}
+
+async function publishTemplate() {
+  const name = (document.getElementById('tpl-name').value || '').trim();
+  const ver = (document.getElementById('tpl-ver').value || '').trim();
+  if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(name)) {
+    setMsg('tpl-msg', 'Template name must use lowercase letters, numbers, and hyphens (e.g. java-21-spring).', false);
+    return;
+  }
+  if (!/^v?[0-9]+\.[0-9]+\.[0-9]+/.test(ver)) {
+    setMsg('tpl-msg', 'Version must be a semantic tag like v1.0.0 or v1.1.0.', false);
+    return;
+  }
+  const presetLines = (document.getElementById('tpl-presets')?.value || '').split('\n').map(l => l.trim()).filter(Boolean);
+  const presets = presetLines.map((line, idx) => {
+    const [pname, cpu, ram, stor, pb] = line.split(':').map(x => (x || '').trim());
+    return {
+      name: pname || ('preset-' + (idx + 1)),
       default: idx === 0,
       parameters: { CPU: cpu || '4', RAM: ram || '8Gi', STORAGE: stor || '30Gi' },
       prebuild_instances: Number(pb || 0)
     };
   });
   const body = {
-    template_name: document.getElementById('tpl-name').value,
-    version: document.getElementById('tpl-ver').value,
+    template_name: name,
+    version: ver,
     allowed_entra_groups: document.getElementById('tpl-groups').value.split(',').map(s => s.trim()).filter(Boolean),
     copilot_policy: document.getElementById('tpl-copilot').value,
     active: true,
     presets: presets.length ? presets : [{ name: 'standard-4cpu', default: true, parameters: { CPU: '4', RAM: '8Gi', STORAGE: '30Gi' } }]
   };
   const r = await fetch('/api/lifecycle/v1/templates/publish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  setMsg('tpl-msg', r.ok ? `Published ${body.template_name}@${body.version} with ${body.presets.length} preset(s)` : `HTTP ${r.status}`, r.ok);
+  if (r.ok) {
+    setMsg('tpl-msg', `Published ${body.template_name}@${body.version} with ${body.presets.length} size preset(s).`, true);
+  } else {
+    const errTxt = await r.text().catch(() => '');
+    setMsg('tpl-msg', errTxt || `HTTP ${r.status}`, false);
+  }
   await refreshAll();
 }
 
@@ -2714,6 +2926,9 @@ document.addEventListener('keydown', e => {
 window.addEventListener('hashchange', () => showTab((location.hash || '').replace(/^#\/?/, '')));
 
 hydrateIcons();
+syncPresetRowsFromTextarea();
+renderTemplateGroupChips();
+updateTemplatePreview();
 refreshAll();
 
 // Live Server-Sent Events (SSE) delta subscriber for 300-user scale (zero polling storm)
