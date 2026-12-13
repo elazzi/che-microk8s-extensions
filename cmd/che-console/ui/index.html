@@ -1077,13 +1077,6 @@ function mergeWorkspaces(heartbeats, managed) {
       row.hb = h;
       if (!row.namespace) row.namespace = h.namespace || '';
       if (!row.owner) row.owner = h.actor || '';
-    } else {
-      byName.set(name, {
-        name, namespace: h.namespace || '', owner: h.actor || '',
-        status: h.stopped ? 'stopped' : 'running', template: '', version: '', preset: '', copilot: '',
-        workDir: '/opt/che-microk8s/storage/workspaces/' + name + '/projects',
-        managed: false, hb: h
-      });
     }
   }
   return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
