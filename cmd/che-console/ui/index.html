@@ -317,6 +317,7 @@
           <tbody id="ws-table"></tbody>
         </table>
       </div>
+      <div id="ws-action-msg" class="msg" style="margin-top:10px"></div>
     </div>
 
     <div class="panel">
@@ -1107,20 +1108,24 @@ function renderWorkspaceRow(w) {
   const isOwnerOrAdmin = currentUser.role === 'admin' || (w.owner && currentUser.email && w.owner.toLowerCase() === currentUser.email.toLowerCase());
   const lifecycle = w.managed
     ? (running
-        ? `<button class="btn btn-sm btn-icon" title="Stop workspace" aria-label="Stop" onclick="wsAction(${jsArg(w.name)},'stop')">${icon('stop')}</button>`
-        : `<button class="btn btn-sm btn-icon" title="Start workspace" aria-label="Start" onclick="wsAction(${jsArg(w.name)},'start')">${icon('play')}</button>`)
-      + (isOwnerOrAdmin ? `<button class="btn btn-sm btn-icon btn-danger" title="Delete workspace" aria-label="Delete" onclick="deleteWS(${jsArg(w.name)})">${icon('trash')}</button>` : '')
+        ? `<button class="btn btn-sm btn-icon" title="Stop workspace" aria-label="Stop" onclick="wsAction(${jsArg(w.name)},'stop',this)">${icon('stop')}</button>`
+        : `<button class="btn btn-sm btn-icon" title="Start workspace" aria-label="Start" onclick="wsAction(${jsArg(w.name)},'start',this)">${icon('play')}</button>`)
+      + (isOwnerOrAdmin ? `<button class="btn btn-sm btn-icon btn-danger" title="Delete workspace" aria-label="Delete" onclick="deleteWS(${jsArg(w.name)},this)">${icon('trash')}</button>` : '')
     : '';
   const uidPill = Number(w.uid) > 0 ? ` <span class="pill pill-neutral mono" style="height:19px;padding:0 7px;font-size:10.5px">uid:${esc(String(w.uid))}</span>` : '';
   const sshModePill = sshRelayDefault
     ? ` <span class="pill pill-blue" style="height:18px;padding:0 6px;font-size:10px" title="Cluster default routes SSH via che-ssh-relay first">relay-first</span>`
     : ` <span class="pill pill-neutral" style="height:18px;padding:0 6px;font-size:10px" title="Cluster default tries direct pod SSH first with relay fallback">direct-first</span>`;
-  const vscodeTitle = sshRelayDefault
-    ? 'Open in VS Code Remote-SSH (relay-first via che-ssh-relay)'
-    : 'Open in VS Code Remote-SSH (direct-first with relay fallback)';
+  const vscodeTitle = running
+    ? (sshRelayDefault ? 'Open in VS Code Remote-SSH (relay-first via che-ssh-relay)' : 'Open in VS Code Remote-SSH (direct-first with relay fallback)')
+    : 'Start workspace and open in VS Code Remote-SSH';
+  const browserIdeTitle = running ? 'Open Browser IDE (OpenVSCode)' : 'Start workspace and open Browser IDE (OpenVSCode)';
+  const sshUri = `vscode://vscode-remote/ssh-remote+che.${encodeURIComponent(w.name)}${w.workDir}`;
+  const webIdeUrl = `${webOrigin}?folder=${encodeURIComponent(w.workDir)}`;
+  const chkAttr = w.managed ? '' : ' disabled title="External host agent (managed by systemd)"';
   return `
     <tr>
-      <td class="chk-col"><input type="checkbox" class="ws-chk" value="${esc(w.name)}" aria-label="Select ${esc(w.name)}"/></td>
+      <td class="chk-col"><input type="checkbox" class="ws-chk" value="${esc(w.name)}" aria-label="Select ${esc(w.name)}"${chkAttr}/></td>
       <td>
         <div class="ws-name">${esc(w.name)}${uidPill}${w.managed ? '' : ' <span class="tag">external</span>'}${!isOwnerOrAdmin ? ' <span class="tag">team</span>' : ''}</div>
         <div class="meta">${esc(w.namespace || '—')} · ${esc(w.owner || '—')}</div>
@@ -1131,8 +1136,8 @@ function renderWorkspaceRow(w) {
         <div class="meta">${activity}</div>
       </td>
       <td class="right"><div class="actions">
-        <a class="btn btn-sm btn-primary" href="vscode://vscode-remote/ssh-remote+che.${encodeURIComponent(w.name)}${esc(w.workDir)}" title="${esc(vscodeTitle)}">${icon('code')}<span><span class="lbl-long">Open in </span>VS Code</span></a>
-        <a class="btn btn-sm" href="${esc(webOrigin)}?folder=${encodeURIComponent(w.workDir)}" target="_blank" rel="noopener" title="Open Browser IDE" aria-label="Browser IDE">${icon('globe')}<span class="lbl-narrow-hide">Browser IDE</span></a>
+        <a class="btn btn-sm btn-primary" href="${esc(sshUri)}" onclick="return openWorkspaceIDE(event,${jsArg(w.name)},'vscode',${jsArg(sshUri)},${running},${!!w.managed})" title="${esc(vscodeTitle)}">${icon('code')}<span><span class="lbl-long">Open in </span>VS Code</span></a>
+        <a class="btn btn-sm" href="${esc(webIdeUrl)}" target="_blank" rel="noopener" onclick="return openWorkspaceIDE(event,${jsArg(w.name)},'browser',${jsArg(webIdeUrl)},${running},${!!w.managed})" title="${esc(browserIdeTitle)}" aria-label="Browser IDE">${icon('globe')}<span class="lbl-narrow-hide">Browser IDE</span></a>
         <button class="btn btn-sm btn-icon" title="Build &amp; startup logs" aria-label="Logs" onclick="openLogsFor(${jsArg(w.name)})">${icon('terminal')}</button>
         <button class="btn btn-sm btn-icon" title="Share a port" aria-label="Port Share" onclick="openShareModal(${jsArg(w.name)})">${icon('share')}</button>
         ${lifecycle}
@@ -2241,10 +2246,23 @@ async function deleteShare(id) {
 }
 
 async function batchWS(action) {
-  const names = Array.from(document.querySelectorAll('.ws-chk:checked')).map(c => c.value);
-  if (!names.length) return;
+  const names = Array.from(document.querySelectorAll('.ws-chk:checked:not(:disabled)')).map(c => c.value);
+  if (!names.length) {
+    setMsg('ws-action-msg', 'Select at least one managed workspace first (External host daemons are managed by systemd).', false);
+    return;
+  }
   if (action === 'delete' && !confirm(`Delete ${names.length} workspace(s)?`)) return;
-  await fetch('/api/lifecycle/v1/ws/batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, names }) });
+  setMsg('ws-action-msg', `Running ${action} on ${names.join(', ')}…`, true);
+  const r = await fetch('/api/lifecycle/v1/ws/batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, names }) });
+  const d = await r.json().catch(() => ({}));
+  const errs = d && d.errors && Object.keys(d.errors).length ? Object.entries(d.errors).map(([k, v]) => `${k}: ${v}`).join('; ') : '';
+  if (!r.ok || errs) {
+    setMsg('ws-action-msg', `Batch ${action} error: ${errs || d.error || ('HTTP ' + r.status)}`, false);
+  } else {
+    setMsg('ws-action-msg', `Batch ${action} completed for ${names.join(', ')}.`, true);
+  }
+  const allChk = document.getElementById('ws-chk-all');
+  if (allChk) allChk.checked = false;
   await refreshAll();
 }
 
@@ -2557,14 +2575,71 @@ async function submitCreateWS() {
     setMsg('cws-msg', await r.text(), false);
   }
 }
-async function wsAction(name, act) {
-  await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/${act}`, { method: 'POST' });
-  await refreshAll();
+async function wsAction(name, act, btnEl) {
+  if (btnEl) btnEl.disabled = true;
+  setMsg('ws-action-msg', `${act === 'start' ? 'Starting' : 'Stopping'} workspace ${name}…`, true);
+  try {
+    const r = await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/${act}`, { method: 'POST' });
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      setMsg('ws-action-msg', `Failed to ${act} ${name}: ${txt || ('HTTP ' + r.status)}`, false);
+      return false;
+    }
+    setMsg('ws-action-msg', `Workspace ${name} ${act === 'start' ? 'started' : 'stopped'}.`, true);
+    await refreshAll();
+    return true;
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
 }
-async function deleteWS(name) {
+function openWorkspaceIDE(evt, name, mode, targetUrl, isRunning, isManaged) {
+  if (isRunning || !isManaged) return true;
+  if (evt) evt.preventDefault();
+  let popup = null;
+  if (mode === 'browser') {
+    popup = window.open('about:blank', '_blank');
+    if (popup && popup.document) {
+      popup.document.title = `Starting ${name}…`;
+      popup.document.body.style.cssText = 'margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh';
+      popup.document.body.textContent = `Starting workspace ${name} and launching OpenVSCode Server…`;
+    }
+  }
+  (async () => {
+    setMsg('ws-action-msg', `Starting workspace ${name} before opening ${mode === 'browser' ? 'Browser IDE' : 'VS Code'}…`, true);
+    const r = await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}/start`, { method: 'POST' });
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      if (popup) try { popup.close(); } catch {}
+      setMsg('ws-action-msg', `Failed to start ${name}: ${txt || ('HTTP ' + r.status)}`, false);
+      return;
+    }
+    setMsg('ws-action-msg', `Workspace ${name} started — opening ${mode === 'browser' ? 'Browser IDE' : 'VS Code'}…`, true);
+    await refreshAll();
+    if (mode === 'browser') {
+      if (popup && !popup.closed) popup.location.href = targetUrl;
+      else window.open(targetUrl, '_blank', 'noopener');
+    } else {
+      window.location.href = targetUrl;
+    }
+  })();
+  return false;
+}
+async function deleteWS(name, btnEl) {
   if (!confirm(`Delete workspace ${name}?`)) return;
-  await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}`, { method: 'DELETE' });
-  await refreshAll();
+  if (btnEl) btnEl.disabled = true;
+  setMsg('ws-action-msg', `Deleting workspace ${name}…`, true);
+  try {
+    const r = await fetch(`/api/lifecycle/v1/ws/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      setMsg('ws-action-msg', `Failed to delete ${name}: ${txt || ('HTTP ' + r.status)}`, false);
+      return;
+    }
+    setMsg('ws-action-msg', `Deleted workspace ${name}.`, true);
+    await refreshAll();
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
 }
 function formatBuildLogEntry(e) {
   return `${e.timestamp} [${e.stage}/${e.level}] ${e.message}`;
