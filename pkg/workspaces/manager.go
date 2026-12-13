@@ -787,6 +787,12 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		effQuota = m.cfg.Quotas.EffectiveQuotaForUser(actor, groups)
 	}
 	if m.cfg.K8sStorage != nil {
+		caPubPEM := ""
+		if inPod && strings.TrimSpace(m.cfg.CAPubKeyFile) != "" {
+			if raw, rerr := os.ReadFile(m.cfg.CAPubKeyFile); rerr == nil {
+				caPubPEM = strings.TrimSpace(string(raw))
+			}
+		}
 		volSpec := K8sVolumeSpec{
 			Namespace:      userNS,
 			OwnerUPN:       actor,
@@ -799,6 +805,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			UID:            uid,
 			LabResourceCap: m.effectiveLabResourceCap(),
 			InPodAgent:     inPod,
+			CAPubKeyPEM:    caPubPEM,
 			ContainerImage: m.cfg.WorkspaceImage,
 			EffectiveQuota: effQuota,
 		}
@@ -810,15 +817,15 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			}
 			volSpec.SnapshotContentHandle = claimedSnap.SnapshotContentHandle
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, volSpec)
 		if err == nil && inPod {
-			for i := 0; i < 15; i++ {
+			for i := 0; i < 30; i++ {
 				if ip, _, gerr := m.cfg.K8sStorage.GetWorkspacePodEndpoint(ctx, userNS, name); gerr == nil && ip != "" {
 					podIP = ip
 					break
 				}
-				time.Sleep(200 * time.Millisecond)
+				time.Sleep(500 * time.Millisecond)
 			}
 		}
 		cancel()
@@ -1039,6 +1046,12 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 			sc, _ = m.effectiveStorageConfig()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		caPubPEM := ""
+		if inPod && strings.TrimSpace(m.cfg.CAPubKeyFile) != "" {
+			if raw, rerr := os.ReadFile(m.cfg.CAPubKeyFile); rerr == nil {
+				caPubPEM = strings.TrimSpace(string(raw))
+			}
+		}
 		err := m.cfg.K8sStorage.EnsureWorkspaceVolumeAndPod(ctx, K8sVolumeSpec{
 			Namespace:      ns,
 			OwnerUPN:       cp.OwnerUPN,
@@ -1051,16 +1064,17 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 			UID:            uid,
 			LabResourceCap: m.effectiveLabResourceCap(),
 			InPodAgent:     inPod,
+			CAPubKeyPEM:    caPubPEM,
 			ContainerImage: m.cfg.WorkspaceImage,
 			EffectiveQuota: effQuota,
 		})
 		if err == nil && inPod {
-			for i := 0; i < 15; i++ {
+			for i := 0; i < 30; i++ {
 				if ip, _, gerr := m.cfg.K8sStorage.GetWorkspacePodEndpoint(ctx, ns, cp.Name); gerr == nil && ip != "" {
 					podIP = ip
 					break
 				}
-				time.Sleep(200 * time.Millisecond)
+				time.Sleep(500 * time.Millisecond)
 			}
 		}
 		cancel()

@@ -98,6 +98,7 @@ type K8sVolumeSpec struct {
 	UID                   int64
 	LabResourceCap        bool
 	InPodAgent            bool
+	CAPubKeyPEM           string
 	ContainerImage        string
 	Command               []string
 	SnapshotName          string
@@ -501,23 +502,34 @@ func (p *HTTPK8sStorageProvisioner) EnsureWorkspaceVolumeAndPod(ctx context.Cont
 	// 5. Ensure isolated non-root workspace Pod with unique UID & automountServiceAccountToken=false
 	cmd := spec.Command
 	if len(cmd) == 0 {
-		cmd = []string{"sh", "-c", "echo WORKSPACE_DEDICATED_PVC_READY > /projects/.pvc-ready && sleep 86400"}
+		if spec.InPodAgent && strings.TrimSpace(spec.CAPubKeyPEM) != "" {
+			cmd = []string{
+				"sh", "-c",
+				`mkdir -p /projects /projects/.home /tmp/che && printf '%s\n' "$CHE_SSH_CA_PUBKEY" > /tmp/che/ca_ed25519.pub && exec /usr/local/bin/che-agent --ssh-addr 0.0.0.0:2222 --http-addr 127.0.0.1:13333 --ca-pubkey-file /tmp/che/ca_ed25519.pub --host-key-file /projects/.home/ssh_host_ed25519 --owner-upn "$CHE_WORKSPACE_OWNER_UPN" --workspace "$CHE_WORKSPACE_NAME" --namespace "$CHE_WORKSPACE_NAMESPACE" --workdir /projects`,
+			}
+		} else {
+			cmd = []string{"sh", "-c", "echo WORKSPACE_DEDICATED_PVC_READY > /projects/.pvc-ready && sleep 86400"}
+		}
+	}
+	envVars := []map[string]string{
+		{"name": "HOME", "value": "/projects/.home"},
+		{"name": "CHE_WORKSPACE_NAME", "value": spec.Workspace},
+		{"name": "CHE_WORKSPACE_NAMESPACE", "value": spec.Namespace},
+		{"name": "CHE_WORKSPACE_OWNER_UPN", "value": spec.OwnerUPN},
+		{"name": "CHE_IDE_BASE_PATH", "value": "/ide/" + spec.Workspace},
+	}
+	if pub := strings.TrimSpace(spec.CAPubKeyPEM); pub != "" {
+		envVars = append(envVars, map[string]string{"name": "CHE_SSH_CA_PUBKEY", "value": pub})
 	}
 	container := map[string]any{
-		"name":      "workspace",
-		"image":     spec.ContainerImage,
-		"command":   cmd,
-		"resources": PodContainerResources(spec.CPU, spec.MemoryGiB, spec.LabResourceCap),
-		"env": []map[string]string{
-			{"name": "HOME", "value": "/home/dev"},
-			{"name": "CHE_WORKSPACE_NAME", "value": spec.Workspace},
-			{"name": "CHE_WORKSPACE_OWNER_UPN", "value": spec.OwnerUPN},
-			{"name": "CHE_IDE_BASE_PATH", "value": "/ide/" + spec.Workspace},
-		},
+		"name":            "workspace",
+		"image":           spec.ContainerImage,
+		"imagePullPolicy": "IfNotPresent",
+		"command":         cmd,
+		"resources":       PodContainerResources(spec.CPU, spec.MemoryGiB, spec.LabResourceCap),
+		"env":             envVars,
 		"volumeMounts": []map[string]string{
-			{"name": "workspace-storage", "mountPath": "/projects", "subPath": "projects"},
-			{"name": "workspace-storage", "mountPath": "/home/dev/.vscode-server", "subPath": "vscode-server"},
-			{"name": "workspace-storage", "mountPath": "/home/dev/.cache", "subPath": "cache"},
+			{"name": "workspace-storage", "mountPath": "/projects"},
 		},
 		"securityContext": map[string]any{
 			"runAsNonRoot":             true,

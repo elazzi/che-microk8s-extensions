@@ -75,6 +75,7 @@ type lifecycleConfig struct {
 	StorageClass        string
 	LabResourceCap      bool
 	AgentExecMode       string
+	WorkspaceImage      string
 	DatabaseMode        string
 	DatabaseURL         string
 	ReplicaID           string
@@ -352,6 +353,7 @@ func buildLifecycleHandler(cfg lifecycleConfig, deps lifecycleDeps) (*lifecycleA
 		StorageClass:       cfg.StorageClass,
 		LabResourceCap:     cfg.LabResourceCap || cfg.DryRun,
 		AgentExecutionMode: cfg.AgentExecMode,
+		WorkspaceImage:     cfg.WorkspaceImage,
 		K8sStorage:         deps.K8sStorage,
 		Prebuilds:          a.prebuildPool,
 		Templates:          a.templateReg,

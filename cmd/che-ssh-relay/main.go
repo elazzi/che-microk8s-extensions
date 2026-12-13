@@ -198,14 +198,21 @@ func buildHandler(cfg relayConfig) (*sshrelay.Relay, http.Handler, string, strin
 		if resp, err := doLifecycleGet("/v1/ws/" + url.PathEscape(key)); err == nil {
 			if resp.StatusCode == http.StatusOK {
 				var doc struct {
-					Name     string `json:"name"`
-					OwnerUPN string `json:"owner_upn"`
-					PodIP    string `json:"pod_ip"`
-					SSHPort  int    `json:"ssh_port"`
+					Name      string `json:"name"`
+					OwnerUPN  string `json:"owner_upn"`
+					AgentMode string `json:"agent_mode"`
+					PodIP     string `json:"pod_ip"`
+					SSHPort   int    `json:"ssh_port"`
 				}
 				if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&doc) == nil && doc.Name != "" {
 					host := strings.TrimSpace(doc.PodIP)
 					if host == "" {
+						// Fail closed for in-pod workspaces: NEVER fall back to host 127.0.0.1!
+						if strings.EqualFold(strings.TrimSpace(doc.AgentMode), "in-pod") {
+							_ = resp.Body.Close()
+							cache.Store(key, cachedEndpoint{found: false, expiresAt: now.Add(500 * time.Millisecond)})
+							return sshrelay.Endpoint{}, false
+						}
 						host = "127.0.0.1"
 					}
 					port := doc.SSHPort

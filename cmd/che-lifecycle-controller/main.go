@@ -65,6 +65,7 @@ func parseConfig(args []string, errOut io.Writer) (lifecycleConfig, error) {
 	fs.StringVar(&c.StorageClass, "workspace-storage-class", envFirstOrDefault([]string{"CHE_WORKSPACE_STORAGE_CLASS"}, "powerstore-ext4"), "Kubernetes StorageClass used for dedicated per-workspace ReadWriteOnce PVCs (Deployment Settings override this live)")
 	fs.BoolVar(&c.LabResourceCap, "lab-resource-cap", envBool("CHE_LAB_RESOURCE_CAP", false), "Cap K8s workspace Pod container requests/limits to 500m/256Mi for single-node lab VMs")
 	fs.StringVar(&c.AgentExecMode, "agent-execution-mode", envFirstOrDefault([]string{"CHE_AGENT_EXECUTION_MODE"}, "local-process"), "Workspace che-agent execution mode: in-pod (multi-node 300-user cluster) or local-process")
+	fs.StringVar(&c.WorkspaceImage, "workspace-image", envFirstOrDefault([]string{"CHE_WORKSPACE_IMAGE"}, ""), "Container image used for isolated in-pod Kubernetes workspaces")
 	fs.StringVar(&c.DatabaseMode, "database-mode", envFirstOrDefault([]string{"CHE_DATABASE_MODE"}, "file"), "Control-plane persistence mode: file (single-node default) or postgres (3+ replica HA)")
 	fs.StringVar(&c.DatabaseURL, "database-url", os.Getenv("CHE_DATABASE_URL"), "PostgreSQL connection URL when --database-mode=postgres (fails closed if unreachable)")
 	fs.StringVar(&c.ReplicaID, "replica-id", envFirstOrDefault([]string{"CHE_REPLICA_ID", "HOSTNAME"}, "che-lifecycle-0"), "Unique replica identifier used for distributed HA leader leases")

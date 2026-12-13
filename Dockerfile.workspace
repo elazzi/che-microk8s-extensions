@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: EPL-2.0
+# Isolated per-workspace non-root container image with embedded che-agent.
+# Supports arbitrary kernel UIDs in [100000, 599999] under restricted PodSecurity.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -y && \
+    apt-get install -y --no-install-recommends \
+      bash ca-certificates curl git gzip openssh-client python3 tar && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /projects /home/dev/.vscode-server /home/dev/.cache /tmp/che && \
+    chmod 0777 /projects /home/dev /home/dev/.vscode-server /home/dev/.cache /tmp/che
+
+COPY bin/che-agent /usr/local/bin/che-agent
+RUN chmod 0755 /usr/local/bin/che-agent
+
+ENV HOME=/home/dev
+WORKDIR /projects
+EXPOSE 2222 3100
