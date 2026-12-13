@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: EPL-2.0
+# Python 3.12 Enterprise Workspace Image (python3, venv, pip, build-essential, sqlite3).
+# Inherits che-agent, OpenVSCode Server, openssh-sftp-server, and arbitrary UID [100000, 599999] support.
+ARG BASE_IMAGE=docker.io/library/che-workspace:v2.0.2
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PIP_NO_CACHE_DIR=1
+ENV PYTHONDONTWRITEBYTECODE=1
+
+RUN apt-get update -y && \
+    apt-get install -y --no-install-recommends \
+      python3 python3-pip python3-venv python3-dev build-essential pkg-config sqlite3 && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /home/dev/.local/bin /home/dev/.cache/pip && \
+    chmod -R 0777 /home/dev/.local /home/dev/.cache/pip
+
+ENV PATH="/home/dev/.local/bin:${PATH}"
+WORKDIR /projects
+EXPOSE 2222 3100

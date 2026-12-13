@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: EPL-2.0
+# Node.js 22 LTS & TypeScript Enterprise Workspace Image.
+# Inherits che-agent, OpenVSCode Server, openssh-sftp-server, and arbitrary UID [100000, 599999] support.
+ARG BASE_IMAGE=docker.io/library/che-workspace:v2.0.2
+FROM ${BASE_IMAGE}
+
+ARG NODE_VERSION=22.14.0
+ENV DEBIAN_FRONTEND=noninteractive
+ENV NPM_CONFIG_CACHE=/home/dev/.cache/npm
+ENV PATH="/usr/local/node/bin:/home/dev/.npm-global/bin:${PATH}"
+
+RUN curl -fsSL --retry 3 --retry-delay 2 \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+      | tar -xJ -C /usr/local && \
+    ln -s "/usr/local/node-v${NODE_VERSION}-linux-x64" /usr/local/node && \
+    mkdir -p /home/dev/.cache/npm /home/dev/.npm-global && \
+    chmod -R 0777 /home/dev/.cache/npm /home/dev/.npm-global
+
+WORKDIR /projects
+EXPOSE 2222 3100

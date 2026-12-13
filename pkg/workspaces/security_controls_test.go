@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/elazzi/che-microk8s-extensions/pkg/audit"
+	"github.com/elazzi/che-microk8s-extensions/pkg/store"
 	"github.com/elazzi/che-microk8s-extensions/pkg/templates"
 )
 
@@ -158,5 +159,197 @@ func TestImageRegistryAllowlistAndStopByOwner(t *testing.T) {
 	}
 	if !strings.EqualFold(bobWS.Status, "running") {
 		t.Fatalf("expected %s still running, got %s", bobCreated.Name, bobWS.Status)
+	}
+}
+
+func TestManager_CASConflictReloadMergeRetry(t *testing.T) {
+	st, err := store.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	tpls := templates.NewRegistry(nil)
+	if _, err := tpls.Publish(templates.TemplateVersion{
+		TemplateName:       "cas-tpl",
+		Version:            "v1",
+		AllowedEntraGroups: []string{"devs"},
+	}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	rep1 := NewManager(Config{
+		WorkspacesRoot: t.TempDir(),
+		Templates:      tpls,
+		Persister:      st,
+	})
+	rep2 := NewManager(Config{
+		WorkspacesRoot: t.TempDir(),
+		Templates:      tpls,
+		Persister:      st,
+	})
+
+	ws1, err := rep1.Create(CreateRequest{Name: "alpha", TemplateName: "cas-tpl"}, "alice@corp.internal", []string{"devs"})
+	if err != nil {
+		t.Fatalf("rep1.Create: %v", err)
+	}
+	// rep2 still holds stale lastRev=0; CAS must detect conflict, reload ws1, merge ws2, and succeed without losing ws1.
+	ws2, err := rep2.Create(CreateRequest{Name: "beta", TemplateName: "cas-tpl"}, "bob@corp.internal", []string{"devs"})
+	if err != nil {
+		t.Fatalf("rep2.Create: %v", err)
+	}
+	if _, ok := rep2.Get(ws1.Name); !ok {
+		t.Fatalf("CAS conflict lost ws1 %q on rep2", ws1.Name)
+	}
+	if _, ok := rep2.Get(ws2.Name); !ok {
+		t.Fatalf("missing ws2 %q on rep2", ws2.Name)
+	}
+	// Verify shared store contains both workspaces.
+	var stored map[string]*Workspace
+	if _, ok, err := st.LoadVersionedJSON("workspaces", &stored); err != nil || !ok || len(stored) != 2 {
+		t.Fatalf("expected 2 merged workspaces in store, got len=%d ok=%v err=%v", len(stored), ok, err)
+	}
+}
+
+func TestHTTP_CreateRateLimitReturns429AndAudits(t *testing.T) {
+	auditLog, err := audit.NewLogger(audit.Config{})
+	if err != nil {
+		t.Fatalf("audit.NewLogger: %v", err)
+	}
+	tpls := templates.NewRegistry(nil)
+	if _, err := tpls.Publish(templates.TemplateVersion{
+		TemplateName:       "rl-tpl",
+		Version:            "v1",
+		AllowedEntraGroups: []string{"devs"},
+	}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	mgr := NewManager(Config{
+		WorkspacesRoot:        t.TempDir(),
+		Templates:             tpls,
+		Audit:                 auditLog,
+		CreateRateLimitPerMin: 2,
+	})
+	h := mgr.HTTPHandler()
+
+	postCreate := func(actor, name string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(CreateRequest{Name: name, TemplateName: "rl-tpl"})
+		req := httptest.NewRequest(http.MethodPost, "/v1/ws", bytes.NewReader(body))
+		req.Header.Set("X-Forwarded-Email", actor)
+		req.Header.Set("X-Forwarded-Groups", "devs")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := postCreate("alice@corp.internal", "rl-one"); rec.Code != http.StatusCreated {
+		t.Fatalf("1st create: expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := postCreate("alice@corp.internal", "rl-two"); rec.Code != http.StatusCreated {
+		t.Fatalf("2nd create: expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// 3rd create within 1 minute for Alice must be rate-limited (HTTP 429 + Retry-After).
+	rec429 := postCreate("alice@corp.internal", "rl-three")
+	if rec429.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd create: expected 429, got %d: %s", rec429.Code, rec429.Body.String())
+	}
+	if rec429.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 response")
+	}
+	// Bob has an independent per-UPN bucket and must still succeed.
+	if recBob := postCreate("bob@corp.internal", "rl-bob"); recBob.Code != http.StatusCreated {
+		t.Fatalf("Bob create: expected 201, got %d: %s", recBob.Code, recBob.Body.String())
+	}
+	// Verify audit event workspace.create.rate_limited was recorded.
+	foundAudit := false
+	for _, ev := range auditLog.Recent(20, audit.Filter{}) {
+		if ev.Action == "workspace.create.rate_limited" && ev.Actor == "alice@corp.internal" && ev.Outcome == "denied" {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatal("expected workspace.create.rate_limited audit event")
+	}
+}
+
+func TestGetWorkspacePodHealth_OOMAndImagePullBackOff(t *testing.T) {
+	var podJSON atomic.Value
+	podJSON.Store(`{
+		"status": {
+			"phase": "Running",
+			"containerStatuses": [{
+				"ready": false,
+				"restartCount": 3,
+				"state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off 40s restarting failed container"}},
+				"lastState": {"terminated": {"reason": "OOMKilled", "message": "memory limit exceeded"}}
+			}]
+		}
+	}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pods/ws-") && r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(podJSON.Load().(string)))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	prov, err := NewHTTPK8sStorageProvisioner(srv.URL, "test-token", true, "")
+	if err != nil {
+		t.Fatalf("NewHTTPK8sStorageProvisioner: %v", err)
+	}
+	ns := UserNamespaceForUPN("alice@corp.internal")
+	h1, err := prov.GetWorkspacePodHealth(context.Background(), ns, "alice-123456-demo")
+	if err != nil {
+		t.Fatalf("GetWorkspacePodHealth OOM: %v", err)
+	}
+	if !h1.OOMKilled || h1.RestartCount != 3 || h1.Reason != "CrashLoopBackOff" || h1.Healthy {
+		t.Fatalf("unexpected OOM health: %+v", h1)
+	}
+
+	// Switch to healthy Running pod.
+	podJSON.Store(`{
+		"status": {
+			"phase": "Running",
+			"containerStatuses": [{"ready": true, "restartCount": 0}]
+		}
+	}`)
+	h2, err := prov.GetWorkspacePodHealth(context.Background(), ns, "alice-123456-demo")
+	if err != nil {
+		t.Fatalf("GetWorkspacePodHealth healthy: %v", err)
+	}
+	if !h2.Healthy || !h2.Ready || h2.OOMKilled {
+		t.Fatalf("expected healthy pod, got %+v", h2)
+	}
+
+	// Verify HTTP GET /v1/ws/<name>/health enforces owner/admin ACL.
+	tpls := templates.NewRegistry(nil)
+	_, _ = tpls.Publish(templates.TemplateVersion{TemplateName: "h-tpl", Version: "v1", AllowedEntraGroups: []string{"devs"}})
+	mgr := NewManager(Config{WorkspacesRoot: t.TempDir(), Templates: tpls})
+	ws, err := mgr.Create(CreateRequest{Name: "health-demo", TemplateName: "h-tpl"}, "alice@corp.internal", []string{"devs"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	handler := mgr.HTTPHandler()
+
+	reqBob := httptest.NewRequest(http.MethodGet, "/v1/ws/"+ws.Name+"/health", nil)
+	reqBob.Header.Set("X-Forwarded-Email", "bob@corp.internal")
+	reqBob.Header.Set("X-Che-Role", "developer")
+	recBob := httptest.NewRecorder()
+	handler.ServeHTTP(recBob, reqBob)
+	if recBob.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-owner health check, got %d", recBob.Code)
+	}
+
+	reqAlice := httptest.NewRequest(http.MethodGet, "/v1/ws/"+ws.Name+"/health", nil)
+	reqAlice.Header.Set("X-Forwarded-Email", "alice@corp.internal")
+	reqAlice.Header.Set("X-Che-Role", "developer")
+	recAlice := httptest.NewRecorder()
+	handler.ServeHTTP(recAlice, reqAlice)
+	if recAlice.Code != http.StatusOK {
+		t.Fatalf("expected 200 for owner health check, got %d: %s", recAlice.Code, recAlice.Body.String())
+	}
+	var got PodHealth
+	if err := json.Unmarshal(recAlice.Body.Bytes(), &got); err != nil || got.Phase != "Running" || !got.Healthy {
+		t.Fatalf("unexpected health payload: %s (err=%v)", recAlice.Body.String(), err)
 	}
 }

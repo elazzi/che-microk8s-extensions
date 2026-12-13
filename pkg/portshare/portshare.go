@@ -49,6 +49,11 @@ type versionedKeyValuePersister interface {
 	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
 }
 
+type casKeyValuePersister interface {
+	versionedKeyValuePersister
+	CompareAndSwapJSON(key string, expectedRev uint64, val any) (uint64, error)
+}
+
 // ShareGrant binds a short share ID to a workspace pod IPv4 + target port and ACL.
 type ShareGrant struct {
 	ID                 string     `json:"id"`
@@ -206,12 +211,52 @@ func (m *Manager) SetStateFile(path string) error {
 }
 
 func (m *Manager) persistLocked() {
+	m.persistMutationLocked(nil)
+}
+
+func (m *Manager) persistMutationLocked(apply func(grants map[string]*ShareGrant)) {
+	if apply != nil {
+		apply(m.grants)
+	}
 	if m.persister != nil {
-		_ = m.persister.SaveJSON("shares", m.grants)
-		if vp, ok := m.persister.(versionedKeyValuePersister); ok {
-			if rev, found, err := vp.PeekRevision("shares"); err == nil && found {
+		if cp, ok := m.persister.(casKeyValuePersister); ok && apply != nil {
+			const maxCASAttempts = 5
+			saved := false
+			for attempt := 0; attempt < maxCASAttempts; attempt++ {
+				newRev, err := cp.CompareAndSwapJSON("shares", m.lastRev, m.grants)
+				if err == nil {
+					m.lastRev = newRev
+					m.lastSync = time.Now()
+					saved = true
+					break
+				}
+				var fresh map[string]*ShareGrant
+				rev, found, loadErr := cp.LoadVersionedJSON("shares", &fresh)
+				if loadErr != nil {
+					break
+				}
+				if found && fresh != nil {
+					m.grants = fresh
+				} else {
+					m.grants = make(map[string]*ShareGrant)
+				}
 				m.lastRev = rev
-				m.lastSync = time.Now()
+				apply(m.grants)
+			}
+			if !saved {
+				_ = m.persister.SaveJSON("shares", m.grants)
+				if rev, found, err := cp.PeekRevision("shares"); err == nil && found {
+					m.lastRev = rev
+					m.lastSync = time.Now()
+				}
+			}
+		} else {
+			_ = m.persister.SaveJSON("shares", m.grants)
+			if vp, ok := m.persister.(versionedKeyValuePersister); ok {
+				if rev, found, err := vp.PeekRevision("shares"); err == nil && found {
+					m.lastRev = rev
+					m.lastSync = time.Now()
+				}
 			}
 		}
 	}
@@ -380,8 +425,10 @@ func (m *Manager) Upsert(g ShareGrant) (*ShareGrant, error) {
 
 	cp := cloneGrant(g)
 	m.mu.Lock()
-	m.grants[cp.ID] = &cp
-	m.persistLocked()
+	m.persistMutationLocked(func(grants map[string]*ShareGrant) {
+		c := cloneGrant(cp)
+		grants[c.ID] = &c
+	})
 	m.mu.Unlock()
 
 	if m.audit != nil {
@@ -444,8 +491,9 @@ func (m *Manager) Delete(id string) bool {
 	if _, ok := m.grants[id]; !ok {
 		return false
 	}
-	delete(m.grants, id)
-	m.persistLocked()
+	m.persistMutationLocked(func(grants map[string]*ShareGrant) {
+		delete(grants, id)
+	})
 	return true
 }
 

@@ -4,11 +4,10 @@
 // each ReadWriteOnce workspace PVC to a dedicated sparse ext4 disk image
 // (<nfs-root>/disks/<volume-id>.img) loop-mounted directly on the worker node.
 //
-// Benefits over direct NFS folder mapping:
-//   - Local Linux VFS & ext4 page-cache for metadata-heavy dev workloads
-//     (VS Code Server extraction, Maven ~/.m2, node_modules, git, IntelliJ indexing)
-//   - Hard filesystem-level disk quota equal to the PVC size (sparse on NFS)
-//   - Seamless cross-node workspace mobility (umount on stop, loop-mount on start)
+// Resilience & Capability features:
+//   - Atomic per-volume NFS lockfile (<vol>.lock) preventing split-brain dual mounts
+//   - Non-interactive e2fsck -p journal replay/repair before every loop mount
+//   - Online grow-only ControllerExpandVolume (truncate + e2fsck -f -p + resize2fs)
 //   - Keeps per-user <user>-<hash8>-che namespaces 100% PodSecurity=restricted!
 
 package main
@@ -16,6 +15,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -39,6 +39,7 @@ const (
 	driverVersion = "v2.0.2"
 	defaultSizeB  = 10 << 30 // 10 GiB
 	minSizeB      = 1 << 30  // 1 GiB
+	defaultLockTT = 10 * time.Minute
 )
 
 var validVolID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
@@ -53,12 +54,34 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 
+type volumeLock struct {
+	NodeID    string    `json:"node_id"`
+	VolumeID  string    `json:"volume_id"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type csiDriver struct {
 	nodeID      string
 	nfsSource   string // e.g. "10.50.10.121:/srv/che-shared-nfs"
 	nfsMountDir string // e.g. "/var/lib/che-nfs-ext4/nfs"
+	lockTTL     time.Duration
 	runner      cmdRunner
+	clock       func() time.Time
 	mu          sync.Mutex
+}
+
+func (d *csiDriver) now() time.Time {
+	if d.clock != nil {
+		return d.clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (d *csiDriver) effectiveLockTTL() time.Duration {
+	if d.lockTTL > 0 {
+		return d.lockTTL
+	}
+	return defaultLockTT
 }
 
 func (d *csiDriver) disksDir() string {
@@ -71,6 +94,67 @@ func (d *csiDriver) imgPath(volID string) (string, error) {
 		return "", fmt.Errorf("invalid volume_id %q", volID)
 	}
 	return filepath.Join(d.disksDir(), volID+".img"), nil
+}
+
+func (d *csiDriver) lockPath(volID string) (string, error) {
+	img, err := d.imgPath(volID)
+	if err != nil {
+		return "", err
+	}
+	return img + ".lock", nil
+}
+
+// acquireVolumeLock atomically creates <vol>.img.lock to prevent split-brain dual
+// mounts across worker nodes. Re-acquires cleanly if owned by the same node or if
+// the previous holder's lock expired past lockTTL after a hard node crash.
+func (d *csiDriver) acquireVolumeLock(volID string) error {
+	lp, err := d.lockPath(volID)
+	if err != nil {
+		return err
+	}
+	now := d.now()
+	payload, _ := json.Marshal(volumeLock{
+		NodeID:    d.nodeID,
+		VolumeID:  volID,
+		UpdatedAt: now,
+	})
+	f, err := os.OpenFile(lp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err == nil {
+		_, _ = f.Write(payload)
+		_ = f.Close()
+		return nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create lockfile %s: %w", lp, err)
+	}
+	raw, rerr := os.ReadFile(lp)
+	if rerr == nil {
+		var existing volumeLock
+		if json.Unmarshal(raw, &existing) == nil {
+			if existing.NodeID != d.nodeID && now.Sub(existing.UpdatedAt) < d.effectiveLockTTL() {
+				return fmt.Errorf("volume %q is locked by node %q (acquired %s ago)", volID, existing.NodeID, now.Sub(existing.UpdatedAt).Round(time.Second))
+			}
+			if existing.NodeID != d.nodeID {
+				log.Printf("che-nfs-ext4-csi: reclaiming stale lock for %s from crashed node %s", volID, existing.NodeID)
+			}
+		}
+	}
+	return os.WriteFile(lp, payload, 0o644)
+}
+
+func (d *csiDriver) releaseVolumeLock(volID string) {
+	lp, err := d.lockPath(volID)
+	if err != nil {
+		return
+	}
+	raw, err := os.ReadFile(lp)
+	if err == nil {
+		var existing volumeLock
+		if json.Unmarshal(raw, &existing) == nil && existing.NodeID != "" && existing.NodeID != d.nodeID {
+			return // never delete another live node's lock
+		}
+	}
+	_ = os.Remove(lp)
 }
 
 func isMounted(target string) bool {
@@ -101,6 +185,25 @@ func (d *csiDriver) ensureNFSMounted(ctx context.Context) error {
 	return os.MkdirAll(d.disksDir(), 0o755)
 }
 
+// runE2fsck replays any dirty ext4 journal after a hard node crash.
+// Exit codes 0 (clean) and 1 (errors safely corrected) are accepted; >= 4 fails closed.
+func (d *csiDriver) runE2fsck(ctx context.Context, img string, force bool) error {
+	args := []string{"-p", img}
+	if force {
+		args = []string{"-f", "-p", img}
+	}
+	out, err := d.runner.Run(ctx, "e2fsck", args...)
+	if err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && (exitErr.ExitCode() == 1 || exitErr.ExitCode() == 2) {
+		log.Printf("che-nfs-ext4-csi: e2fsck repaired journal/metadata on %s (exit=%d)", img, exitErr.ExitCode())
+		return nil
+	}
+	return fmt.Errorf("e2fsck %s failed: %v: %s", img, err, strings.TrimSpace(string(out)))
+}
+
 func (d *csiDriver) ensureExt4Image(ctx context.Context, volID string, sizeBytes int64) (string, error) {
 	if sizeBytes < minSizeB {
 		sizeBytes = defaultSizeB
@@ -129,14 +232,12 @@ func (d *csiDriver) ensureExt4Image(ctx context.Context, volID string, sizeBytes
 	}
 	_ = f.Close()
 
-	// Format sparse ext4 with 0% reserved blocks and root dir owned/writable by arbitrary non-root UIDs [100000, 599999].
 	out, err := d.runner.Run(ctx, "mkfs.ext4", "-F", "-m", "0", "-q", "-E", "root_owner=0:0", tmpImg)
 	if err != nil {
 		_ = os.Remove(tmpImg)
 		return "", fmt.Errorf("mkfs.ext4 %s: %v: %s", tmpImg, err, strings.TrimSpace(string(out)))
 	}
 
-	// Briefly loop-mount to chmod 0777 root directory so non-root restricted pods can write immediately.
 	initMnt, err := os.MkdirTemp("", "che-ext4-init-*")
 	if err == nil {
 		if mOut, mErr := d.runner.Run(ctx, "mount", "-t", "ext4", "-o", "loop", tmpImg, initMnt); mErr == nil {
@@ -156,6 +257,41 @@ func (d *csiDriver) ensureExt4Image(ctx context.Context, volID string, sizeBytes
 	return img, nil
 }
 
+// expandExt4Image grows an existing sparse ext4 disk image cleanly (never shrinks).
+func (d *csiDriver) expandExt4Image(ctx context.Context, volID string, newSizeBytes int64) (int64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if newSizeBytes < minSizeB {
+		return 0, fmt.Errorf("requested capacity %d below minimum %d", newSizeBytes, minSizeB)
+	}
+	if err := d.ensureNFSMounted(ctx); err != nil {
+		return 0, err
+	}
+	img, err := d.imgPath(volID)
+	if err != nil {
+		return 0, err
+	}
+	st, err := os.Stat(img)
+	if err != nil {
+		return 0, fmt.Errorf("stat disk image %s: %w", img, err)
+	}
+	if st.Size() >= newSizeBytes {
+		return st.Size(), nil
+	}
+	if err := os.Truncate(img, newSizeBytes); err != nil {
+		return 0, fmt.Errorf("truncate expand %s: %w", img, err)
+	}
+	if err := d.runE2fsck(ctx, img, true); err != nil {
+		return 0, err
+	}
+	if out, err := d.runner.Run(ctx, "resize2fs", img); err != nil {
+		return 0, fmt.Errorf("resize2fs %s: %v: %s", img, err, strings.TrimSpace(string(out)))
+	}
+	log.Printf("che-nfs-ext4-csi: expanded ext4 disk image %s (%d GiB -> %d GiB)", img, st.Size()>>30, newSizeBytes>>30)
+	return newSizeBytes, nil
+}
+
 func (d *csiDriver) deleteExt4Image(ctx context.Context, volID string) error {
 	if err := d.ensureNFSMounted(ctx); err != nil {
 		return err
@@ -164,6 +300,7 @@ func (d *csiDriver) deleteExt4Image(ctx context.Context, volID string) error {
 	if err != nil {
 		return err
 	}
+	d.releaseVolumeLock(volID)
 	if err := os.Remove(img); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove disk image %s: %w", img, err)
 	}
@@ -182,14 +319,23 @@ func (d *csiDriver) publishVolume(ctx context.Context, volID, targetPath string)
 	if err != nil {
 		return err
 	}
+	if err := d.acquireVolumeLock(volID); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(targetPath, 0o777); err != nil {
+		d.releaseVolumeLock(volID)
 		return fmt.Errorf("mkdir target_path %s: %w", targetPath, err)
 	}
 	if isMounted(targetPath) {
 		return nil
 	}
+	if err := d.runE2fsck(ctx, img, false); err != nil {
+		d.releaseVolumeLock(volID)
+		return err
+	}
 	out, err := d.runner.Run(ctx, "mount", "-t", "ext4", "-o", "loop,noatime", img, targetPath)
 	if err != nil {
+		d.releaseVolumeLock(volID)
 		return fmt.Errorf("loop-mount %s -> %s: %v: %s", img, targetPath, err, strings.TrimSpace(string(out)))
 	}
 	_ = os.Chmod(targetPath, 0o777)
@@ -211,6 +357,7 @@ func (d *csiDriver) unpublishVolume(ctx context.Context, volID, targetPath strin
 		}
 		log.Printf("che-nfs-ext4-csi: unmounted %s (volume=%s)", targetPath, volID)
 	}
+	d.releaseVolumeLock(volID)
 	_ = os.Remove(targetPath)
 	return nil
 }
@@ -362,23 +509,24 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Identity/GetPluginCapabilities":
-		// PluginCapability { service: Service { type: CONTROLLER_SERVICE(1) } }
-		svc := appendInt64Field(nil, 1, 1)
+		svc := appendInt64Field(nil, 1, 1) // CONTROLLER_SERVICE
 		capMsg := appendBytesField(nil, 1, svc)
 		resp := appendBytesField(nil, 1, capMsg)
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Identity/Probe":
-		// BoolValue { value: true }
 		bv := appendInt64Field(nil, 1, 1)
 		resp := appendBytesField(nil, 1, bv)
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Controller/ControllerGetCapabilities":
-		// ControllerServiceCapability { rpc: RPC { type: CREATE_DELETE_VOLUME(1) } }
-		rpc := appendInt64Field(nil, 1, 1)
-		capMsg := appendBytesField(nil, 1, rpc)
-		resp := appendBytesField(nil, 1, capMsg)
+		// CREATE_DELETE_VOLUME (1) + EXPAND_VOLUME (9)
+		var resp []byte
+		for _, rpcType := range []int64{1, 9} {
+			rpc := appendInt64Field(nil, 1, rpcType)
+			capMsg := appendBytesField(nil, 1, rpc)
+			resp = appendBytesField(resp, 1, capMsg)
+		}
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Controller/CreateVolume":
@@ -409,6 +557,31 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		vol = appendInt64Field(vol, 1, capBytes)
 		vol = appendStringField(vol, 2, name)
 		resp := appendBytesField(nil, 1, vol)
+		writeGRPCResponse(w, resp, 0, "")
+
+	case "/csi.v1.Controller/ControllerExpandVolume":
+		var volID string
+		var reqBytesCap int64
+		for _, f := range fields {
+			if f.num == 1 && f.wireType == 2 {
+				volID = string(f.bytes)
+			} else if f.num == 2 && f.wireType == 2 {
+				if sub, err := decodeFields(f.bytes); err == nil {
+					for _, sf := range sub {
+						if sf.num == 1 && sf.wireType == 0 && int64(sf.varint) > 0 {
+							reqBytesCap = int64(sf.varint)
+						}
+					}
+				}
+			}
+		}
+		newCap, err := d.expandExt4Image(r.Context(), volID, reqBytesCap)
+		if err != nil {
+			writeGRPCResponse(w, nil, 13, err.Error())
+			return
+		}
+		// ControllerExpandVolumeResponse { capacity_bytes: 1, node_expansion_required: 2 (false) }
+		resp := appendInt64Field(nil, 1, newCap)
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Controller/DeleteVolume":
@@ -468,10 +641,12 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	var endpoint, nodeID, nfsSource, nfsMountDir string
+	var lockTTL time.Duration
 	flag.StringVar(&endpoint, "endpoint", "/csi/csi.sock", "CSI Unix domain socket path")
 	flag.StringVar(&nodeID, "node-id", os.Getenv("NODE_NAME"), "Kubernetes node name")
 	flag.StringVar(&nfsSource, "nfs-source", os.Getenv("CHE_NFS_SOURCE"), "NFSv4 export (e.g. 10.50.10.121:/srv/che-shared-nfs)")
 	flag.StringVar(&nfsMountDir, "nfs-mount-dir", "/var/lib/che-nfs-ext4/nfs", "Local node mountpoint for NFSv4 export")
+	flag.DurationVar(&lockTTL, "lock-ttl", defaultLockTT, "Stale volume lock expiration for crash recovery")
 	flag.Parse()
 
 	sockPath := strings.TrimPrefix(endpoint, "unix://")
@@ -491,6 +666,7 @@ func main() {
 		nodeID:      nodeID,
 		nfsSource:   nfsSource,
 		nfsMountDir: nfsMountDir,
+		lockTTL:     lockTTL,
 		runner:      execRunner{},
 	}
 
@@ -512,7 +688,7 @@ func main() {
 		_ = srv.Shutdown(sctx)
 	}()
 
-	log.Printf("che-nfs-ext4-csi %s listening on unix://%s (node=%s nfs=%s)", driverVersion, sockPath, nodeID, nfsSource)
+	log.Printf("che-nfs-ext4-csi %s listening on unix://%s (node=%s nfs=%s lockTTL=%s)", driverVersion, sockPath, nodeID, nfsSource, lockTTL)
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("che-nfs-ext4-csi: serve: %v", err)
 	}

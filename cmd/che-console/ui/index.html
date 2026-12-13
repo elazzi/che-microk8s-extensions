@@ -3017,7 +3017,21 @@ async function openLogsFor(ws) {
   document.getElementById('log-drawer').classList.add('open');
   const seenSeq = new Set();
   const lines = [];
-  const logs = await getJSON('/api/lifecycle/v1/builds/logs?workspace=' + encodeURIComponent(ws), []);
+  const [logs, health] = await Promise.all([
+    getJSON('/api/lifecycle/v1/builds/logs?workspace=' + encodeURIComponent(ws), []),
+    getJSON('/api/lifecycle/v1/ws/' + encodeURIComponent(ws) + '/health', null),
+  ]);
+  if (health && health.phase) {
+    const flags = [];
+    if (health.oom_killed) flags.push('⚠ OOMKilled');
+    if (health.reason && health.reason !== 'NotRunning') flags.push(health.reason);
+    if (health.restart_count > 0) flags.push(`restarts=${health.restart_count}`);
+    const summary = `[pod-health] phase=${health.phase} ready=${!!health.ready}${flags.length ? ' · ' + flags.join(' · ') : ''}${health.message ? ' — ' + health.message : ''}`;
+    lines.push(summary);
+    document.getElementById('log-src').textContent = (health.oom_killed || !health.healthy)
+      ? `⚠ ${health.oom_killed ? 'OOMKilled' : (health.reason || health.phase)} (restarts: ${health.restart_count || 0})`
+      : `Pod ${health.phase} · /v1/builds/logs?workspace=${ws}`;
+  }
   for (const e of (Array.isArray(logs) ? logs : [])) {
     if (e && e.seq) seenSeq.add(e.seq);
     if (e) lines.push(formatBuildLogEntry(e));

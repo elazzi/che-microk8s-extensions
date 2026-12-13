@@ -467,3 +467,35 @@ func TestManager_MaxVisibilityCeiling(t *testing.T) {
 		t.Fatalf("owner share under group ceiling failed: %v", err)
 	}
 }
+
+func TestManager_CASConflictReloadMergeRetry(t *testing.T) {
+	st, err := store.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	rep1 := NewManager(nil, nil)
+	rep2 := NewManager(nil, nil)
+	if err := rep1.SetPersister(st); err != nil {
+		t.Fatalf("rep1.SetPersister: %v", err)
+	}
+	if err := rep2.SetPersister(st); err != nil {
+		t.Fatalf("rep2.SetPersister: %v", err)
+	}
+	if _, err := rep1.Upsert(ShareGrant{ID: "share-a", Workspace: "ws-a", OwnerUPN: "alice@corp.internal", TargetIP: "127.0.0.1", TargetPort: 8080, Visibility: VisibilityOwner}); err != nil {
+		t.Fatalf("rep1.Upsert: %v", err)
+	}
+	// rep2 has stale lastRev=0; CAS must detect conflict, reload share-a, merge share-b, and persist both.
+	if _, err := rep2.Upsert(ShareGrant{ID: "share-b", Workspace: "ws-b", OwnerUPN: "bob@corp.internal", TargetIP: "127.0.0.1", TargetPort: 8081, Visibility: VisibilityOwner}); err != nil {
+		t.Fatalf("rep2.Upsert: %v", err)
+	}
+	if _, ok := rep2.Get("share-a"); !ok {
+		t.Fatal("CAS conflict lost share-a on rep2")
+	}
+	if _, ok := rep2.Get("share-b"); !ok {
+		t.Fatal("missing share-b on rep2")
+	}
+	var stored map[string]*ShareGrant
+	if _, ok, err := st.LoadVersionedJSON("shares", &stored); err != nil || !ok || len(stored) != 2 {
+		t.Fatalf("expected 2 merged shares in store, got len=%d ok=%v err=%v", len(stored), ok, err)
+	}
+}

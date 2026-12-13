@@ -20,6 +20,7 @@ metadata:
 provisioner: nfs-ext4.che.eclipse.org
 reclaimPolicy: Delete
 volumeBindingMode: Immediate
+allowVolumeExpansion: true
 ---
 apiVersion: v1
 kind: ServiceAccount

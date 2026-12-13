@@ -15,6 +15,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -131,6 +132,8 @@ type consoleCLIConfig struct {
 	VSCodeSSHURI          string
 	TLSCert               string
 	TLSKey                string
+	AutoTLS               bool
+	AutoTLSDir            string
 	RequireAuth           bool
 	AuthUsers             string
 	UsersFile             string
@@ -159,6 +162,8 @@ func parseConsoleFlags(args []string) (consoleCLIConfig, error) {
 	fs.StringVar(&cfg.VSCodeSSHURI, "vscode-ssh-uri", envOr("CHE_VSCODE_SSH_URI", "vscode://vscode-remote/ssh-remote+che.local-dev/projects"), "Native Windows VS Code Remote-SSH URI")
 	fs.StringVar(&cfg.TLSCert, "tls-cert", os.Getenv("CHE_CONSOLE_TLS_CERT"), "Optional TLS 1.3 certificate PEM file")
 	fs.StringVar(&cfg.TLSKey, "tls-key", os.Getenv("CHE_CONSOLE_TLS_KEY"), "Optional TLS 1.3 private key PEM file")
+	fs.BoolVar(&cfg.AutoTLS, "auto-tls", strings.EqualFold(envOr("CHE_CONSOLE_AUTO_TLS", "false"), "true"), "Auto-generate a self-signed ECDSA P-256 TLS 1.3 certificate when --tls-cert/--tls-key are not set")
+	fs.StringVar(&cfg.AutoTLSDir, "auto-tls-dir", os.Getenv("CHE_CONSOLE_AUTO_TLS_DIR"), "Directory to persist auto-generated TLS 1.3 certificate and 0600 private key")
 	fs.BoolVar(&cfg.RequireAuth, "require-auth", envOr("CHE_CONSOLE_REQUIRE_AUTH", "true") != "false", "Require OIDC/SAML/session authentication for Console UI and APIs")
 	fs.StringVar(&cfg.AuthUsers, "auth-users", os.Getenv("CHE_CONSOLE_AUTH_USERS"), "Optional semicolon-separated email:password_or_bcrypt:group1,group2 entries")
 	fs.StringVar(&cfg.UsersFile, "users-file", envOr("CHE_CONSOLE_USERS_FILE", ""), "Optional path to persist Admin-managed bcrypt users.json across restarts")
@@ -253,6 +258,18 @@ func main() {
 	srv, err := buildConsoleServer(cfg)
 	if err != nil {
 		log.Fatalf("initialize che-console: %v", err)
+	}
+	if cfg.TLSCert == "" && cfg.TLSKey == "" && cfg.AutoTLS {
+		dir := strings.TrimSpace(cfg.AutoTLSDir)
+		if dir == "" && strings.TrimSpace(cfg.UsersFile) != "" {
+			dir = filepath.Dir(cfg.UsersFile)
+		}
+		certPath, keyPath, tlsErr := ensureSelfSignedTLSCert(dir)
+		if tlsErr != nil {
+			log.Fatalf("auto-tls setup failed: %v", tlsErr)
+		}
+		cfg.TLSCert, cfg.TLSKey = certPath, keyPath
+		log.Printf("che-console: auto-tls enabled (cert=%s)", certPath)
 	}
 	if strings.TrimSpace(cfg.LBOnlyUpstreams) != "" {
 		log.Printf("che-console HA edge load-balancer %s listening on %s -> upstreams=[%s]", consoleVersion, cfg.Addr, cfg.LBOnlyUpstreams)

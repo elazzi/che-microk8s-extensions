@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: EPL-2.0
+# Go Enterprise Workspace Image (Go toolchain + gcc/cgo for -race tests).
+# Inherits che-agent, OpenVSCode Server, openssh-sftp-server, and arbitrary UID [100000, 599999] support.
+ARG BASE_IMAGE=docker.io/library/che-workspace:v2.0.2
+FROM ${BASE_IMAGE}
+
+ARG GO_VERSION=1.24.2
+ENV DEBIAN_FRONTEND=noninteractive
+ENV GOROOT=/usr/local/go
+ENV GOPATH=/home/dev/go
+ENV GOCACHE=/home/dev/.cache/go-build
+ENV PATH="/usr/local/go/bin:/home/dev/go/bin:${PATH}"
+
+RUN apt-get update -y && \
+    apt-get install -y --no-install-recommends gcc libc6-dev make && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fsSL --retry 3 --retry-delay 2 \
+      "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+      | tar -xz -C /usr/local && \
+    mkdir -p /home/dev/go/bin /home/dev/go/pkg /home/dev/.cache/go-build && \
+    chmod -R 0777 /home/dev/go /home/dev/.cache/go-build
+
+WORKDIR /projects
+EXPOSE 2222 3100

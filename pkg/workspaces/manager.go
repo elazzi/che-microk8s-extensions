@@ -41,6 +41,8 @@ var (
 	ErrNotFound = errors.New("workspace not found")
 	// ErrForbidden indicates the caller is neither the workspace owner nor a platform admin.
 	ErrForbidden = errors.New("access denied: workspace belongs to another user")
+	// ErrRateLimited indicates the caller exceeded the per-user workspace creation rate limit.
+	ErrRateLimited = errors.New("workspace creation rate limit exceeded; retry after 60 seconds")
 )
 
 // Workspace represents a provisioned developer workspace.
@@ -93,6 +95,13 @@ type versionedKeyValuePersister interface {
 	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
 }
 
+// casKeyValuePersister enables optimistic compare-and-swap writes so concurrent active-active
+// HA replicas reload, merge, and retry rather than silently overwriting each other.
+type casKeyValuePersister interface {
+	versionedKeyValuePersister
+	CompareAndSwapJSON(key string, expectedRev uint64, val any) (uint64, error)
+}
+
 // Config wires the workspace Manager to sibling control-plane stores, dedicated K8s PVC provisioning,
 // PowerStore thin-clone prebuild pool, and in-pod or local-process che-agent execution.
 type Config struct {
@@ -112,26 +121,72 @@ type Config struct {
 	Relay              *sshrelay.Relay
 	BuildLogs          *buildlog.Store
 	Audit              audit.Recorder
-	Persister          KeyValuePersister
-	IsTeamLeaderOf     func(leaderUPN, memberUPN string) bool
-	OnChange           func(event string, ws *Workspace)
+	Persister             KeyValuePersister
+	CreateRateLimitPerMin int
+	IsTeamLeaderOf        func(leaderUPN, memberUPN string) bool
+	OnChange              func(event string, ws *Workspace)
 }
 
 // Manager orchestrates workspace Create/Start/Stop/Delete operations.
 type Manager struct {
-	cfg               Config
-	mu                sync.RWMutex
-	items             map[string]*Workspace
-	procs             map[string]*exec.Cmd
-	stateFile         string
-	lastRev           uint64
-	lastSync          time.Time
+	cfg                  Config
+	mu                   sync.RWMutex
+	items                map[string]*Workspace
+	procs                map[string]*exec.Cmd
+	stateFile            string
+	lastRev              uint64
+	lastSync             time.Time
 	defaultStorageGiB    int
 	labResourceCap       bool
 	enforceNetworkPolicy bool
 	allowedRegistries    []string
+	createRateMu         sync.Mutex
+	createRateLimit      int
+	createWindow         map[string][]time.Time
 	dynamicStorageFn     func() (storageClass, snapshotClass string)
-	onActivity        func(owner, workspace, template, ideType string, copilot, prebuild bool, activeMinutes float64)
+	onActivity           func(owner, workspace, template, ideType string, copilot, prebuild bool, activeMinutes float64)
+}
+
+// SetCreateRateLimit sets the maximum number of workspace creations allowed per UPN per minute.
+// Passing a value <= 0 disables per-user creation rate limiting.
+func (m *Manager) SetCreateRateLimit(maxPerMinute int) {
+	m.createRateMu.Lock()
+	m.createRateLimit = maxPerMinute
+	m.createRateMu.Unlock()
+}
+
+func (m *Manager) allowWorkspaceCreate(actor string) bool {
+	m.createRateMu.Lock()
+	defer m.createRateMu.Unlock()
+	limit := m.createRateLimit
+	if limit == 0 {
+		limit = 12
+	}
+	if limit < 0 {
+		return true
+	}
+	key := strings.ToLower(strings.TrimSpace(actor))
+	if key == "" {
+		key = "_anonymous"
+	}
+	if m.createWindow == nil {
+		m.createWindow = make(map[string][]time.Time)
+	}
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	prev := m.createWindow[key]
+	recent := prev[:0]
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			recent = append(recent, ts)
+		}
+	}
+	if len(recent) >= limit {
+		m.createWindow[key] = recent
+		return false
+	}
+	m.createWindow[key] = append(recent, now)
+	return true
 }
 
 // SetDefaultStorageGiB dynamically updates the default per-workspace PVC size (GiB) used when a request omits storage_gib.
@@ -375,9 +430,10 @@ func NewManager(cfg Config) *Manager {
 		}
 	}
 	m := &Manager{
-		cfg:   cfg,
-		items: make(map[string]*Workspace),
-		procs: make(map[string]*exec.Cmd),
+		cfg:             cfg,
+		items:           make(map[string]*Workspace),
+		procs:           make(map[string]*exec.Cmd),
+		createRateLimit: cfg.CreateRateLimitPerMin,
 	}
 	if cfg.Persister != nil {
 		var loaded map[string]*Workspace
@@ -540,12 +596,52 @@ func (m *Manager) ensureAgentLocked(ws *Workspace) {
 }
 
 func (m *Manager) persistLocked() {
+	m.persistMutationLocked(nil)
+}
+
+func (m *Manager) persistMutationLocked(apply func(items map[string]*Workspace)) {
+	if apply != nil {
+		apply(m.items)
+	}
 	if m.cfg.Persister != nil {
-		_ = m.cfg.Persister.SaveJSON("workspaces", m.items)
-		if vp, ok := m.cfg.Persister.(versionedKeyValuePersister); ok {
-			if rev, found, err := vp.PeekRevision("workspaces"); err == nil && found {
+		if cp, ok := m.cfg.Persister.(casKeyValuePersister); ok && apply != nil {
+			const maxCASAttempts = 5
+			saved := false
+			for attempt := 0; attempt < maxCASAttempts; attempt++ {
+				newRev, err := cp.CompareAndSwapJSON("workspaces", m.lastRev, m.items)
+				if err == nil {
+					m.lastRev = newRev
+					m.lastSync = time.Now()
+					saved = true
+					break
+				}
+				var fresh map[string]*Workspace
+				rev, found, loadErr := cp.LoadVersionedJSON("workspaces", &fresh)
+				if loadErr != nil {
+					break
+				}
+				if found && fresh != nil {
+					m.items = m.sanitizeLoadedMap(fresh)
+				} else {
+					m.items = make(map[string]*Workspace)
+				}
 				m.lastRev = rev
-				m.lastSync = time.Now()
+				apply(m.items)
+			}
+			if !saved {
+				_ = m.cfg.Persister.SaveJSON("workspaces", m.items)
+				if rev, found, err := cp.PeekRevision("workspaces"); err == nil && found {
+					m.lastRev = rev
+					m.lastSync = time.Now()
+				}
+			}
+		} else {
+			_ = m.cfg.Persister.SaveJSON("workspaces", m.items)
+			if vp, ok := m.cfg.Persister.(versionedKeyValuePersister); ok {
+				if rev, found, err := vp.PeekRevision("workspaces"); err == nil && found {
+					m.lastRev = rev
+					m.lastSync = time.Now()
+				}
 			}
 		}
 	}
@@ -1038,11 +1134,12 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 	}
 
 	m.mu.Lock()
-	m.items[name] = ws
 	if spawned != nil {
 		m.procs[name] = spawned
 	}
-	m.persistLocked()
+	m.persistMutationLocked(func(items map[string]*Workspace) {
+		items[name] = ws
+	})
 	m.mu.Unlock()
 
 	if m.cfg.Relay != nil {
@@ -1102,10 +1199,20 @@ func (m *Manager) stopWithRole(rawName, actor string, isAdmin bool) (*Workspace,
 		_, _ = cmd.Process.Wait()
 		delete(m.procs, name)
 	}
-	ws.Status = "stopped"
-	ws.PodIP = ""
-	m.persistLocked()
-	cp := *ws
+	m.persistMutationLocked(func(items map[string]*Workspace) {
+		if cur, exists := items[name]; exists && cur != nil {
+			cur.Status = "stopped"
+			cur.PodIP = ""
+		}
+	})
+	var cp Workspace
+	if cur, exists := m.items[name]; exists && cur != nil {
+		cp = *cur
+	} else {
+		cp = *ws
+		cp.Status = "stopped"
+		cp.PodIP = ""
+	}
 	m.mu.Unlock()
 
 	if m.cfg.K8sStorage != nil {
@@ -1224,19 +1331,28 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
 	}
-	ws.Status = "running"
-	if podIP != "" {
-		ws.PodIP = podIP
-	}
-	if m.cfg.K8sStorage != nil {
-		ws.VolumeBackend = "k8s-pvc"
-		if ws.PVCName == "" {
-			ws.PVCName = "ws-" + ws.Name + "-pvc"
+	m.persistMutationLocked(func(items map[string]*Workspace) {
+		if cur, exists := items[name]; exists && cur != nil {
+			cur.Status = "running"
+			if podIP != "" {
+				cur.PodIP = podIP
+			}
+			if m.cfg.K8sStorage != nil {
+				cur.VolumeBackend = "k8s-pvc"
+				if cur.PVCName == "" {
+					cur.PVCName = "ws-" + cur.Name + "-pvc"
+				}
+			}
 		}
+	})
+	var out Workspace
+	if cur, exists := m.items[name]; exists && cur != nil {
+		m.ensureAgentLocked(cur)
+		out = *cur
+	} else {
+		m.ensureAgentLocked(ws)
+		out = *ws
 	}
-	m.ensureAgentLocked(ws)
-	m.persistLocked()
-	out := *ws
 	m.mu.Unlock()
 	m.recordAudit("workspace.started", actor, name, "allowed", "started via Console UI")
 	m.fireActivity(&out)
@@ -1274,8 +1390,9 @@ func (m *Manager) deleteWithRole(rawName, actor string, isAdmin bool) error {
 	pvc := ws.PVCName
 	snap := ws.ThinCloneSnapshot
 	cp := *ws
-	delete(m.items, name)
-	m.persistLocked()
+	m.persistMutationLocked(func(items map[string]*Workspace) {
+		delete(items, name)
+	})
 	m.mu.Unlock()
 
 	if m.cfg.K8sStorage != nil {
@@ -1301,7 +1418,45 @@ func httpStatusForWorkspaceErr(err error, defaultCode int) int {
 	if errors.Is(err, ErrNotFound) {
 		return http.StatusNotFound
 	}
+	if errors.Is(err, ErrRateLimited) {
+		return http.StatusTooManyRequests
+	}
 	return defaultCode
+}
+
+// PodHealth returns live Kubernetes Pod diagnostics (phase, restarts, OOMKilled, ImagePullBackOff,
+// CrashLoopBackOff) for the workspace, enforcing owner / team-leader / admin authorization.
+func (m *Manager) PodHealth(ctx context.Context, rawName, actor string, isAdmin bool) (PodHealth, error) {
+	ws, ok := m.Get(rawName)
+	if !ok || ws == nil {
+		return PodHealth{}, fmt.Errorf("%w: %q", ErrNotFound, strings.ToLower(strings.TrimSpace(rawName)))
+	}
+	if !m.canManageTeamWorkspace(actor, ws.OwnerUPN, isAdmin) {
+		return PodHealth{}, ErrForbidden
+	}
+	if m.cfg.K8sStorage != nil {
+		if inspector, ok := m.cfg.K8sStorage.(K8sPodHealthInspector); ok {
+			if ctx == nil {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+			}
+			return inspector.GetWorkspacePodHealth(ctx, ws.Namespace, ws.Name)
+		}
+	}
+	running := strings.EqualFold(ws.Status, "running")
+	phase := "Stopped"
+	if running {
+		phase = "Running"
+	}
+	return PodHealth{
+		Workspace: ws.Name,
+		Namespace: ws.Namespace,
+		PodName:   "ws-" + ws.Name,
+		Phase:     phase,
+		Ready:     running,
+		Healthy:   true,
+	}, nil
 }
 
 // HTTPHandler serves GET/POST /v1/ws (with owner/admin filtering and cursor pagination),
@@ -1335,6 +1490,12 @@ func (m *Manager) HTTPHandler() http.Handler {
 			_ = json.NewEncoder(w).Encode(visible)
 
 		case http.MethodPost:
+			if !m.allowWorkspaceCreate(actor) {
+				m.recordAudit("workspace.create.rate_limited", actor, "", "denied", "per-user POST /v1/ws rate limit exceeded")
+				w.Header().Set("Retry-After", "60")
+				http.Error(w, ErrRateLimited.Error(), http.StatusTooManyRequests)
+				return
+			}
 			r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 			var req CreateRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1344,7 +1505,10 @@ func (m *Manager) HTTPHandler() http.Handler {
 			ws, err := m.Create(req, actor, groups)
 			if err != nil {
 				code := http.StatusBadRequest
-				if strings.Contains(err.Error(), "denied") || strings.Contains(err.Error(), "quota") {
+				if errors.Is(err, ErrRateLimited) {
+					w.Header().Set("Retry-After", "60")
+					code = http.StatusTooManyRequests
+				} else if strings.Contains(err.Error(), "denied") || strings.Contains(err.Error(), "quota") {
 					code = http.StatusForbidden
 				}
 				http.Error(w, err.Error(), code)
@@ -1455,6 +1619,14 @@ func (m *Manager) HTTPHandler() http.Handler {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(ws)
+
+		case r.Method == http.MethodGet && action == "health":
+			health, err := m.PodHealth(r.Context(), name, actor, isAdmin || isInternalLookup)
+			if err != nil {
+				http.Error(w, err.Error(), httpStatusForWorkspaceErr(err, http.StatusInternalServerError))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(health)
 
 		case r.Method == http.MethodPost && action == "stop":
 			ws, err := m.stopWithRole(name, actor, isAdmin)

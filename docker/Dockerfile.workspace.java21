@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: EPL-2.0
+# Java 21 LTS Enterprise Workspace Image (OpenJDK 21 + Maven + Gradle).
+# Inherits che-agent, OpenVSCode Server, openssh-sftp-server, and arbitrary UID [100000, 599999] support.
+ARG BASE_IMAGE=docker.io/library/che-workspace:v2.0.2
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+ENV MAVEN_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0"
+
+RUN apt-get update -y && \
+    apt-get install -y --no-install-recommends \
+      openjdk-21-jdk-headless maven gradle unzip zip && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /home/dev/.m2 /home/dev/.gradle && \
+    chmod 0777 /home/dev/.m2 /home/dev/.gradle
+
+WORKDIR /projects
+EXPOSE 2222 3100

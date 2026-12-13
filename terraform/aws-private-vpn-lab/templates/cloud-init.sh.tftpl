@@ -1009,6 +1009,40 @@ EOF
 chmod 0644 /etc/systemd/system/che-*.service
 systemctl daemon-reload
 
+# Optional Unit 9: che-nfs-ext4-csi (per-workspace sparse ext4 disk images over NFSv4 with split-brain lock + online resize2fs)
+if [ -x /opt/che-microk8s/bin/che-nfs-ext4-csi ]; then
+  CSI_IMAGES_DIR="/srv/che-shared-nfs/images"
+  if [ -n "$${EFS_DNS}" ]; then
+    CSI_IMAGES_DIR="/mnt/che-shared-efs/images"
+  fi
+  mkdir -p "$${CSI_IMAGES_DIR}" /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org
+  chmod 0755 "$${CSI_IMAGES_DIR}"
+  NODE_HOSTNAME="$(hostname)"
+  cat >/etc/systemd/system/che-nfs-ext4-csi.service <<EOF_CSI
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che NFS-backed Sparse ext4 CSI Driver
+After=network-online.target snap.microk8s.daemon-kubelite.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/che-microk8s/bin/che-nfs-ext4-csi \
+  --endpoint /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org/csi.sock \
+  --images-dir $${CSI_IMAGES_DIR} \
+  --node-id $${NODE_HOSTNAME} \
+  --lock-ttl 5m
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF_CSI
+  chmod 0644 /etc/systemd/system/che-nfs-ext4-csi.service
+  systemctl daemon-reload
+  systemctl enable --now che-nfs-ext4-csi.service
+fi
+
 ALL_UNITS=(
   che-lifecycle
   che-policy-webhook

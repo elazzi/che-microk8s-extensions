@@ -880,3 +880,122 @@ func (p *HTTPK8sStorageProvisioner) ensureWorkspaceNetworkPolicy(ctx context.Con
 	}
 	return nil
 }
+
+// PodHealth summarizes live Kubernetes Pod diagnostics including OOMKilled,
+// ImagePullBackOff, CrashLoopBackOff, and container restart counts.
+type PodHealth struct {
+	Workspace    string `json:"workspace"`
+	Namespace    string `json:"namespace"`
+	PodName      string `json:"pod_name,omitempty"`
+	Phase        string `json:"phase"`
+	Ready        bool   `json:"ready"`
+	RestartCount int    `json:"restart_count"`
+	OOMKilled    bool   `json:"oom_killed"`
+	Reason       string `json:"reason,omitempty"`
+	Message      string `json:"message,omitempty"`
+	Healthy      bool   `json:"healthy"`
+}
+
+// K8sPodHealthInspector is an optional interface implemented by K8s storage provisioners
+// that support live Pod health and OOMKilled diagnostics.
+type K8sPodHealthInspector interface {
+	GetWorkspacePodHealth(ctx context.Context, namespace, workspace string) (PodHealth, error)
+}
+
+// GetWorkspacePodHealth queries the Kubernetes API for ws-<workspace> status and extracts
+// OOMKilled, ImagePullBackOff, CrashLoopBackOff, and container restart diagnostics.
+func (p *HTTPK8sStorageProvisioner) GetWorkspacePodHealth(ctx context.Context, namespace, workspace string) (PodHealth, error) {
+	if err := ValidateWorkspaceNamespace(namespace); err != nil {
+		return PodHealth{}, err
+	}
+	podName := "ws-" + workspace
+	if err := validateDNS1123Label(podName, "pod"); err != nil {
+		return PodHealth{}, err
+	}
+	out := PodHealth{
+		Workspace: workspace,
+		Namespace: namespace,
+		PodName:   podName,
+		Phase:     "Unknown",
+	}
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", url.PathEscape(namespace), url.PathEscape(podName))
+	code, raw, err := p.doJSON(ctx, http.MethodGet, path, "", nil)
+	if err != nil {
+		return out, fmt.Errorf("get pod health %s/%s: %w", namespace, podName, err)
+	}
+	if code == http.StatusNotFound {
+		out.Phase = "Stopped"
+		out.Reason = "NotRunning"
+		out.Healthy = true
+		return out, nil
+	}
+	if code != http.StatusOK {
+		return out, fmt.Errorf("get pod health %s/%s: HTTP %d: %s", namespace, podName, code, string(raw))
+	}
+	var podDoc struct {
+		Status struct {
+			Phase             string `json:"phase"`
+			Reason            string `json:"reason"`
+			Message           string `json:"message"`
+			ContainerStatuses []struct {
+				Ready        bool `json:"ready"`
+				RestartCount int  `json:"restartCount"`
+				State        struct {
+					Waiting *struct {
+						Reason  string `json:"reason"`
+						Message string `json:"message"`
+					} `json:"waiting"`
+					Terminated *struct {
+						Reason  string `json:"reason"`
+						Message string `json:"message"`
+					} `json:"terminated"`
+				} `json:"state"`
+				LastState struct {
+					Terminated *struct {
+						Reason  string `json:"reason"`
+						Message string `json:"message"`
+					} `json:"terminated"`
+				} `json:"lastState"`
+			} `json:"containerStatuses"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &podDoc); err != nil {
+		return out, fmt.Errorf("decode pod health %s/%s: %w", namespace, podName, err)
+	}
+	out.Phase = podDoc.Status.Phase
+	if out.Phase == "" {
+		out.Phase = "Unknown"
+	}
+	out.Reason = podDoc.Status.Reason
+	out.Message = podDoc.Status.Message
+	allReady := len(podDoc.Status.ContainerStatuses) > 0
+	for _, cs := range podDoc.Status.ContainerStatuses {
+		out.RestartCount += cs.RestartCount
+		if !cs.Ready {
+			allReady = false
+		}
+		if cs.LastState.Terminated != nil && strings.EqualFold(cs.LastState.Terminated.Reason, "OOMKilled") {
+			out.OOMKilled = true
+			if out.Reason == "" {
+				out.Reason = "OOMKilled"
+				out.Message = cs.LastState.Terminated.Message
+			}
+		}
+		if cs.State.Terminated != nil {
+			if strings.EqualFold(cs.State.Terminated.Reason, "OOMKilled") {
+				out.OOMKilled = true
+			}
+			if cs.State.Terminated.Reason != "" && out.Reason == "" {
+				out.Reason = cs.State.Terminated.Reason
+				out.Message = cs.State.Terminated.Message
+			}
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			out.Reason = cs.State.Waiting.Reason
+			out.Message = cs.State.Waiting.Message
+		}
+	}
+	out.Ready = allReady
+	out.Healthy = strings.EqualFold(out.Phase, "Running") && out.Ready && !out.OOMKilled && out.Reason == ""
+	return out, nil
+}
