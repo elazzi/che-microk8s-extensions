@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: EPL-2.0
+# Kubernetes CSI v1 registration & dynamic provisioner for che-nfs-ext4-csi
+# (maps each workspace RWO PVC to a dedicated sparse ext4 disk image on NFSv4).
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: nfs-ext4.che.eclipse.org
+spec:
+  attachRequired: false
+  podInfoOnMount: false
+  volumeLifecycleModes:
+    - Persistent
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: che-nfs-ext4
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: nfs-ext4.che.eclipse.org
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: che-nfs-ext4-csi
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: che-nfs-ext4-csi-provisioner
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["csinodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: che-nfs-ext4-csi-provisioner
+subjects:
+  - kind: ServiceAccount
+    name: che-nfs-ext4-csi
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: che-nfs-ext4-csi-provisioner
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: che-nfs-ext4-registrar
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      app: che-nfs-ext4-registrar
+  template:
+    metadata:
+      labels:
+        app: che-nfs-ext4-registrar
+    spec:
+      containers:
+        - name: node-driver-registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.12.0
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path=/var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org/csi.sock
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+      volumes:
+        - name: plugin-dir
+          hostPath:
+            path: /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/snap/microk8s/common/var/lib/kubelet/plugins_registry
+            type: Directory
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: che-nfs-ext4-provisioner
+  namespace: kube-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: che-nfs-ext4-provisioner
+  template:
+    metadata:
+      labels:
+        app: che-nfs-ext4-provisioner
+    spec:
+      serviceAccountName: che-nfs-ext4-csi
+      containers:
+        - name: csi-provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:v5.1.0
+          args:
+            - --csi-address=/csi/csi.sock
+            - --timeout=60s
+            - --default-fstype=ext4
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+      volumes:
+        - name: plugin-dir
+          hostPath:
+            path: /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org
+            type: DirectoryOrCreate

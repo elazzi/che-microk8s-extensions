@@ -16,7 +16,8 @@ BINARIES := \
 	che-pod-sync \
 	che-console \
 	che-ssh-relay \
-	che-local-oidc
+	che-local-oidc \
+	che-nfs-ext4-csi
 
 .PHONY: all build build-windows test coverage-gate e2e vet validate-yaml lint-scripts check clean
 
