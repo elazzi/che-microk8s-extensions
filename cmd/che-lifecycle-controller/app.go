@@ -694,7 +694,27 @@ func (a *lifecycleApp) applyDeploymentSettings(ds enterprise.DeploymentSettings)
 	}
 	a.ctrl.SetDefaults(idle, maxLife)
 	if a.dormancy != nil {
-		a.dormancy.SetSnapshotBeforeDelete(ds.DormancyPreDeleteSnap)
+		dcfg := a.dormancy.Config()
+		if ds.DormancyInactivityDays > 0 {
+			dcfg.TimeTilDormant = time.Duration(ds.DormancyInactivityDays) * 24 * time.Hour
+		}
+		if ds.DormancyGraceDays > 0 {
+			dcfg.DeleteGracePeriod = time.Duration(ds.DormancyGraceDays) * 24 * time.Hour
+		}
+		dcfg.SnapshotBeforeDelete = ds.DormancyPreDeleteSnap
+		a.dormancy.SetConfig(dcfg)
+	}
+	if a.notifier != nil {
+		a.notifier.SetWebhookURL(ds.NotifyWebhookURL)
+	}
+	if a.prebuildPool != nil && ds.MaxPrebuildClones > 0 {
+		a.prebuildPool.SetDefaultMaxClones(ds.MaxPrebuildClones)
+	}
+	if a.wsMgr != nil {
+		if ds.DefaultStorageGiB > 0 {
+			a.wsMgr.SetDefaultStorageGiB(ds.DefaultStorageGiB)
+		}
+		a.wsMgr.SetLabResourceCap(ds.LabResourceCap)
 	}
 	if a.sshRelay != nil {
 		if setter, ok := any(a.sshRelay).(interface{ SetAllowedTargetCIDR(string) error }); ok {

@@ -117,15 +117,51 @@ type Config struct {
 
 // Manager orchestrates workspace Create/Start/Stop/Delete operations.
 type Manager struct {
-	cfg              Config
-	mu               sync.RWMutex
-	items            map[string]*Workspace
-	procs            map[string]*exec.Cmd
-	stateFile        string
-	lastRev          uint64
-	lastSync         time.Time
-	dynamicStorageFn func() (storageClass, snapshotClass string)
-	onActivity       func(owner, workspace, template, ideType string, copilot, prebuild bool, activeMinutes float64)
+	cfg               Config
+	mu                sync.RWMutex
+	items             map[string]*Workspace
+	procs             map[string]*exec.Cmd
+	stateFile         string
+	lastRev           uint64
+	lastSync          time.Time
+	defaultStorageGiB int
+	labResourceCap    bool
+	dynamicStorageFn  func() (storageClass, snapshotClass string)
+	onActivity        func(owner, workspace, template, ideType string, copilot, prebuild bool, activeMinutes float64)
+}
+
+// SetDefaultStorageGiB dynamically updates the default per-workspace PVC size (GiB) used when a request omits storage_gib.
+func (m *Manager) SetDefaultStorageGiB(gib int) {
+	if gib < 1 {
+		return
+	}
+	m.mu.Lock()
+	m.defaultStorageGiB = gib
+	m.mu.Unlock()
+}
+
+// SetLabResourceCap dynamically toggles K8s lab resource capping for newly started workspace pods.
+func (m *Manager) SetLabResourceCap(enabled bool) {
+	m.mu.Lock()
+	m.labResourceCap = enabled
+	m.mu.Unlock()
+}
+
+func (m *Manager) effectiveDefaultStorageGiB() int {
+	m.mu.RLock()
+	v := m.defaultStorageGiB
+	m.mu.RUnlock()
+	if v > 0 {
+		return v
+	}
+	return 30
+}
+
+func (m *Manager) effectiveLabResourceCap() bool {
+	m.mu.RLock()
+	v := m.labResourceCap
+	m.mu.RUnlock()
+	return v || m.cfg.LabResourceCap
 }
 
 // SetDynamicStorageConfig registers a callback returning live Deployment Settings storage/snapshot
@@ -672,7 +708,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 		mem = 8
 	}
 	if stor <= 0 {
-		stor = 30
+		stor = m.effectiveDefaultStorageGiB()
 	}
 
 	if m.cfg.Quotas != nil {
@@ -761,7 +797,7 @@ func (m *Manager) Create(req CreateRequest, actor string, groups []string) (*Wor
 			CPU:            cpu,
 			MemoryGiB:      mem,
 			UID:            uid,
-			LabResourceCap: m.cfg.LabResourceCap,
+			LabResourceCap: m.effectiveLabResourceCap(),
 			InPodAgent:     inPod,
 			ContainerImage: m.cfg.WorkspaceImage,
 			EffectiveQuota: effQuota,
@@ -1013,7 +1049,7 @@ func (m *Manager) startWithRole(rawName, actor string, groups []string, isAdmin 
 			CPU:            cp.CPU,
 			MemoryGiB:      cp.MemoryGiB,
 			UID:            uid,
-			LabResourceCap: m.cfg.LabResourceCap,
+			LabResourceCap: m.effectiveLabResourceCap(),
 			InPodAgent:     inPod,
 			ContainerImage: m.cfg.WorkspaceImage,
 			EffectiveQuota: effQuota,

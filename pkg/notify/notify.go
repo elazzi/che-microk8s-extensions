@@ -60,6 +60,21 @@ func NewDispatcher(webhookURL string, client *http.Client) *Dispatcher {
 	}
 }
 
+// SetWebhookURL updates the outgoing notification webhook URL at runtime.
+// Passing an empty string switches the dispatcher back to dry_run mode.
+func (d *Dispatcher) SetWebhookURL(raw string) {
+	d.mu.Lock()
+	d.webhookURL = strings.TrimSpace(raw)
+	d.mu.Unlock()
+}
+
+// WebhookURL returns the currently configured notification webhook URL.
+func (d *Dispatcher) WebhookURL() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.webhookURL
+}
+
 // Send records and delivers n to the configured webhook endpoint (if set).
 func (d *Dispatcher) Send(ctx context.Context, n Notification) Notification {
 	if n.Timestamp.IsZero() {

@@ -121,3 +121,18 @@ func TestDispatcher_DryRunHTTPHandlerAndUpstream502Failure(t *testing.T) {
 		t.Fatalf("expected 200 on healthy webhook test, got %d", okRec.Code)
 	}
 }
+
+func TestDispatcher_SetWebhookURL(t *testing.T) {
+	d := NewDispatcher("", nil)
+	if got := d.WebhookURL(); got != "" {
+		t.Fatalf("initial WebhookURL = %q, want empty", got)
+	}
+	d.SetWebhookURL("  https://hooks.example.com/che  ")
+	if got := d.WebhookURL(); got != "https://hooks.example.com/che" {
+		t.Fatalf("WebhookURL = %q", got)
+	}
+	d.SetWebhookURL("")
+	if got := d.WebhookURL(); got != "" {
+		t.Fatalf("cleared WebhookURL = %q, want empty", got)
+	}
+}

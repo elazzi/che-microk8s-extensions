@@ -258,3 +258,21 @@ func TestPool_MultiReplicaHASyncDeleteAndHTTPHandler(t *testing.T) {
 		t.Fatal("expected corrupt stateFile error")
 	}
 }
+
+func TestPool_SetDefaultMaxClones(t *testing.T) {
+	p := NewPool(nil, nil)
+	if got := p.DefaultMaxClones(); got != DefaultMaxClonesPerSnapshot {
+		t.Fatalf("DefaultMaxClones = %d, want %d", got, DefaultMaxClonesPerSnapshot)
+	}
+	p.SetDefaultMaxClones(0) // ignored
+	p.SetDefaultMaxClones(16)
+	if got := p.DefaultMaxClones(); got != 16 {
+		t.Fatalf("DefaultMaxClones after Set = %d, want 16", got)
+	}
+	if err := p.Register(GoldenSnapshot{TemplateName: "go", SnapshotName: "snap-16"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.items) != 1 || p.items[0].MaxClones != 16 {
+		t.Fatalf("registered snapshot MaxClones = %+v, want 16", p.items)
+	}
+}

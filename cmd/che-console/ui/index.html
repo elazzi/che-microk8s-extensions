@@ -420,7 +420,8 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
         <div><label for="q-group">Entra group</label><input id="q-group" value="grp-platform"/></div>
         <div><label for="q-ws">Max workspaces</label><input id="q-ws" type="number" value="5"/></div>
         <div><label for="q-cpu">Max vCPU</label><input id="q-cpu" type="number" value="32"/></div>
-        <div><label for="q-stor">Max PowerStore GiB</label><input id="q-stor" type="number" value="200"/></div>
+        <div><label for="q-mem">Max RAM (GiB)</label><input id="q-mem" type="number" value="64"/></div>
+        <div><label for="q-stor">Max storage (GiB)</label><input id="q-stor" type="number" value="200"/></div>
       </div>
       <div class="form-actions"><button id="btn-save-quota" class="btn btn-primary" onclick="saveQuota()">Save Group Quota</button></div>
       <div class="table-wrap">
@@ -437,7 +438,8 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
         <div><label for="uq-user">User email (UPN)</label><input id="uq-user" placeholder="ubuntu@corp.internal"/></div>
         <div><label for="uq-ws">Max workspaces / PVCs</label><input id="uq-ws" type="number" value="6"/></div>
         <div><label for="uq-cpu">Max vCPU</label><input id="uq-cpu" type="number" value="32"/></div>
-        <div><label for="uq-stor">Max dedicated storage GiB</label><input id="uq-stor" type="number" value="300"/></div>
+        <div><label for="uq-mem">Max RAM (GiB)</label><input id="uq-mem" type="number" value="64"/></div>
+        <div><label for="uq-stor">Max storage (GiB)</label><input id="uq-stor" type="number" value="300"/></div>
       </div>
       <div class="form-actions">
         <button class="btn btn-primary" onclick="saveUserQuota()">Save User Quota Override</button>
@@ -524,13 +526,23 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
     </div>
   </section>
 
-  <!-- 6. DEPLOYMENT SETTINGS (HA QUORUM, OIDC, CLUSTER, APPEARANCE, SERVICE ACCOUNTS, USERS, ROLES, PREBUILDS) -->
+  <!-- 6. DEPLOYMENT SETTINGS (HA QUORUM, OIDC, SAML, STORAGE & LIFECYCLE, SSH & AI, ALERTS & BRANDING, ACCESS & TOKENS) -->
   <section id="view-enterprise" class="view">
     <div class="page-head">
-      <div><h1>Deployment Settings</h1><div class="sub">High-availability quorum, identity, cluster networking &amp; storage, AI governance, branding, service accounts and access control</div></div>
+      <div><h1>Deployment Settings</h1><div class="sub">High-availability quorum, identity &amp; SSO, storage &amp; lifecycle tuning, SSH &amp; AI governance, webhooks, branding, and access control</div></div>
+      <div class="page-actions">
+        <div class="seg-tabs" id="ent-cat-tabs" role="tablist" aria-label="Deployment Settings Category">
+          <button class="seg-btn active" data-ent-tab="all" onclick="setEnterpriseCategory('all')">All</button>
+          <button class="seg-btn" data-ent-tab="ha" onclick="setEnterpriseCategory('ha')">HA &amp; Cluster</button>
+          <button class="seg-btn" data-ent-tab="identity" onclick="setEnterpriseCategory('identity')">Identity &amp; SSO</button>
+          <button class="seg-btn" data-ent-tab="runtime" onclick="setEnterpriseCategory('runtime')">Storage, Lifecycle &amp; AI</button>
+          <button class="seg-btn" data-ent-tab="branding" onclick="setEnterpriseCategory('branding')">Branding &amp; Tokens</button>
+          <button class="seg-btn" data-ent-tab="access" onclick="setEnterpriseCategory('access')">Roles &amp; Prebuilds</button>
+        </div>
+      </div>
     </div>
 
-    <div class="panel" id="ha-quorum-panel">
+    <div class="panel" id="ha-quorum-panel" data-ent-cat="ha">
       <h2><span class="h2-title">High-Availability Control-Plane &amp; PostgreSQL 16 Quorum</span><span id="ha-quorum-pill" class="pill pill-green"><span class="dot dot-green"></span>HA Quorum Active</span></h2>
       <div class="panel-desc">Active-active stateless <code>che-console</code> and <code>che-lifecycle-controller</code> replicas share optimistic CAS state (<code>che_kv_state</code>) and distributed TTL leader election (<code>che_leader_leases</code>) over PostgreSQL 16 HA with sub-10ms automatic upstream failover.</div>
       <div class="kpis" style="margin-bottom:12px">
@@ -546,7 +558,7 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       </div>
     </div>
 
-    <div class="panel">
+    <div class="panel" data-ent-cat="identity">
       <h2><span class="h2-title">Microsoft Entra ID OIDC SSO Configuration</span><span id="oidc-status" class="pill pill-neutral"><span class="dot"></span>Not configured</span></h2>
       <div class="panel-desc">Single source of truth for identity. Changes hot-reload instantly; the client secret is stored AES-256-GCM encrypted and never returned.</div>
       <div class="form-row">
@@ -571,7 +583,7 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <div id="oidc-msg" class="msg"></div>
     </div>
 
-    <div class="panel">
+    <div class="panel" data-ent-cat="identity">
       <h2><span class="h2-title">SAML 2.0 Enterprise SSO Configuration</span><span id="saml-status" class="pill pill-neutral"><span class="dot"></span>Not configured</span></h2>
       <div class="panel-desc">Direct SAML 2.0 Service Provider (Entra ID Enterprise Apps, Okta, ADFS) with RSA-SHA256 XMLDSig verification, 5-minute replay protection &amp; automatic group-to-team sync.</div>
       <div class="form-row">
@@ -597,26 +609,41 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <div id="saml-msg" class="msg"></div>
     </div>
 
-    <div class="panel">
-      <h2>MicroK8s Cluster, Storage &amp; AI Governance Settings</h2>
-      <div class="callout"><span class="ic" data-ic="info"></span><span>Identity provider settings (issuer, client ID, admin group) are managed above in <strong>Microsoft Entra ID OIDC SSO Configuration</strong> and synced here automatically.</span></div>
+    <div class="panel" data-ent-cat="runtime">
+      <h2>MicroK8s Cluster, Storage, Lifecycle, Alerts &amp; AI Governance</h2>
+      <div class="callout"><span class="ic" data-ic="info"></span><span>All settings below persist to PostgreSQL HA and hot-apply live across control-plane replicas, SSH CA/Relay, Policy Webhook, and Copilot Egress Proxy.</span></div>
+
+      <div class="sub" style="font-weight:600;color:var(--text);margin:10px 0 6px">Storage &amp; Scale Fine-Tuning</div>
       <div class="form-row">
-        <div><label for="ds-cidr">Routable IPv4 CIDR</label><input id="ds-cidr"/></div>
-        <div><label for="ds-sc">PowerStore StorageClass</label><input id="ds-sc"/></div>
-        <div><label for="ds-snap">PowerStore SnapshotClass</label><input id="ds-snap"/></div>
-        <div><label for="ds-ghe">Copilot Enterprise host</label><input id="ds-ghe"/></div>
+        <div><label for="ds-sc">Workspace StorageClass</label><input id="ds-sc" placeholder="che-shared-nfs / powerstore-ext4"/></div>
+        <div><label for="ds-snap">VolumeSnapshotClass</label><input id="ds-snap" placeholder="powerstore-snapclass"/></div>
+        <div><label for="ds-stor-gib">Default PVC size (GiB)</label><input id="ds-stor-gib" type="number" min="1" value="30"/></div>
+        <div><label for="ds-max-clones">Prebuild max thin-clones</label><input id="ds-max-clones" type="number" min="1" value="32"/></div>
       </div>
+
+      <div class="sub" style="font-weight:600;color:var(--text);margin:12px 0 6px">Workspace Lifecycle &amp; FinOps Dormancy</div>
       <div class="form-row">
-        <div><label for="ds-sshttl">SSH cert TTL</label><input id="ds-sshttl" placeholder="8h"/></div>
-        <div><label for="ds-idle">Default idle TTL</label><input id="ds-idle" placeholder="30m"/></div>
-        <div><label for="ds-max">Hard max deadline</label><input id="ds-max" placeholder="12h"/></div>
-        <div></div>
+        <div><label for="ds-idle">Default idle autostop TTL</label><input id="ds-idle" placeholder="30m"/></div>
+        <div><label for="ds-max">Hard max lifetime</label><input id="ds-max" placeholder="12h"/></div>
+        <div><label for="ds-dorm-days">Dormancy inactivity (days)</label><input id="ds-dorm-days" type="number" min="1" value="14"/></div>
+        <div><label for="ds-grace-days">Dormancy delete grace (days)</label><input id="ds-grace-days" type="number" min="1" value="7"/></div>
       </div>
+
+      <div class="sub" style="font-weight:600;color:var(--text);margin:12px 0 6px">Networking, SSH, AI Governance &amp; Alerts</div>
+      <div class="form-row">
+        <div><label for="ds-cidr">Allowed SSH target CIDR (blank = all)</label><input id="ds-cidr" placeholder="Leave blank for all cluster &amp; local targets"/></div>
+        <div><label for="ds-sshttl">SSH user cert TTL</label><input id="ds-sshttl" placeholder="8h"/></div>
+        <div><label for="ds-ghe">Copilot Enterprise host</label><input id="ds-ghe" placeholder="corp.ghe.com"/></div>
+        <div><label for="ds-webhook">Notification webhook URL (Slack/Teams)</label><input id="ds-webhook" placeholder="https://hooks.slack.com/... (blank = dry-run)"/></div>
+      </div>
+
       <div class="check-grid">
-        <label class="check"><input type="checkbox" id="ds-scim"/> SCIM 2.0 provisioning</label>
+        <label class="check"><input type="checkbox" id="ds-scim"/> SCIM 2.0 provisioning enabled</label>
         <label class="check"><input type="checkbox" id="ds-relay"/> Wildcard SSH relay by default (relay-first mode)</label>
-        <label class="check"><input type="checkbox" id="ds-dormsnap"/> Pre-delete PowerStore snapshot</label>
+        <label class="check"><input type="checkbox" id="ds-dormsnap"/> Pre-delete VolumeSnapshot backup</label>
         <label class="check"><input type="checkbox" id="ds-blockai"/> Block third-party AI &amp; personal GitHub</label>
+        <label class="check"><input type="checkbox" id="ds-reqcat"/> Require catalog template (default-deny admission)</label>
+        <label class="check"><input type="checkbox" id="ds-labcap"/> Lab resource cap (compact K8s pod requests)</label>
       </div>
       <div class="form-actions" style="margin-bottom:0">
         <button id="btn-save-settings" class="btn btn-primary" onclick="saveDeploymentSettings()">Save Deployment Settings</button>
@@ -624,12 +651,15 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       </div>
     </div>
 
-    <div class="grid2">
+    <div class="grid2" data-ent-cat="branding">
       <div class="panel">
         <h2>Appearance &amp; Announcement Banner</h2>
-        <div style="margin-bottom:12px"><label for="ap-org">Organization title</label><input id="ap-org" value="Eclipse Che Enterprise"/></div>
+        <div class="form-row" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr);margin-bottom:12px">
+          <div><label for="ap-org">Organization title</label><input id="ap-org" value="Eclipse Che Enterprise"/></div>
+          <div><label for="ap-support">Support / helpdesk URL</label><input id="ap-support" placeholder="https://it.corp.internal/che-support"/></div>
+        </div>
         <div style="display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:10px;margin-bottom:14px">
-          <div style="min-width:0"><label for="ap-banner">Announcement banner (blank hides it)</label><input id="ap-banner" placeholder="Scheduled PowerStore snapshot maintenance Sunday 02:00 UTC"/></div>
+          <div style="min-width:0"><label for="ap-banner">Announcement banner (blank hides it)</label><input id="ap-banner" placeholder="Scheduled maintenance Sunday 02:00 UTC"/></div>
           <div><label for="ap-color">Banner color</label><select id="ap-color"><option value="blue">Blue</option><option value="amber">Amber</option><option value="green">Green</option></select></div>
         </div>
         <div class="form-actions" style="margin-bottom:0">
@@ -655,7 +685,7 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
       <button class="btn btn-sm" style="margin-left:auto" onclick="showTab('groups');switchGroupsSubtab('users')">Manage Users &amp; Groups &rarr;</button>
     </div>
 
-    <div class="grid2">
+    <div class="grid2" data-ent-cat="access">
       <div class="panel">
         <h2>Custom RBAC Roles</h2>
         <div class="inline-form">
@@ -1277,7 +1307,12 @@ async function refreshAll() {
     setIfIdle('ds-cidr', depSettings.routable_ipv4_cidr || '');
     setIfIdle('ds-sc', depSettings.powerstore_storage_class || '');
     setIfIdle('ds-snap', depSettings.powerstore_snap_class || '');
+    setIfIdle('ds-stor-gib', String(depSettings.default_storage_gib || 30));
+    setIfIdle('ds-max-clones', String(depSettings.max_prebuild_clones || 32));
+    setIfIdle('ds-dorm-days', String(depSettings.dormancy_inactivity_days || 14));
+    setIfIdle('ds-grace-days', String(depSettings.dormancy_grace_days || 7));
     setIfIdle('ds-ghe', depSettings.copilot_enterprise_host || '');
+    setIfIdle('ds-webhook', depSettings.notify_webhook_url || '');
     setIfIdle('ds-sshttl', depSettings.ssh_cert_ttl || '8h');
     setIfIdle('ds-idle', depSettings.default_idle_ttl || '30m');
     setIfIdle('ds-max', depSettings.hard_max_deadline || '12h');
@@ -1285,6 +1320,10 @@ async function refreshAll() {
     document.getElementById('ds-relay').checked = !!depSettings.ssh_relay_default;
     document.getElementById('ds-dormsnap').checked = !!depSettings.dormancy_pre_delete_snapshot;
     document.getElementById('ds-blockai').checked = !!depSettings.block_third_party_ai;
+    const reqCatEl = document.getElementById('ds-reqcat');
+    if (reqCatEl) reqCatEl.checked = depSettings.require_catalog_template !== false;
+    const labCapEl = document.getElementById('ds-labcap');
+    if (labCapEl) labCapEl.checked = !!depSettings.lab_resource_cap;
   }
 
   // --- Appearance / white-label ---
@@ -1294,6 +1333,7 @@ async function refreshAll() {
   document.getElementById('org-logo').textContent = orgName.trim().charAt(0).toUpperCase() || 'C';
   document.title = orgName + ' — Cloud Console';
   setIfIdle('ap-org', orgName);
+  setIfIdle('ap-support', (appearance && appearance.support_url) || '');
   setIfIdle('ap-banner', (appearance && appearance.banner_text) || '');
   if (appearance && appearance.banner_color) document.getElementById('ap-color').value = appearance.banner_color;
   const ob = document.getElementById('org-banner');
@@ -2253,11 +2293,12 @@ async function testOIDC() {
 async function saveUserQuota() {
   const user_upn = document.getElementById('uq-user').value.trim();
   if (!user_upn) return setMsg('uq-msg', 'User UPN is required.', false);
+  const cpu = Number(document.getElementById('uq-cpu').value) || 32;
   const body = {
     user_upn,
     max_workspaces: Number(document.getElementById('uq-ws').value) || 5,
-    max_cpu: Number(document.getElementById('uq-cpu').value) || 32,
-    max_memory_gib: (Number(document.getElementById('uq-cpu').value) || 32) * 2,
+    max_cpu: cpu,
+    max_memory_gib: Number(document.getElementById('uq-mem')?.value) || (cpu * 2),
     max_storage_gib: Number(document.getElementById('uq-stor').value) || 200
   };
   const r = await fetch('/api/lifecycle/v1/quotas/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -2349,27 +2390,52 @@ async function probeHAReplicaPool() {
   setMsg('ha-probe-msg', `${okCount}/8 HTTP 200 OK · Lifecycle replicas: [${apiList}] · Leader: ${leader} · Console replicas: [${conList}]`, okCount === 8);
 }
 
+function setEnterpriseCategory(cat) {
+  document.querySelectorAll('#ent-cat-tabs [data-ent-tab]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.entTab === cat);
+  });
+  document.querySelectorAll('#view-enterprise [data-ent-cat]').forEach(el => {
+    el.style.display = (cat === 'all' || el.dataset.entCat === cat) ? '' : 'none';
+  });
+}
+
 async function saveDeploymentSettings() {
   const body = {
     ...identityFromOIDCCard(),
-    routable_ipv4_cidr: document.getElementById('ds-cidr').value,
-    powerstore_storage_class: document.getElementById('ds-sc').value,
-    powerstore_snap_class: document.getElementById('ds-snap').value,
-    copilot_enterprise_host: document.getElementById('ds-ghe').value,
-    ssh_cert_ttl: document.getElementById('ds-sshttl').value,
-    default_idle_ttl: document.getElementById('ds-idle').value,
-    hard_max_deadline: document.getElementById('ds-max').value,
+    routable_ipv4_cidr: document.getElementById('ds-cidr').value.trim(),
+    powerstore_storage_class: document.getElementById('ds-sc').value.trim(),
+    powerstore_snap_class: document.getElementById('ds-snap').value.trim(),
+    default_storage_gib: Number(document.getElementById('ds-stor-gib')?.value) || 30,
+    max_prebuild_clones: Number(document.getElementById('ds-max-clones')?.value) || 32,
+    dormancy_inactivity_days: Number(document.getElementById('ds-dorm-days')?.value) || 14,
+    dormancy_grace_days: Number(document.getElementById('ds-grace-days')?.value) || 7,
+    copilot_enterprise_host: document.getElementById('ds-ghe').value.trim(),
+    notify_webhook_url: (document.getElementById('ds-webhook')?.value || '').trim(),
+    ssh_cert_ttl: document.getElementById('ds-sshttl').value.trim(),
+    default_idle_ttl: document.getElementById('ds-idle').value.trim(),
+    hard_max_deadline: document.getElementById('ds-max').value.trim(),
     scim_enabled: document.getElementById('ds-scim').checked,
     ssh_relay_default: document.getElementById('ds-relay').checked,
     dormancy_pre_delete_snapshot: document.getElementById('ds-dormsnap').checked,
-    block_third_party_ai: document.getElementById('ds-blockai').checked
+    block_third_party_ai: document.getElementById('ds-blockai').checked,
+    require_catalog_template: document.getElementById('ds-reqcat') ? document.getElementById('ds-reqcat').checked : true,
+    lab_resource_cap: document.getElementById('ds-labcap') ? document.getElementById('ds-labcap').checked : false
   };
   const r = await fetch('/api/lifecycle/v1/deployment-settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  setMsg('ds-msg', r.ok ? 'Deployment settings saved & persisted.' : `HTTP ${r.status}`, r.ok);
+  setMsg('ds-msg', r.ok ? 'Deployment settings saved & hot-applied across replicas.' : `HTTP ${r.status}`, r.ok);
   await refreshAll();
 }
 async function saveAppearance() {
-  const r = await fetch('/api/lifecycle/v1/appearance', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ org_name: document.getElementById('ap-org').value, banner_text: document.getElementById('ap-banner').value, banner_color: document.getElementById('ap-color').value || 'blue' }) });
+  const r = await fetch('/api/lifecycle/v1/appearance', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      org_name: document.getElementById('ap-org').value,
+      support_url: (document.getElementById('ap-support')?.value || '').trim(),
+      banner_text: document.getElementById('ap-banner').value,
+      banner_color: document.getElementById('ap-color').value || 'blue'
+    })
+  });
   setMsg('ap-msg', r.ok ? 'Appearance saved.' : `HTTP ${r.status}`, r.ok);
   await refreshAll();
 }
@@ -2415,11 +2481,12 @@ async function publishTemplate() {
 }
 
 async function saveQuota() {
+  const cpu = Number(document.getElementById('q-cpu').value) || 16;
   const body = {
     entra_group: document.getElementById('q-group').value,
     max_workspaces: Number(document.getElementById('q-ws').value),
-    max_cpu: Number(document.getElementById('q-cpu').value),
-    max_memory_gib: Number(document.getElementById('q-cpu').value) * 2,
+    max_cpu: cpu,
+    max_memory_gib: Number(document.getElementById('q-mem')?.value) || (cpu * 2),
     max_storage_gib: Number(document.getElementById('q-stor').value)
   };
   await fetch('/api/lifecycle/v1/quotas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

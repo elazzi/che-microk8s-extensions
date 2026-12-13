@@ -115,27 +115,29 @@ type RuntimeTemplateSpec struct {
 	Parameters         map[string]ParameterSchema `json:"parameters,omitempty"`
 }
 
-// RuntimeDeploymentSettings mirrors the AI/Copilot and SSH governance fields of enterprise.DeploymentSettings.
+// RuntimeDeploymentSettings mirrors the AI/Copilot, Admission, and SSH governance fields of enterprise.DeploymentSettings.
 type RuntimeDeploymentSettings struct {
-	CopilotEnterpriseHost string `json:"copilot_enterprise_host,omitempty"`
-	BlockThirdPartyAI     *bool  `json:"block_third_party_ai,omitempty"`
-	SSHCertTTL            string `json:"ssh_cert_ttl,omitempty"`
-	RoutableIPv4CIDR      string `json:"routable_ipv4_cidr,omitempty"`
-	SSHRelayDefault       *bool  `json:"ssh_relay_default,omitempty"`
+	CopilotEnterpriseHost  string `json:"copilot_enterprise_host,omitempty"`
+	BlockThirdPartyAI      *bool  `json:"block_third_party_ai,omitempty"`
+	RequireCatalogTemplate *bool  `json:"require_catalog_template,omitempty"`
+	SSHCertTTL             string `json:"ssh_cert_ttl,omitempty"`
+	RoutableIPv4CIDR       string `json:"routable_ipv4_cidr,omitempty"`
+	SSHRelayDefault        *bool  `json:"ssh_relay_default,omitempty"`
 }
 
 // RuntimePolicySnapshot models the JSON payload returned by GET /v1/internal/runtime-policy.
 type RuntimePolicySnapshot struct {
-	Templates             []RuntimeTemplateSpec      `json:"templates,omitempty"`
-	TemplateRules         map[string]TemplateRule    `json:"template_rules,omitempty"`
-	CopilotGroups         []string                   `json:"copilot_groups,omitempty"`
-	CopilotEntraGroups    []string                   `json:"copilot_entra_groups,omitempty"`
-	BlockThirdPartyAI     *bool                      `json:"block_third_party_ai,omitempty"`
-	CopilotEnterpriseHost string                     `json:"copilot_enterprise_host,omitempty"`
-	SSHCertTTL            string                     `json:"ssh_cert_ttl,omitempty"`
-	RoutableIPv4CIDR      string                     `json:"routable_ipv4_cidr,omitempty"`
-	SSHRelayDefault       *bool                      `json:"ssh_relay_default,omitempty"`
-	DeploymentSettings    *RuntimeDeploymentSettings `json:"deployment_settings,omitempty"`
+	Templates              []RuntimeTemplateSpec      `json:"templates,omitempty"`
+	TemplateRules          map[string]TemplateRule    `json:"template_rules,omitempty"`
+	CopilotGroups          []string                   `json:"copilot_groups,omitempty"`
+	CopilotEntraGroups     []string                   `json:"copilot_entra_groups,omitempty"`
+	BlockThirdPartyAI      *bool                      `json:"block_third_party_ai,omitempty"`
+	RequireCatalogTemplate *bool                      `json:"require_catalog_template,omitempty"`
+	CopilotEnterpriseHost  string                     `json:"copilot_enterprise_host,omitempty"`
+	SSHCertTTL             string                     `json:"ssh_cert_ttl,omitempty"`
+	RoutableIPv4CIDR       string                     `json:"routable_ipv4_cidr,omitempty"`
+	SSHRelayDefault        *bool                      `json:"ssh_relay_default,omitempty"`
+	DeploymentSettings     *RuntimeDeploymentSettings `json:"deployment_settings,omitempty"`
 }
 
 // ConfigStore holds a hot-reloadable PolicyConfig protected by an RWMutex.

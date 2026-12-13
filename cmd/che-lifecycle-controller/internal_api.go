@@ -152,17 +152,20 @@ func (a *lifecycleApp) buildRuntimePolicy() policy.RuntimePolicySnapshot {
 	ds := a.entStore.GetDeploymentSettings()
 	block := ds.BlockThirdPartyAI
 	relayDefault := ds.SSHRelayDefault
+	reqCatalog := ds.RequireCatalogTemplate
 	snap.BlockThirdPartyAI = &block
+	snap.RequireCatalogTemplate = &reqCatalog
 	snap.CopilotEnterpriseHost = strings.TrimSpace(ds.CopilotEnterpriseHost)
 	snap.SSHCertTTL = strings.TrimSpace(ds.SSHCertTTL)
 	snap.RoutableIPv4CIDR = strings.TrimSpace(ds.RoutableIPv4CIDR)
 	snap.SSHRelayDefault = &relayDefault
 	snap.DeploymentSettings = &policy.RuntimeDeploymentSettings{
-		CopilotEnterpriseHost: snap.CopilotEnterpriseHost,
-		BlockThirdPartyAI:     &block,
-		SSHCertTTL:            snap.SSHCertTTL,
-		RoutableIPv4CIDR:      snap.RoutableIPv4CIDR,
-		SSHRelayDefault:       &relayDefault,
+		CopilotEnterpriseHost:  snap.CopilotEnterpriseHost,
+		BlockThirdPartyAI:      &block,
+		RequireCatalogTemplate: &reqCatalog,
+		SSHCertTTL:             snap.SSHCertTTL,
+		RoutableIPv4CIDR:       snap.RoutableIPv4CIDR,
+		SSHRelayDefault:        &relayDefault,
 	}
 	return snap
 }

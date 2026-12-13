@@ -99,7 +99,7 @@ type Appearance struct {
 	SupportURL  string `json:"support_url,omitempty"`
 }
 
-// DeploymentSettings stores cluster-wide MicroK8s, Entra ID, PowerStore CSI, SSH, and Copilot settings.
+// DeploymentSettings stores cluster-wide MicroK8s, Entra ID, Storage, SSH, Lifecycle, Notification, and AI Governance settings.
 type DeploymentSettings struct {
 	EntraIssuerURL         string `json:"entra_issuer_url"`
 	EntraClientID          string `json:"entra_client_id"`
@@ -110,11 +110,18 @@ type DeploymentSettings struct {
 	SSHRelayDefault        bool   `json:"ssh_relay_default"`
 	PowerStoreStorageClass string `json:"powerstore_storage_class"`
 	PowerStoreSnapClass    string `json:"powerstore_snap_class"`
+	DefaultStorageGiB      int    `json:"default_storage_gib,omitempty"`
+	MaxPrebuildClones      int    `json:"max_prebuild_clones,omitempty"`
+	LabResourceCap         bool   `json:"lab_resource_cap,omitempty"`
+	DormancyInactivityDays int    `json:"dormancy_inactivity_days,omitempty"`
+	DormancyGraceDays      int    `json:"dormancy_grace_days,omitempty"`
 	DormancyPreDeleteSnap  bool   `json:"dormancy_pre_delete_snapshot"`
 	CopilotEnterpriseHost  string `json:"copilot_enterprise_host"`
 	BlockThirdPartyAI      bool   `json:"block_third_party_ai"`
+	RequireCatalogTemplate bool   `json:"require_catalog_template,omitempty"`
 	DefaultIdleTTL         string `json:"default_idle_ttl"`
 	HardMaxDeadline        string `json:"hard_max_deadline"`
+	NotifyWebhookURL       string `json:"notify_webhook_url,omitempty"`
 }
 
 type enterpriseSnapshot struct {
@@ -180,16 +187,23 @@ func NewStore() *Store {
 			EntraClientID:          "che-microk8s-enterprise",
 			AdminEntraGroup:        "che-admins",
 			SCIMEnabled:            true,
-			RoutableIPv4CIDR:       "10.50.10.0/24",
+			RoutableIPv4CIDR:       "",
 			SSHCertTTL:             "8h",
 			SSHRelayDefault:        true,
 			PowerStoreStorageClass: "powerstore-ext4",
 			PowerStoreSnapClass:    "powerstore-snapclass",
+			DefaultStorageGiB:      30,
+			MaxPrebuildClones:      0,
+			LabResourceCap:         false,
+			DormancyInactivityDays: 0,
+			DormancyGraceDays:      0,
 			DormancyPreDeleteSnap:  true,
 			CopilotEnterpriseHost:  "corp.ghe.com",
 			BlockThirdPartyAI:      true,
+			RequireCatalogTemplate: true,
 			DefaultIdleTTL:         "30m",
 			HardMaxDeadline:        "12h",
+			NotifyWebhookURL:       "",
 		},
 	}
 }

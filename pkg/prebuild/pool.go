@@ -78,17 +78,21 @@ type versionedKeyValuePersister interface {
 	LoadVersionedJSON(key string, dst any) (uint64, bool, error)
 }
 
+// DefaultMaxClonesPerSnapshot is the default PowerStore CSI thin-clone fan-out cap per golden snapshot.
+const DefaultMaxClonesPerSnapshot = 32
+
 // Pool manages warm Dell PowerStore CSI VolumeSnapshots per DevWorkspace template.
 type Pool struct {
-	mu        sync.Mutex
-	items     []*GoldenSnapshot
-	audit     audit.Recorder
-	clock     func() time.Time
-	stateFile string
-	persister KeyValuePersister
-	lastRev   uint64
-	lastSync  time.Time
-	onChange  func()
+	mu              sync.Mutex
+	items           []*GoldenSnapshot
+	defaultMaxClone int
+	audit           audit.Recorder
+	clock           func() time.Time
+	stateFile       string
+	persister       KeyValuePersister
+	lastRev         uint64
+	lastSync        time.Time
+	onChange        func()
 }
 
 // NewPool constructs a PowerStore CSI prebuild snapshot Pool.
@@ -100,6 +104,26 @@ func NewPool(auditRec audit.Recorder, clock func() time.Time) *Pool {
 		audit: auditRec,
 		clock: clock,
 	}
+}
+
+// SetDefaultMaxClones dynamically updates the default thin-clone fan-out cap for newly registered snapshots.
+func (p *Pool) SetDefaultMaxClones(n int) {
+	if n < 1 {
+		return
+	}
+	p.mu.Lock()
+	p.defaultMaxClone = n
+	p.mu.Unlock()
+}
+
+// DefaultMaxClones returns the current default thin-clone fan-out cap.
+func (p *Pool) DefaultMaxClones() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.defaultMaxClone > 0 {
+		return p.defaultMaxClone
+	}
+	return DefaultMaxClonesPerSnapshot
 }
 
 // SetOnChange registers an optional callback invoked after prebuild pool mutations.
@@ -293,6 +317,9 @@ func (p *Pool) Register(snap GoldenSnapshot) error {
 		snap.ExpiresAt = now.Add(24 * time.Hour)
 	}
 	p.mu.Lock()
+	if snap.MaxClones <= 0 && p.defaultMaxClone > 0 {
+		snap.MaxClones = p.defaultMaxClone
+	}
 	if snap.ID == "" {
 		snap.ID = fmt.Sprintf("%s-%d-%d", snap.SnapshotName, now.UnixNano(), len(p.items)+1)
 	}
