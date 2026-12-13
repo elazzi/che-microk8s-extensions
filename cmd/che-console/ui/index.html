@@ -1266,7 +1266,7 @@ function renderWorkspaceRow(w) {
     : 'Start workspace and open in VS Code Remote-SSH';
   const browserIdeTitle = running ? 'Open Browser IDE (OpenVSCode)' : 'Start workspace and open Browser IDE (OpenVSCode)';
   const jetbrainsTitle = running ? 'Open in IntelliJ IDEA (JetBrains Gateway Remote-SSH)' : 'Start workspace and open in IntelliJ IDEA (JetBrains Gateway)';
-  const sshUri = `vscode://vscode-remote/ssh-remote+che.${encodeURIComponent(w.name)}${w.workDir}`;
+  const sshUri = `vscode://vscode-remote/ssh-remote+che.${encodeURIComponent(w.name)}${w.workDir}?windowId=_blank`;
   const jetbrainsUri = `jetbrains-gateway://connect#type=ssh&host=che.${encodeURIComponent(w.name)}&user=che&port=22&projectPath=${encodeURIComponent(w.workDir)}&ideProductCode=IU`;
   const webIdeUrl = `${webOrigin}?folder=${encodeURIComponent(w.workDir)}`;
   const chkAttr = w.managed ? '' : ' disabled title="External host agent (managed by systemd)"';
