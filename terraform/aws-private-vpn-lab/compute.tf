@@ -156,9 +156,10 @@ resource "aws_instance" "microk8s_worker" {
   }
 
   user_data_base64 = base64gzip(templatefile("${path.module}/templates/worker-cloud-init.sh.tftpl", {
-    microk8s_channel = var.microk8s_channel
-    efs_dns_name     = var.enable_shared_efs ? aws_efs_file_system.shared[0].dns_name : ""
-    nfs_server_ip    = aws_instance.microk8s.private_ip
+    che_release_version = var.che_release_version
+    microk8s_channel    = var.microk8s_channel
+    efs_dns_name        = var.enable_shared_efs ? aws_efs_file_system.shared[0].dns_name : ""
+    nfs_server_ip       = aws_instance.microk8s.private_ip
   }))
 
   depends_on = [

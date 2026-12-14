@@ -24,8 +24,10 @@ apt-get -y \
 apt-get install -y --no-install-recommends \
   ca-certificates \
   curl \
+  e2fsprogs \
   nfs-common \
-  snapd
+  snapd \
+  tar
 
 cat >/etc/sysctl.d/99-che-50mloc.conf <<'EOF'
 # SPDX-License-Identifier: EPL-2.0
@@ -68,4 +70,50 @@ for _ in $(seq 1 60); do
   fi
   sleep 5
 done
-echo "[che-worker-bootstrap] MicroK8s worker & shared NFSv4 storage ready at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Install verified che-nfs-ext4-csi node plugin & start systemd service on shared NFSv4
+CHE_VER="${che_release_version}"
+CHE_TARBALL="che-microk8s-extensions-$${CHE_VER}-linux-amd64.tar.gz"
+CHE_RELEASE_BASE="https://github.com/elazzi/che-microk8s-extensions/releases/download/$${CHE_VER}"
+TMP_DL="$(mktemp -d)"
+chmod 0700 "$${TMP_DL}"
+curl -fsSL --retry 5 --retry-delay 3 "$${CHE_RELEASE_BASE}/$${CHE_TARBALL}" -o "$${TMP_DL}/$${CHE_TARBALL}"
+curl -fsSL --retry 5 --retry-delay 3 "$${CHE_RELEASE_BASE}/SHA256SUMS" -o "$${TMP_DL}/SHA256SUMS"
+(
+  cd "$${TMP_DL}"
+  grep -E "  $${CHE_TARBALL}$$" SHA256SUMS | sha256sum -c --strict -
+)
+mkdir -p /opt/che-microk8s/bin
+tar -xzf "$${TMP_DL}/$${CHE_TARBALL}" --strip-components=1 -C /opt/che-microk8s/bin
+chmod 0755 /opt/che-microk8s/bin/che-*
+rm -rf "$${TMP_DL}"
+
+if [ -x /opt/che-microk8s/bin/che-nfs-ext4-csi ]; then
+  mkdir -p /mnt/che-shared-nfs/disks /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org
+  chmod 0755 /mnt/che-shared-nfs/disks
+  NODE_HOSTNAME="$(hostname)"
+  cat >/etc/systemd/system/che-nfs-ext4-csi.service <<EOF_CSI
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che NFS-backed Sparse ext4 CSI Driver
+After=network-online.target snap.microk8s.daemon-kubelite.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/che-microk8s/bin/che-nfs-ext4-csi \
+  --endpoint /var/snap/microk8s/common/var/lib/kubelet/plugins/nfs-ext4.che.eclipse.org/csi.sock \
+  --nfs-mount-dir /mnt/che-shared-nfs \
+  --node-id $${NODE_HOSTNAME} \
+  --lock-ttl 10m
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF_CSI
+  chmod 0644 /etc/systemd/system/che-nfs-ext4-csi.service
+  systemctl daemon-reload
+  systemctl enable --now che-nfs-ext4-csi.service
+fi
+echo "[che-worker-bootstrap] MicroK8s worker, shared NFSv4 storage & che-nfs-ext4-csi ready at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
