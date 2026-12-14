@@ -137,7 +137,7 @@ resource "aws_instance" "microk8s_worker" {
   vpc_security_group_ids      = [aws_security_group.microk8s_private.id]
   key_name                    = aws_key_pair.lab.key_name
   associate_public_ip_address = false
-  user_data_replace_on_change = true
+  user_data_replace_on_change = false
 
   metadata_options {
     http_endpoint               = "enabled"

@@ -60,14 +60,23 @@ output "bastion_public_ip" {
   value       = var.enable_bastion ? aws_instance.bastion[0].public_ip : null
 }
 
+locals {
+  gateway_endpoint_host = local.use_direct_edge_gateway ? aws_instance.direct_edge[0].public_ip : aws_instance.microk8s.private_ip
+}
+
 output "client_vpn_endpoint_id" {
-  description = "ID of the Mutual-TLS AWS Client VPN endpoint (null when vpn_allowed_cidrs enables the /32 SG-locked OpenVPN gateway)."
-  value       = local.use_ip_locked_vpn_gateway ? null : aws_ec2_client_vpn_endpoint.this[0].id
+  description = "ID of the Mutual-TLS AWS Client VPN endpoint (null when using /32 OpenVPN or VPN-less direct edge mode)."
+  value       = local.use_aws_client_vpn ? aws_ec2_client_vpn_endpoint.this[0].id : null
 }
 
 output "vpn_gateway_public_ip" {
-  description = "Public IPv4 address of the /32 Security-Group-locked Mutual-TLS OpenVPN gateway (null when vpn_allowed_cidrs is empty)."
+  description = "Public IPv4 address of the /32 Security-Group-locked Mutual-TLS OpenVPN gateway (null when not in /32 OpenVPN mode)."
   value       = local.use_ip_locked_vpn_gateway ? aws_instance.vpn_gateway[0].public_ip : null
+}
+
+output "direct_edge_public_ip" {
+  description = "Public IPv4 address of the VPN-less /32 Security-Group-locked direct edge gateway (null when enable_vpn = true)."
+  value       = local.use_direct_edge_gateway ? aws_instance.direct_edge[0].public_ip : null
 }
 
 output "vpn_allowed_cidrs" {
@@ -75,9 +84,14 @@ output "vpn_allowed_cidrs" {
   value       = var.vpn_allowed_cidrs
 }
 
+output "direct_allowed_cidrs" {
+  description = "Operator IPv4 CIDRs permitted to connect directly (without VPN) to TCP 22, 18080, 18088, 18092."
+  value       = var.direct_allowed_cidrs
+}
+
 output "ovpn_config_path" {
-  description = "Absolute local path to the generated 0600 OpenVPN mutual-TLS client configuration (.ovpn)."
-  value       = abspath(local_sensitive_file.ovpn_config.filename)
+  description = "Absolute local path to the generated 0600 OpenVPN mutual-TLS client configuration (.ovpn), or null when enable_vpn = false."
+  value       = var.enable_vpn ? abspath(local_sensitive_file.ovpn_config[0].filename) : null
 }
 
 output "ssh_private_key_path" {
@@ -86,18 +100,18 @@ output "ssh_private_key_path" {
 }
 
 output "console_url" {
-  description = "Private URL of the Che Enterprise Cloud Console (:18088) over AWS Client VPN."
-  value       = "http://${aws_instance.microk8s.private_ip}:18088"
+  description = "URL of the Che Enterprise Cloud Console (:18088)."
+  value       = "http://${local.gateway_endpoint_host}:18088"
 }
 
 output "ssh_relay_url" {
-  description = "Private URL of the stateless HTTP-101 Upgrade SSH Relay gateway (:18092)."
-  value       = "http://${aws_instance.microk8s.private_ip}:18092"
+  description = "URL of the stateless HTTP-101 Upgrade SSH Relay gateway (:18092)."
+  value       = "http://${local.gateway_endpoint_host}:18092"
 }
 
 output "ssh_ca_url" {
-  description = "Private URL of the Ed25519 SSH Certificate Authority (:18080)."
-  value       = "http://${aws_instance.microk8s.private_ip}:18080"
+  description = "URL of the Ed25519 SSH Certificate Authority (:18080)."
+  value       = "http://${local.gateway_endpoint_host}:18080"
 }
 
 output "bootstrap_admin_email" {

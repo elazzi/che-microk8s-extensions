@@ -236,15 +236,22 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# [4/8] Direct internal control-plane port :18090 closed over VPC/VPN
+# [4/8] Direct internal control-plane port :18090 closed over VPC/VPN/Edge
 # ---------------------------------------------------------------------------
-echo "[4/8] Verifying internal control-plane port :18090 is unreachable from VPN..."
-DIRECT_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 \
-  "http://${MICROK8S_IP}:18090/healthz" 2>/dev/null || true)"
-if [ -z "${DIRECT_CODE}" ] || [ "${DIRECT_CODE}" = "000" ]; then
-  pass "Direct http://${MICROK8S_IP}:18090/healthz blocked (127.0.0.1 loopback + zero-trust SG enforced)"
+echo "[4/8] Verifying internal control-plane port :18090 is unreachable externally..."
+CONSOLE_HOST="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlparse(sys.argv[1]).hostname or "")' "${CONSOLE_URL}")"
+DIRECT_CODE_EDGE="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 \
+  "http://${CONSOLE_HOST}:18090/healthz" 2>/dev/null || true)"
+DIRECT_CODE_PRIV="000"
+if [ -n "${MICROK8S_IP}" ] && [ "${MICROK8S_IP}" != "${CONSOLE_HOST}" ]; then
+  DIRECT_CODE_PRIV="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 \
+    "http://${MICROK8S_IP}:18090/healthz" 2>/dev/null || true)"
+fi
+if { [ -z "${DIRECT_CODE_EDGE}" ] || [ "${DIRECT_CODE_EDGE}" = "000" ]; } && \
+   { [ -z "${DIRECT_CODE_PRIV}" ] || [ "${DIRECT_CODE_PRIV}" = "000" ]; }; then
+  pass "Direct :18090/healthz blocked on ${CONSOLE_HOST} (127.0.0.1 loopback + zero-trust SG enforced)"
 else
-  fail "Internal port :18090 unexpectedly reachable from VPN (HTTP ${DIRECT_CODE})"
+  fail "Internal port :18090 unexpectedly reachable (edge=${DIRECT_CODE_EDGE}, private=${DIRECT_CODE_PRIV})"
 fi
 
 # ---------------------------------------------------------------------------

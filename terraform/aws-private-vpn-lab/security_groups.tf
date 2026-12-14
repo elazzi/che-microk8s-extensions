@@ -20,17 +20,21 @@ locals {
     }
   }
 
-  use_ip_locked_vpn_gateway = length(var.vpn_allowed_cidrs) > 0
+  use_direct_edge_gateway   = !var.enable_vpn
+  use_ip_locked_vpn_gateway = var.enable_vpn && length(var.vpn_allowed_cidrs) > 0
+  use_aws_client_vpn        = var.enable_vpn && length(var.vpn_allowed_cidrs) == 0
 
   microk8s_allowed_source_sgs = concat(
-    local.use_ip_locked_vpn_gateway ? [aws_security_group.vpn_gateway[0].id] : [aws_security_group.client_vpn[0].id],
+    local.use_direct_edge_gateway ? [aws_security_group.direct_edge[0].id] : (
+      local.use_ip_locked_vpn_gateway ? [aws_security_group.vpn_gateway[0].id] : [aws_security_group.client_vpn[0].id]
+    ),
     var.enable_bastion ? [aws_security_group.bastion[0].id] : []
   )
 }
 
 # AWS Client VPN ENI security group: zero-trust egress restricted strictly to VPC gateway ports.
 resource "aws_security_group" "client_vpn" {
-  count = local.use_ip_locked_vpn_gateway ? 0 : 1
+  count = local.use_aws_client_vpn ? 1 : 0
 
   name_prefix            = "${var.project_name}-client-vpn-"
   description            = "Zero-trust AWS Client VPN ENI SG allowing egress to VPC only on TCP 22, 18080, 18088, 18092"
@@ -147,6 +151,91 @@ resource "aws_security_group" "vpn_gateway" {
   }
 }
 
+# VPN-less /32 Security-Group-locked Edge Gateway (never permits 0.0.0.0/0).
+resource "aws_security_group" "direct_edge" {
+  count = local.use_direct_edge_gateway ? 1 : 0
+
+  name_prefix            = "${var.project_name}-direct-edge-"
+  description            = "VPN-less /32-locked Edge Gateway SG permitting TCP 22, 18080, 18088, 18092 strictly from direct_allowed_cidrs"
+  vpc_id                 = aws_vpc.this.id
+  revoke_rules_on_delete = true
+
+  dynamic "ingress" {
+    for_each = local.allowed_gateway_ports
+    content {
+      description = "${ingress.value.description} strictly from direct_allowed_cidrs"
+      from_port   = ingress.value.port
+      to_port     = ingress.value.port
+      protocol    = "tcp"
+      cidr_blocks = var.direct_allowed_cidrs
+    }
+  }
+
+  dynamic "egress" {
+    for_each = local.allowed_gateway_ports
+    content {
+      description = "${egress.value.description} to private MicroK8s subnet"
+      from_port   = egress.value.port
+      to_port     = egress.value.port
+      protocol    = "tcp"
+      cidr_blocks = [var.private_subnet_cidr]
+    }
+  }
+
+  egress {
+    description = "Outbound HTTP for Ubuntu apt package installation during cloud-init"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "Outbound HTTPS for Ubuntu security updates during cloud-init"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "VPC DNS UDP resolution"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "udp"
+    cidr_blocks = ["${cidrhost(var.vpc_cidr, 2)}/32"]
+  }
+
+  egress {
+    description = "VPC DNS TCP resolution"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "tcp"
+    cidr_blocks = ["${cidrhost(var.vpc_cidr, 2)}/32"]
+  }
+
+  egress {
+    description = "NTP time sync"
+    from_port   = 123
+    to_port     = 123
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${var.project_name}-direct-edge-sg"
+  }
+
+  lifecycle {
+    create_before_destroy = true
+
+    precondition {
+      condition     = length(var.direct_allowed_cidrs) > 0 && !contains(var.direct_allowed_cidrs, "0.0.0.0/0")
+      error_message = "When enable_vpn = false, direct_allowed_cidrs must specify at least one explicit IPv4 CIDR (e.g. x.x.x.x/32) and never 0.0.0.0/0."
+    }
+  }
+}
+
 # Optional /32-locked SSH bastion security group (never permits 0.0.0.0/0).
 resource "aws_security_group" "bastion" {
   count = var.enable_bastion ? 1 : 0
@@ -202,11 +291,11 @@ resource "aws_security_group" "microk8s_private" {
   dynamic "ingress" {
     for_each = local.allowed_gateway_ports
     content {
-      description     = "${ingress.value.description} from VPN and optional Bastion"
+      description     = "${ingress.value.description} from VPN, Direct Edge, and optional Bastion"
       from_port       = ingress.value.port
       to_port         = ingress.value.port
       protocol        = "tcp"
-      cidr_blocks     = local.use_ip_locked_vpn_gateway ? null : [var.client_vpn_cidr]
+      cidr_blocks     = local.use_aws_client_vpn ? [var.client_vpn_cidr] : null
       security_groups = local.microk8s_allowed_source_sgs
     }
   }

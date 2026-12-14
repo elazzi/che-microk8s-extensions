@@ -78,8 +78,29 @@ variable "enable_vpn_cloudwatch_logs" {
   default     = false
 }
 
+variable "enable_vpn" {
+  description = "When true (default), provisions Mutual-TLS OpenVPN access. When false, disables all VPN resources and exposes gateway ports strictly to direct_allowed_cidrs via a /32 SG-locked edge gateway."
+  type        = bool
+  default     = true
+}
+
+variable "direct_allowed_cidrs" {
+  description = "Required when enable_vpn = false. Explicit operator IPv4 CIDRs (e.g. [\"203.0.113.10/32\"]) allowed to reach TCP 22, 18080, 18088, 18092 on the direct edge gateway (0.0.0.0/0 is forbidden)."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = (
+      alltrue([for cidr in var.direct_allowed_cidrs : can(cidrnetmask(cidr))]) &&
+      !contains(var.direct_allowed_cidrs, "0.0.0.0/0") &&
+      !contains(var.direct_allowed_cidrs, "::/0")
+    )
+    error_message = "direct_allowed_cidrs must contain valid IPv4 CIDRs and must never contain 0.0.0.0/0 or ::/0."
+  }
+}
+
 variable "vpn_allowed_cidrs" {
-  description = "When non-empty, replaces AWS Client VPN with a /32 Security-Group-locked Mutual-TLS OpenVPN gateway permitting UDP 443 and TCP 22 strictly from these IPv4 CIDRs (0.0.0.0/0 is forbidden)."
+  description = "When non-empty and enable_vpn = true, replaces AWS Client VPN with a /32 Security-Group-locked Mutual-TLS OpenVPN gateway permitting UDP 443 and TCP 22 strictly from these IPv4 CIDRs (0.0.0.0/0 is forbidden)."
   type        = list(string)
   default     = []
 
@@ -94,7 +115,7 @@ variable "vpn_allowed_cidrs" {
 }
 
 variable "vpn_gateway_instance_type" {
-  description = "EC2 instance type for the /32 Security-Group-locked Mutual-TLS OpenVPN gateway when vpn_allowed_cidrs is non-empty."
+  description = "EC2 instance type for the /32 Security-Group-locked edge gateway (VPN or direct mode)."
   type        = string
   default     = "t3.micro"
 }

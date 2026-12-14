@@ -88,7 +88,8 @@ fi
 
 SSH_RELAY_URL="$(tf_out ssh_relay_url)"
 SSH_CA_URL="$(tf_out ssh_ca_url)"
-OVPN_CONFIG_PATH="$(tf_out ovpn_config_path)"
+OVPN_CONFIG_PATH="$(tf_out ovpn_config_path || true)"
+DIRECT_EDGE_IP="$(tf_out direct_edge_public_ip || true)"
 SSH_PRIVATE_KEY_PATH="$(tf_out ssh_private_key_path)"
 MICROK8S_PRIVATE_IP="$(tf_out microk8s_private_ip)"
 BOOTSTRAP_ADMIN_EMAIL="$(tf_out bootstrap_admin_email)"
@@ -258,6 +259,10 @@ cat <<EOF
    - Relay Token Env (0600): ${RELAY_ENV_FILE} [REDACTED]
    - SSH Proxy Wrapper:      ${PROXY_WRAPPER} (--auto-direct --relay=true)
    - OpenSSH Wildcard Host:  Host che.* in ${SSH_CONFIG_FILE}
+EOF
+
+if [ -n "${OVPN_CONFIG_PATH}" ] && [ "${OVPN_CONFIG_PATH}" != "null" ]; then
+  cat <<EOF
 
 2. Connect OpenVPN Mutual-TLS Tunnel (UDP 443 -> Private VPC):
    sudo openvpn --config "${OVPN_CONFIG_PATH}"
@@ -267,6 +272,21 @@ cat <<EOF
    - Stateless SSH Relay:    ${SSH_RELAY_URL}
    - OpenSSH Ed25519 CA:     ${SSH_CA_URL}
    - Private MicroK8s Node:  ubuntu@${MICROK8S_PRIVATE_IP} (-i "${SSH_PRIVATE_KEY_PATH}")
+EOF
+else
+  cat <<EOF
+
+2. Network Access: Direct /32 Security-Group-locked access (no VPN required; edge IP ${DIRECT_EDGE_IP})
+
+3. Access Che Enterprise Cloud Console (directly from allowed IPv4):
+   - Console URL:            ${CONSOLE_URL}
+   - Stateless SSH Relay:    ${SSH_RELAY_URL}
+   - OpenSSH Ed25519 CA:     ${SSH_CA_URL}
+   - Private MicroK8s Node:  ssh -i "${SSH_PRIVATE_KEY_PATH}" -J ubuntu@${DIRECT_EDGE_IP} ubuntu@${MICROK8S_PRIVATE_IP}
+EOF
+fi
+
+cat <<EOF
    - Bootstrap Admin Email:  ${BOOTSTRAP_ADMIN_EMAIL}
 EOF
 

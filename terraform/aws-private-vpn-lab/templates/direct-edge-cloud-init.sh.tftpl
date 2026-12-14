@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: EPL-2.0
+#
+# Hardened Ubuntu 24.04 LTS VPN-Less /32-Locked TCP Edge Gateway Bootstrap
+# Forwards strictly TCP 18080, 18088, 18092 to the private MicroK8s control-plane node.
+
+set -euo pipefail
+set +x
+umask 077
+
+mkdir -p /var/log
+touch /var/log/che-direct-edge-cloud-init.log
+chmod 0600 /var/log/che-direct-edge-cloud-init.log
+exec > >(tee -a /var/log/che-direct-edge-cloud-init.log) 2>&1
+
+echo "[che-direct-edge] Starting VPN-less /32 edge gateway bootstrap at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends iptables
+
+cat >/etc/sysctl.d/99-che-direct-edge.conf <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+net.ipv4.ip_forward = 1
+EOF
+chmod 0644 /etc/sysctl.d/99-che-direct-edge.conf
+sysctl --system
+
+cat >/usr/local/sbin/che-direct-edge-firewall.sh <<'EOF'
+#!/usr/bin/env bash
+# SPDX-License-Identifier: EPL-2.0
+set -euo pipefail
+
+PRIMARY_IF="$(ip -o -4 route show to default | awk '{print $5}' | head -n1)"
+if [ -z "$${PRIMARY_IF}" ]; then
+  echo "ERROR: Could not detect primary default network interface" >&2
+  exit 1
+fi
+
+iptables -t nat -F PREROUTING || true
+iptables -t nat -F POSTROUTING || true
+iptables -F FORWARD || true
+iptables -P FORWARD DROP
+
+iptables -t nat -A PREROUTING -i "$${PRIMARY_IF}" -p tcp -m multiport --dports 18080,18088,18092 -j DNAT --to-destination "${microk8s_private_ip}"
+iptables -t nat -A POSTROUTING -o "$${PRIMARY_IF}" -d "${microk8s_private_ip}/32" -p tcp -m multiport --dports 18080,18088,18092 -j MASQUERADE
+
+iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A FORWARD -p tcp -d "${microk8s_private_ip}/32" -m multiport --dports 18080,18088,18092 -j ACCEPT
+iptables -A FORWARD -j REJECT --reject-with icmp-admin-prohibited
+EOF
+chmod 0750 /usr/local/sbin/che-direct-edge-firewall.sh
+
+cat >/etc/systemd/system/che-direct-edge-firewall.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che VPN-Less /32 Edge TCP Forwarder (18080, 18088, 18092)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/che-direct-edge-firewall.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 /etc/systemd/system/che-direct-edge-firewall.service
+
+systemctl daemon-reload
+systemctl enable --now che-direct-edge-firewall.service
+systemctl is-active --quiet che-direct-edge-firewall.service
+
+echo "[che-direct-edge] Direct /32 TCP forwarder active (-> ${microk8s_private_ip}:18080,18088,18092) at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
