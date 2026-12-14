@@ -289,6 +289,7 @@
       <div class="page-actions">
         <button class="btn" onclick="refreshAll()"><span class="ic" data-ic="refresh"></span>Refresh</button>
         <button id="btn-cli-setup" class="btn" onclick="openCLISetupModal()"><span class="ic" data-ic="terminal"></span>Setup Local VS Code</button>
+        <button id="btn-ps1-ssh-fix" class="btn" onclick="installPowerShellSSHFix()"><span class="ic" data-ic="download"></span>Install PowerShell SSH Fix</button>
         <button id="btn-top-share" class="btn" onclick="openShareModal()"><span class="ic" data-ic="share"></span>Share Port</button>
         <button id="btn-create-ws" class="btn btn-primary" onclick="openCreateWS()"><span class="ic" data-ic="plus"></span>Create Workspace</button>
       </div>
@@ -881,13 +882,14 @@ large-16cpu:16:32Gi:60Gi:2</textarea>
         </div>
       </div>
       <div>
-        <label for="cli-cmd-win">Windows (PowerShell)</label>
+        <label for="cli-cmd-win">Windows (PowerShell — fixes BOM, NTFS ACLs, OpenSSH path &amp; SSH cert)</label>
         <div style="display:flex;gap:8px;align-items:center">
           <input id="cli-cmd-win" readonly style="font-family:var(--mono);font-size:12px"/>
           <button class="btn" type="button" onclick="copyCLICmd('cli-cmd-win')">Copy</button>
+          <button id="btn-modal-ps1-fix" class="btn btn-primary" type="button" onclick="installPowerShellSSHFix()"><span class="ic" data-ic="download"></span>Download .ps1 Fix</button>
         </div>
       </div>
-      <div class="sub">After installing, click <strong>Open in VS Code</strong> on any workspace row or run <code>ssh che.&lt;workspace&gt;</code>. Verify checksums at <a id="cli-sums-link" href="/cli/SHA256SUMS" target="_blank" rel="noopener">/cli/SHA256SUMS</a>.</div>
+      <div class="sub">After running the script (or <code>powershell -ExecutionPolicy Bypass -File "$HOME\Downloads\che-fix-ssh.ps1"</code>), click <strong>Open in VS Code</strong> on any workspace row or run <code>ssh che.&lt;workspace&gt;</code>. Verify checksums at <a id="cli-sums-link" href="/cli/SHA256SUMS" target="_blank" rel="noopener">/cli/SHA256SUMS</a>.</div>
     </div>
     <div class="m-foot">
       <div id="cli-setup-msg" class="msg"></div>
@@ -1113,7 +1115,8 @@ const ICONS = {
   memory: '<rect x="1.8" y="4.5" width="12.4" height="6.5" rx="1"/><path d="M4.5 11v2M8 11v2M11.5 11v2M4.8 7v1.5M8 7v1.5M11.2 7v1.5"/>',
   bolt: '<path d="M9 1.8 3.5 9H8l-1 5.2L12.5 7H8l1-5.2Z"/>',
   clock: '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>',
-  disk: '<ellipse cx="8" cy="4" rx="5.5" ry="2"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/>'
+  disk: '<ellipse cx="8" cy="4" rx="5.5" ry="2"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/>',
+  download: '<path d="M8 2.5v7M5 7.5 8 10.5 11 7.5"/><path d="M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5"/>'
 };
 function icon(name) { return `<span class="ic"><svg viewBox="0 0 16 16" aria-hidden="true">${ICONS[name] || ''}</svg></span>`; }
 function hydrateIcons(root) {
@@ -3146,7 +3149,17 @@ function closeLogs() {
   document.getElementById('log-drawer').classList.remove('open');
 }
 
-function openCLISetupModal() {
+async function fetchSSHBootstrapPayload() {
+  const res = await fetch('/api/ssh/powershell-fix', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Accept': 'application/json' }
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return await res.json();
+}
+
+async function openCLISetupModal() {
   const origin = window.location.origin;
   const uEl = document.getElementById('cli-cmd-unix');
   const wEl = document.getElementById('cli-cmd-win');
@@ -3157,6 +3170,48 @@ function openCLISetupModal() {
   const msg = document.getElementById('cli-setup-msg');
   if (msg) { msg.textContent = ''; msg.className = 'msg'; }
   document.getElementById('cli-setup-modal').classList.add('open');
+  try {
+    const data = await fetchSSHBootstrapPayload();
+    if (uEl && data.one_liner_unix) uEl.value = data.one_liner_unix;
+    if (wEl && data.one_liner_win) wEl.value = data.one_liner_win;
+  } catch {}
+}
+
+async function installPowerShellSSHFix() {
+  const origin = window.location.origin;
+  const uEl = document.getElementById('cli-cmd-unix');
+  const wEl = document.getElementById('cli-cmd-win');
+  const sEl = document.getElementById('cli-sums-link');
+  if (sEl) { sEl.href = `${origin}/cli/SHA256SUMS`; sEl.textContent = `${origin}/cli/SHA256SUMS`; }
+  const msg = document.getElementById('cli-setup-msg');
+  try {
+    const data = await fetchSSHBootstrapPayload();
+    if (uEl && data.one_liner_unix) uEl.value = data.one_liner_unix;
+    if (wEl && data.one_liner_win) wEl.value = data.one_liner_win;
+    const filename = data.filename || 'che-fix-ssh.ps1';
+    const blob = new Blob([data.script || ''], { type: 'text/plain;charset=utf-8' });
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+    const runCmd = `powershell -ExecutionPolicy Bypass -File "$HOME\\Downloads\\${filename}"`;
+    try { await navigator.clipboard.writeText(runCmd); } catch {}
+    document.getElementById('cli-setup-modal').classList.add('open');
+    if (msg) {
+      msg.textContent = `Downloaded ${filename} (15m auth ticket embedded) and copied: ${runCmd}`;
+      msg.className = 'msg ok';
+    }
+  } catch (err) {
+    document.getElementById('cli-setup-modal').classList.add('open');
+    if (msg) {
+      msg.textContent = 'Could not generate authenticated PowerShell fix (' + (err && err.message ? err.message : 'error') + '). Use the PowerShell one-liner above.';
+      msg.className = 'msg err';
+    }
+  }
 }
 
 function closeCLISetupModal() {

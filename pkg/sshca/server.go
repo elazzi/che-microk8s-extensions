@@ -5,6 +5,7 @@ package sshca
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +39,16 @@ type ServerConfig struct {
 type SignHTTPRequest struct {
 	PublicKey  string `json:"public_key"`
 	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+}
+
+// InternalSignHTTPRequest is the JSON body accepted by POST /v1/internal/sign.
+// Only first-party control-plane callers presenting X-Che-Internal-Token may mint
+// SSH certificates for authenticated non-OIDC users (e.g. bcrypt local / SAML console sessions).
+type InternalSignHTTPRequest struct {
+	Principal  string   `json:"principal"`
+	Groups     []string `json:"groups,omitempty"`
+	PublicKey  string   `json:"public_key"`
+	TTLSeconds int64    `json:"ttl_seconds,omitempty"`
 }
 
 // Server exposes the che-ssh-ca HTTP endpoints (/healthz, /ca.pub, /v1/sign).
@@ -107,6 +118,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/ca.pub", s.handleCAPub)
 	s.mux.HandleFunc("/v1/sign", s.handleSign)
+	s.mux.HandleFunc("/v1/internal/sign", s.handleInternalSign)
 	s.mux.Handle("/metrics", s.metrics)
 
 	return s, nil
@@ -256,20 +268,78 @@ func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
-	if strings.TrimSpace(req.PublicKey) == "" {
+	s.signAndRespond(w, r, claims, req.PublicKey, req.TTLSeconds)
+}
+
+func (s *Server) handleInternalSign(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.internalToken == "" {
+		writeJSONError(w, http.StatusServiceUnavailable, "internal signing unavailable: internal token not configured")
+		return
+	}
+	got := strings.TrimSpace(r.Header.Get("X-Che-Internal-Token"))
+	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.internalToken)) != 1 {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized: valid X-Che-Internal-Token required")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxSignRequestBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	var req InternalSignHTTPRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	principal := strings.TrimSpace(req.Principal)
+	if principal == "" {
+		writeJSONError(w, http.StatusBadRequest, "principal is required")
+		return
+	}
+	if s.isUserRevoked(r.Context(), principal) {
+		s.metrics.IncCounter("che_ssh_ca_sign_requests_total", map[string]string{"outcome": "denied"})
+		s.emitAudit(r.Context(), auditPayload{
+			Action:   "ssh.cert.denied",
+			Actor:    principal,
+			Groups:   req.Groups,
+			SourceIP: r.RemoteAddr,
+			Outcome:  "denied",
+			Reason:   "SCIM user deactivated or revoked",
+		})
+		writeJSONError(w, http.StatusForbidden, "user account is deactivated or revoked")
+		return
+	}
+	claims := &Claims{
+		Subject:           principal,
+		PreferredUsername: principal,
+		UPN:               principal,
+		Email:             principal,
+		Groups:            req.Groups,
+	}
+	s.signAndRespond(w, r, claims, req.PublicKey, req.TTLSeconds)
+}
+
+func (s *Server) signAndRespond(w http.ResponseWriter, r *http.Request, claims *Claims, publicKey string, ttlSeconds int64) {
+	if strings.TrimSpace(publicKey) == "" {
 		writeJSONError(w, http.StatusBadRequest, "public_key is required")
 		return
 	}
 
-	userPubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(req.PublicKey))
+	userPubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(publicKey))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid SSH public key: %v", err))
 		return
 	}
 
 	var requestedTTL time.Duration
-	if req.TTLSeconds > 0 {
-		requestedTTL = time.Duration(req.TTLSeconds) * time.Second
+	if ttlSeconds > 0 {
+		requestedTTL = time.Duration(ttlSeconds) * time.Second
 	}
 
 	result, err := s.ca.SignUserCert(claims, userPubKey, requestedTTL)
@@ -278,6 +348,7 @@ func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	principal := claims.Principal()
 	s.logger.Printf("ssh-ca: issued cert serial=%d key_id=%s principals=%v valid_before=%s",
 		result.Serial, result.KeyID, result.Principals, result.ValidBefore.Format(time.RFC3339))
 

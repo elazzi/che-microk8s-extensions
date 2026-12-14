@@ -3,8 +3,13 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +17,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/elazzi/che-microk8s-extensions/pkg/sshca"
 )
 
 func TestCLIInstallHandler_ScriptsChecksumsAndDownloads(t *testing.T) {
@@ -149,5 +158,148 @@ func TestAuthMiddleware_AllowsPublicReadOnlyCLIInstall(t *testing.T) {
 	wrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://10.50.10.35:18088/cli/install.sh", nil))
 	if rec.Code == http.StatusOK {
 		t.Fatalf("unauthenticated POST /cli/install.sh unexpectedly succeeded")
+	}
+}
+
+func TestPowerShellSSHFixAndBootstrapExchange(t *testing.T) {
+	ca, err := sshca.NewCA(sshca.CAConfig{AutoGenerate: true, ExtraPrincipals: []string{"che", "dev"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	verifier, _ := sshca.NewOIDCVerifier(sshca.OIDCVerifierConfig{
+		Issuer:     "https://login.example/v2.0",
+		Audience:   "app",
+		StaticKeys: map[string]*rsa.PublicKey{"k1": &rsaKey.PublicKey},
+	})
+	caSrv, err := sshca.NewServer(sshca.ServerConfig{
+		CA:               ca,
+		Verifier:         verifier,
+		InternalAPIToken: "test-internal-tok",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsCA := httptest.NewServer(caSrv)
+	defer tsCA.Close()
+
+	t.Setenv("CHE_SSH_CA_INTERNAL_URL", tsCA.URL)
+	t.Setenv("CHE_SSH_RELAY_TOKEN", "relay-secret-xyz")
+
+	a := &authConfig{
+		Enabled:          true,
+		SigningSecret:    bytes.Repeat([]byte{0x42}, 32),
+		InternalAPIToken: "test-internal-tok",
+	}
+	base := newConsoleHandler("http://127.0.0.1:18090", "http://127.0.0.1:13333", "/ide/", "vscode://...")
+	wrapped := a.wrap(base)
+
+	// 1. Unauthenticated POST /api/ssh/powershell-fix must fail closed (401).
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://18.201.235.224:18088/api/ssh/powershell-fix", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth POST /api/ssh/powershell-fix = %d, want 401", rec.Code)
+	}
+
+	// 2. Cross-site CSRF POST /api/ssh/powershell-fix must fail closed (403).
+	sessCookie := &http.Cookie{
+		Name:  sessionCookieName,
+		Value: a.signSession(sessionUser{Email: "dev@corp.internal", Role: "developer", Groups: []string{"local-devs"}, Exp: 9999999999}),
+	}
+	csrfReq := httptest.NewRequest(http.MethodPost, "http://18.201.235.224:18088/api/ssh/powershell-fix", nil)
+	csrfReq.AddCookie(sessCookie)
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, csrfReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST /api/ssh/powershell-fix = %d, want 403", rec.Code)
+	}
+
+	// 3. Authenticated POST /api/ssh/powershell-fix returns repaired PS1 script + 15m ticket.
+	okReq := httptest.NewRequest(http.MethodPost, "http://18.201.235.224:18088/api/ssh/powershell-fix", nil)
+	okReq.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, okReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated POST /api/ssh/powershell-fix = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	var fixResp struct {
+		Ticket   string `json:"ticket"`
+		Filename string `json:"filename"`
+		Script   string `json:"script"`
+		OneWin   string `json:"one_liner_win"`
+		OneUnix  string `json:"one_liner_unix"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&fixResp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(fixResp.Ticket, "che_bt_") || fixResp.Filename != "che-fix-ssh.ps1" {
+		t.Fatalf("unexpected fix response metadata: %+v", fixResp)
+	}
+	for _, want := range []string{
+		"UTF8Encoding $false",
+		"UserKnownHostsFile none",
+		"(OI)(CI)(F)",
+		"Repair-SshFileWritable",
+		"remote.SSH.useLocalServer",
+		"/api/ssh/bootstrap-exchange",
+		fixResp.Ticket,
+	} {
+		if !strings.Contains(fixResp.Script, want) {
+			t.Fatalf("che-fix-ssh.ps1 missing %q", want)
+		}
+	}
+	if strings.Contains(fixResp.Script, "Lock-SshPrivateFile -TargetPath $SshDir") {
+		t.Fatalf("che-fix-ssh.ps1 must not strip inheritance on $SshDir without (OI)(CI)(F)")
+	}
+
+	// 4. Exchange the ticket + client SSH public key cleanly without cookies.
+	userPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userSSHPub, _ := ssh.NewPublicKey(userPub)
+	exBody, _ := json.Marshal(map[string]string{
+		"ticket":     fixResp.Ticket,
+		"public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(userSSHPub))),
+	})
+	exReq := httptest.NewRequest(http.MethodPost, "http://18.201.235.224:18088/api/ssh/bootstrap-exchange", bytes.NewReader(exBody))
+	exReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, exReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/ssh/bootstrap-exchange = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	var exOut struct {
+		Email       string   `json:"email"`
+		Certificate string   `json:"certificate"`
+		CAPub       string   `json:"ca_public_key"`
+		Principals  []string `json:"principals"`
+		RelayToken  string   `json:"relay_token"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&exOut); err != nil {
+		t.Fatal(err)
+	}
+	if exOut.Email != "dev@corp.internal" || exOut.RelayToken != "relay-secret-xyz" || !strings.HasPrefix(exOut.CAPub, "ssh-ed25519 ") {
+		t.Fatalf("unexpected exchange output: %+v", exOut)
+	}
+	parsedCertKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(exOut.Certificate))
+	if err != nil {
+		t.Fatalf("parse issued certificate: %v", err)
+	}
+	cert, ok := parsedCertKey.(*ssh.Certificate)
+	if !ok || len(cert.ValidPrincipals) == 0 || cert.ValidPrincipals[0] != "dev@corp.internal" {
+		t.Fatalf("unexpected SSH certificate: %#v", parsedCertKey)
+	}
+
+	// 5. Tampered ticket must fail closed (401).
+	badBody, _ := json.Marshal(map[string]string{
+		"ticket":     fixResp.Ticket + "0",
+		"public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(userSSHPub))),
+	})
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://18.201.235.224:18088/api/ssh/bootstrap-exchange", bytes.NewReader(badBody)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered ticket exchange = %d, want 401", rec.Code)
 	}
 }

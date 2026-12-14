@@ -989,6 +989,10 @@ func (a *authConfig) checkCSRFAndCSWSH(r *http.Request) error {
 	if isServiceAccountPassthroughRequest(r) {
 		return nil
 	}
+	// Cookie-less CLI SSH bootstrap exchange authenticates strictly via HMAC ticket in body.
+	if r.Method == http.MethodPost && r.URL.Path == "/api/ssh/bootstrap-exchange" {
+		return nil
+	}
 	isWS := strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
 	isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
 	if !isMutating && !isWS {
@@ -1180,6 +1184,9 @@ func (a *authConfig) wrap(next http.Handler) http.Handler {
 
 	a.registerOIDCRoutes(mux)
 	a.registerSAMLRoutes(mux)
+
+	mux.HandleFunc("/api/ssh/powershell-fix", a.handleSSHPowerShellFix)
+	mux.HandleFunc("/api/ssh/bootstrap-exchange", a.handleSSHBootstrapExchange)
 
 	mux.HandleFunc("/admin/revoke-user", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

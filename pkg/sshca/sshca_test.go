@@ -465,3 +465,106 @@ func TestSSHCA_H05_RequiresIssuerAudienceRejectsWeakRSAAndRevokedSCIMUsers(t *te
 		t.Fatalf("expected X-Che-Internal-Token sent to lifecycle controller, got %q", gotInternalTok)
 	}
 }
+
+func TestInternalSignEndpoint_AuthRevocationAndSuccess(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	ca, _ := sshca.NewCA(sshca.CAConfig{AutoGenerate: true, ExtraPrincipals: []string{"che", "dev"}})
+	verifier, _ := sshca.NewOIDCVerifier(sshca.OIDCVerifierConfig{
+		Issuer:     "https://login.example/v2.0",
+		Audience:   "app",
+		StaticKeys: map[string]*rsa.PublicKey{"k1": &rsaKey.PublicKey},
+	})
+
+	lcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/scim/revoked" {
+			_, _ = w.Write([]byte(`{"revoked":["revoked@corp.internal"]}`))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer lcSrv.Close()
+
+	// 1. Fails closed (503) when InternalAPIToken is not configured.
+	srvUnconf, _ := sshca.NewServer(sshca.ServerConfig{CA: ca, Verifier: verifier})
+	tsUnconf := httptest.NewServer(srvUnconf)
+	defer tsUnconf.Close()
+
+	userPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	userSSHPub, _ := ssh.NewPublicKey(userPub)
+	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(userSSHPub)))
+
+	body, _ := json.Marshal(sshca.InternalSignHTTPRequest{Principal: "dev@corp.internal", PublicKey: pubLine})
+	resp, err := http.Post(tsUnconf.URL+"/v1/internal/sign", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured internal token status = %d, want 503", resp.StatusCode)
+	}
+
+	// 2. Rejects missing/wrong token (401), revoked user (403), and signs active user (200).
+	srv, _ := sshca.NewServer(sshca.ServerConfig{
+		CA:               ca,
+		Verifier:         verifier,
+		LifecycleURL:     lcSrv.URL,
+		AuditURL:         lcSrv.URL,
+		InternalAPIToken: "internal-test-secret",
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	doPost := func(tok string, reqBody sshca.InternalSignHTTPRequest) *http.Response {
+		b, _ := json.Marshal(reqBody)
+		r, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/internal/sign", bytes.NewReader(b))
+		r.Header.Set("Content-Type", "application/json")
+		if tok != "" {
+			r.Header.Set("X-Che-Internal-Token", tok)
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	r401 := doPost("wrong-token", sshca.InternalSignHTTPRequest{Principal: "dev@corp.internal", PublicKey: pubLine})
+	r401.Body.Close()
+	if r401.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong internal token status = %d, want 401", r401.StatusCode)
+	}
+
+	r403 := doPost("internal-test-secret", sshca.InternalSignHTTPRequest{Principal: "revoked@corp.internal", PublicKey: pubLine})
+	r403.Body.Close()
+	if r403.StatusCode != http.StatusForbidden {
+		t.Fatalf("revoked user internal sign status = %d, want 403", r403.StatusCode)
+	}
+
+	r200 := doPost("internal-test-secret", sshca.InternalSignHTTPRequest{
+		Principal: "dev@corp.internal",
+		Groups:    []string{"local-devs"},
+		PublicKey: pubLine,
+	})
+	defer r200.Body.Close()
+	if r200.StatusCode != http.StatusOK {
+		t.Fatalf("valid internal sign status = %d, want 200", r200.StatusCode)
+	}
+	var out sshca.SignResult
+	if err := json.NewDecoder(r200.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	parsedKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(out.Certificate))
+	if err != nil {
+		t.Fatalf("parse returned SSH cert: %v", err)
+	}
+	cert, ok := parsedKey.(*ssh.Certificate)
+	if !ok {
+		t.Fatalf("expected *ssh.Certificate, got %T", parsedKey)
+	}
+	if len(cert.ValidPrincipals) == 0 || cert.ValidPrincipals[0] != "dev@corp.internal" {
+		t.Fatalf("unexpected principals %v", cert.ValidPrincipals)
+	}
+}

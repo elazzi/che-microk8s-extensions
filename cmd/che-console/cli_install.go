@@ -236,6 +236,46 @@ PY_VSC
   done
 fi
 
+if [ -n "${CHE_BOOTSTRAP_TICKET:-}" ] && command -v python3 >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
+  KEY_PATH="${SSH_DIR}/che_ed25519"
+  if [ ! -f "${KEY_PATH}" ]; then
+    ssh-keygen -t ed25519 -N "" -f "${KEY_PATH}" >/dev/null 2>&1 || true
+  fi
+  chmod 0600 "${KEY_PATH}" 2>/dev/null || true
+  if [ -f "${KEY_PATH}.pub" ]; then
+    CHE_KEY_PATH="${KEY_PATH}" CHE_CONSOLE_URL="${CONSOLE_URL}" CHE_SSH_DIR="${SSH_DIR}" python3 - <<'PY_BOOT' || true
+import json, os, urllib.request
+key_path = os.environ["CHE_KEY_PATH"]
+ssh_dir = os.environ["CHE_SSH_DIR"]
+with open(key_path + ".pub", "r", encoding="utf-8") as fh:
+    pub = fh.read().strip()
+payload = json.dumps({"ticket": os.environ["CHE_BOOTSTRAP_TICKET"], "public_key": pub}).encode("utf-8")
+req = urllib.request.Request(
+    os.environ["CHE_CONSOLE_URL"].rstrip("/") + "/api/ssh/bootstrap-exchange",
+    data=payload,
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=10) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+if data.get("certificate"):
+    fd = os.open(key_path + "-cert.pub", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(data["certificate"].strip() + "\n")
+if data.get("ca_public_key"):
+    with open(key_path + "-ca.pub", "w", encoding="utf-8") as fh:
+        fh.write(data["ca_public_key"].strip() + "\n")
+if data.get("relay_token"):
+    fd = os.open(os.path.join(ssh_dir, "che_relay.env"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("CHE_SSH_RELAY_TOKEN=" + data["relay_token"].strip() + "\n")
+        if data.get("relay_url"):
+            fh.write("CHE_SSH_RELAY_URL=" + data["relay_url"].strip() + "\n")
+print("[che-cli] Provisioned short-lived SSH user certificate and relay credentials.")
+PY_BOOT
+  fi
+fi
+
 echo ""
 echo "[che-cli] Installed ${BIN_PATH} and configured Host che.* in ${SSH_CONFIG}."
 echo "[che-cli] Ensure ${INSTALL_DIR} is on your PATH, then authenticate with:"
@@ -246,23 +286,108 @@ echo "  ssh che.<workspace-name>"
 }
 
 func renderInstallPS1(origin, relayURL, caURL string) string {
+	return renderInstallPS1WithTicket(origin, relayURL, caURL, "")
+}
+
+func renderInstallPS1WithTicket(origin, relayURL, caURL, bootstrapTicket string) string {
 	return fmt.Sprintf(`# SPDX-License-Identifier: EPL-2.0
-# Self-service Eclipse Che Enterprise CLI installer (Windows PowerShell)
+# Self-service Eclipse Che Enterprise CLI installer & Windows OpenSSH Repair Script
+# Fixes UTF-8 BOM config breaks, Windows NTFS ACL errors, forward-slash ProxyCommand paths,
+# native Windows OpenSSH selection, and local-auth SSH cert + relay token bootstrap.
 $ErrorActionPreference = "Stop"
 
 $ConsoleUrl = %q
 $RelayUrl   = %q
 $CaUrl      = %q
+$Ticket     = %q
+if ([string]::IsNullOrWhiteSpace($Ticket)) {
+    $Ticket = $env:CHE_BOOTSTRAP_TICKET
+}
+
 $InstallDir = Join-Path $env:LOCALAPPDATA "Che\bin"
 $BinPath    = Join-Path $InstallDir "che-ssh-auth.exe"
 $SshDir     = Join-Path $env:USERPROFILE ".ssh"
 $SshConfig  = Join-Path $SshDir "config"
+$KeyPath    = Join-Path $SshDir "che_ed25519"
+$CertPath   = "$KeyPath-cert.pub"
+$CaPubPath  = "$KeyPath-ca.pub"
+$RelayTok   = Join-Path $SshDir "che_relay.tok"
+$Utf8NoBom  = New-Object System.Text.UTF8Encoding $false
+$NL         = [string][char]10
+$CR         = [string][char]13
+$Q          = [string][char]34
+
+function Repair-SshFileWritable {
+    param([string]$FilePath)
+    if (-not (Test-Path -LiteralPath $FilePath)) { return }
+    $Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    try { & icacls.exe $FilePath /grant:r "*${Sid}:(F)" "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null } catch {}
+    try { & icacls.exe $FilePath /inheritance:e | Out-Null } catch {}
+    try {
+        $Item = Get-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $Item -and ($Item.Attributes -band [System.IO.FileAttributes]::ReadOnly)) {
+            $Item.Attributes = $Item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+    } catch {}
+    $CanWrite = $false
+    try {
+        $Fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+        $Fs.Close()
+        $CanWrite = $true
+    } catch {}
+    if (-not $CanWrite) {
+        Write-Warning "[che-cli] $FilePath is owned by another account; requesting one-time UAC ownership repair..."
+        try {
+            $Cmd = "takeown.exe /F $Q$FilePath$Q & icacls.exe $Q$FilePath$Q /inheritance:r /grant:r $Q*${Sid}:(F)$Q $Q*S-1-5-18:(F)$Q $Q*S-1-5-32-544:(F)$Q & attrib.exe -R $Q$FilePath$Q"
+            Start-Process -FilePath "cmd.exe" -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @("/c", $Cmd)
+        } catch {}
+    }
+}
+
+function Write-Utf8NoBom {
+    param([string]$Path, [string]$Content)
+    Repair-SshFileWritable -FilePath $Path
+    $Fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+    try {
+        $Sw = New-Object System.IO.StreamWriter($Fs, $Utf8NoBom)
+        try {
+            $Sw.Write($Content)
+            $Sw.Flush()
+        } finally {
+            $Sw.Dispose()
+        }
+    } finally {
+        $Fs.Dispose()
+    }
+}
+
+function Lock-SshDirectory {
+    param([string]$DirPath)
+    if (-not (Test-Path -LiteralPath $DirPath)) { return }
+    try {
+        $Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & icacls.exe $DirPath /inheritance:r /grant:r "*${Sid}:(OI)(CI)(F)" "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" | Out-Null
+    } catch {}
+}
+
+function Lock-SshPrivateFile {
+    param([string]$TargetPath)
+    if (-not (Test-Path -LiteralPath $TargetPath)) { return }
+    try {
+        $Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & icacls.exe $TargetPath /inheritance:r /grant:r "*${Sid}:(F)" "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
+    } catch {}
+}
 
 $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
 $Asset = "che-ssh-auth-windows-$Arch.exe"
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $SshDir | Out-Null
+Lock-SshDirectory -DirPath $SshDir
+foreach ($ExistingFile in @($SshConfig, $KeyPath, "$KeyPath.pub", $CertPath, $CaPubPath, $RelayTok)) {
+    Repair-SshFileWritable -FilePath $ExistingFile
+}
 
 $TmpBin = Join-Path $env:TEMP $Asset
 Write-Host "[che-cli] Downloading $Asset from $ConsoleUrl/cli/ ..."
@@ -286,53 +411,112 @@ try {
 Move-Item -Force $TmpBin $BinPath
 
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (-not ($UserPath -split ";" | Where-Object { $_ -eq $InstallDir })) {
-    [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
+$PathParts = if ($UserPath) { $UserPath -split ";" | Where-Object { $_ -ne "" } } else { @() }
+if (-not ($PathParts | Where-Object { $_ -eq $InstallDir })) {
+    $NewPath = (($PathParts + $InstallDir) -join ";").Trim(";")
+    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
     $env:Path = "$env:Path;$InstallDir"
 }
 
+$WinOpenSshDir = Join-Path $env:SystemRoot "System32\OpenSSH"
+$WinSshExe     = Join-Path $WinOpenSshDir "ssh.exe"
+$WinKeygenExe  = Join-Path $WinOpenSshDir "ssh-keygen.exe"
+$KeygenCmd     = if (Test-Path $WinKeygenExe) { $WinKeygenExe } else { (Get-Command ssh-keygen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1) }
+
+if ((-not (Test-Path $KeyPath)) -and $KeygenCmd) {
+    Write-Host "[che-cli] Generating Ed25519 SSH identity $KeyPath ..."
+    & $KeygenCmd -t ed25519 -N "" -f $KeyPath | Out-Null
+}
+Lock-SshPrivateFile -TargetPath $KeyPath
+
+if (-not [string]::IsNullOrWhiteSpace($Ticket) -and (Test-Path "$KeyPath.pub")) {
+    Write-Host "[che-cli] Exchanging authenticated bootstrap ticket for short-lived SSH cert & relay token..."
+    try {
+        $PubKeyLine = (Get-Content -Raw "$KeyPath.pub").Trim()
+        $ExchangeBody = @{ ticket = $Ticket; public_key = $PubKeyLine } | ConvertTo-Json -Compress
+        $Ex = Invoke-RestMethod -UseBasicParsing -Method Post -Uri "$ConsoleUrl/api/ssh/bootstrap-exchange" -ContentType "application/json" -Body $ExchangeBody
+        if ($Ex.certificate) {
+            Write-Utf8NoBom -Path $CertPath -Content ($Ex.certificate.Trim() + $NL)
+            Lock-SshPrivateFile -TargetPath $CertPath
+            Write-Host "[che-cli] Issued SSH user certificate ($CertPath)."
+        }
+        if ($Ex.ca_public_key) {
+            Write-Utf8NoBom -Path $CaPubPath -Content ($Ex.ca_public_key.Trim() + $NL)
+        }
+        if ($Ex.relay_token) {
+            Write-Utf8NoBom -Path $RelayTok -Content $Ex.relay_token.Trim()
+            Lock-SshPrivateFile -TargetPath $RelayTok
+            Write-Host "[che-cli] Saved SID-locked relay bearer token ($RelayTok)."
+        }
+        if ($Ex.relay_url) { $RelayUrl = $Ex.relay_url }
+        if ($Ex.ca_url)    { $CaUrl    = $Ex.ca_url }
+    } catch {
+        Write-Warning "[che-cli] Bootstrap ticket exchange skipped or expired: $($_.Exception.Message)"
+    }
+}
+
+$BinPathPosix  = $BinPath -replace '\\', '/'
+$KeyPathPosix  = $KeyPath -replace '\\', '/'
+$CertPathPosix = $CertPath -replace '\\', '/'
+$RelayTokPosix = $RelayTok -replace '\\', '/'
+$TokenArg      = if (Test-Path $RelayTok) { " --token-file $Q$RelayTokPosix$Q" } else { "" }
+
 $MarkerStart = "# >>> che-cli-installer che.* >>>"
 $MarkerEnd   = "# <<< che-cli-installer che.* <<<"
-$Existing = if (Test-Path $SshConfig) { Get-Content -Raw $SshConfig } else { "" }
+$Existing = if (Test-Path $SshConfig) { [System.IO.File]::ReadAllText($SshConfig) } else { "" }
+if ($Existing.Length -gt 0 -and $Existing[0] -eq [char]0xFEFF) { $Existing = $Existing.Substring(1) }
 $Cleaned = [regex]::Replace($Existing, "(?ms)^# >>> che-cli-installer che\.\* >>>.*?^# <<< che-cli-installer che\.\* <<<\r?\n?", "").TrimEnd()
 
 $Block = @"
-
 $MarkerStart
 Host che.*
   User che
-  IdentityFile ~/.ssh/che_ed25519
-  CertificateFile ~/.ssh/che_ed25519-cert.pub
+  IdentityFile "$KeyPathPosix"
+  CertificateFile "$CertPathPosix"
   IdentitiesOnly yes
   StrictHostKeyChecking no
-  UserKnownHostsFile /dev/null
+  UserKnownHostsFile none
+  RequestTTY auto
   LogLevel ERROR
   ServerAliveInterval 30
-  ProxyCommand "$BinPath" stdio --lifecycle-url "$RelayUrl" --auto-direct --relay=true %%n
+  ServerAliveCountMax 3
+  ProxyCommand "$BinPathPosix" stdio --lifecycle-url "$RelayUrl"$TokenArg --auto-direct --relay=true %%n
 $MarkerEnd
 "@
 
-Set-Content -Path $SshConfig -Value ($Cleaned + [Environment]::NewLine + $Block) -Encoding UTF8
+$FinalConfig = if ([string]::IsNullOrWhiteSpace($Cleaned)) { $Block + $NL } else { $Cleaned + $NL + $NL + $Block + $NL }
+Write-Utf8NoBom -Path $SshConfig -Content ($FinalConfig -replace ($CR + $NL), $NL)
+Lock-SshPrivateFile -TargetPath $SshConfig
+Write-Host "[che-cli] Wrote BOM-free UTF-8 OpenSSH config ($SshConfig)."
 
-# Air-gapped / zero-egress VS Code Remote-SSH setting: transfer vscode-server from workstation
+# Configure VS Code Remote-SSH: force native Windows OpenSSH, zero-egress localServerDownload, and disable buggy named-pipe local server
 $VscUserDir = Join-Path $env:APPDATA "Code\User"
 if (Test-Path $VscUserDir) {
     $VscSettings = Join-Path $VscUserDir "settings.json"
     try {
-        $Obj = if (Test-Path $VscSettings) { Get-Content -Raw $VscSettings | ConvertFrom-Json } else { [PSCustomObject]@{} }
-        if ($Obj -and ($Obj.'remote.SSH.localServerDownload' -ne "always")) {
-            $Obj | Add-Member -Force -NotePropertyName "remote.SSH.localServerDownload" -NotePropertyValue "always"
-            $Obj | ConvertTo-Json -Depth 10 | Set-Content -Path $VscSettings -Encoding UTF8
-            Write-Host "[che-cli] Configured remote.SSH.localServerDownload=always in $VscSettings (zero workspace internet egress)."
+        $RawVsc = if (Test-Path $VscSettings) { [System.IO.File]::ReadAllText($VscSettings) } else { "{}" }
+        if ($RawVsc.Length -gt 0 -and $RawVsc[0] -eq [char]0xFEFF) { $RawVsc = $RawVsc.Substring(1) }
+        $Obj = if ([string]::IsNullOrWhiteSpace($RawVsc)) { [PSCustomObject]@{} } else { $RawVsc | ConvertFrom-Json }
+        if ($null -eq $Obj) { $Obj = [PSCustomObject]@{} }
+        $Obj | Add-Member -Force -NotePropertyName "remote.SSH.localServerDownload" -NotePropertyValue "always"
+        $Obj | Add-Member -Force -NotePropertyName "remote.SSH.configFile" -NotePropertyValue $SshConfig
+        $Obj | Add-Member -Force -NotePropertyName "remote.SSH.useLocalServer" -NotePropertyValue $false
+        if (Test-Path $WinSshExe) {
+            $Obj | Add-Member -Force -NotePropertyName "remote.SSH.path" -NotePropertyValue $WinSshExe
         }
-    } catch {}
+        Write-Utf8NoBom -Path $VscSettings -Content (($Obj | ConvertTo-Json -Depth 10) + $NL)
+        Write-Host "[che-cli] Repaired VS Code Remote-SSH settings in $VscSettings."
+    } catch {
+        Write-Warning "[che-cli] Could not update VS Code settings.json automatically: $($_.Exception.Message)"
+    }
 }
 
 Write-Host ""
-Write-Host "[che-cli] Installed $BinPath and configured Host che.* in $SshConfig."
-Write-Host "[che-cli] Next, authenticate with: che-ssh-auth login --ca-url $CaUrl"
-Write-Host "[che-cli] Connect to any workspace with: ssh che.<workspace-name>"
-`, origin, relayURL, caURL)
+Write-Host "[che-cli] Running SSH diagnostics (che-ssh-auth.exe doctor)..."
+try { & $BinPath doctor --lifecycle-url $RelayUrl --ca-url $CaUrl --key $KeyPath } catch {}
+Write-Host ""
+Write-Host "[che-cli] Windows SSH repair complete. Connect to any workspace with: ssh che.<workspace-name>"
+`, origin, relayURL, caURL, bootstrapTicket)
 }
 
 func newCLIInstallHandler(binDir, publicBaseURL, relayPublicURL, caPublicURL string) http.Handler {
