@@ -317,12 +317,24 @@ $NL         = [string][char]10
 $CR         = [string][char]13
 $Q          = [string][char]34
 
+function Invoke-IcaclsQuiet {
+    param([string[]]$IcaclsArgs)
+    $PrevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & icacls.exe @IcaclsArgs *> $null
+    } catch {
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
+}
+
 function Repair-SshFileWritable {
     param([string]$FilePath)
     if (-not (Test-Path -LiteralPath $FilePath)) { return }
     $Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    try { & icacls.exe $FilePath /grant:r "*${Sid}:(F)" "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null } catch {}
-    try { & icacls.exe $FilePath /inheritance:e | Out-Null } catch {}
+    Invoke-IcaclsQuiet @($FilePath, "/grant:r", "*${Sid}:(F)", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
+    Invoke-IcaclsQuiet @($FilePath, "/inheritance:e")
     try {
         $Item = Get-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
         if ($null -ne $Item -and ($Item.Attributes -band [System.IO.FileAttributes]::ReadOnly)) {
@@ -364,19 +376,15 @@ function Write-Utf8NoBom {
 function Lock-SshDirectory {
     param([string]$DirPath)
     if (-not (Test-Path -LiteralPath $DirPath)) { return }
-    try {
-        $Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        & icacls.exe $DirPath /inheritance:r /grant:r "*${Sid}:(OI)(CI)(F)" "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" | Out-Null
-    } catch {}
+    $Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Invoke-IcaclsQuiet @($DirPath, "/inheritance:r", "/grant:r", "*${Sid}:(OI)(CI)(F)", "*S-1-5-18:(OI)(CI)(F)", "*S-1-5-32-544:(OI)(CI)(F)")
 }
 
 function Lock-SshPrivateFile {
     param([string]$TargetPath)
     if (-not (Test-Path -LiteralPath $TargetPath)) { return }
-    try {
-        $Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        & icacls.exe $TargetPath /inheritance:r /grant:r "*${Sid}:(F)" "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
-    } catch {}
+    $Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Invoke-IcaclsQuiet @($TargetPath, "/inheritance:r", "/grant:r", "*${Sid}:(F)", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
 }
 
 $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
@@ -425,7 +433,19 @@ $KeygenCmd     = if (Test-Path $WinKeygenExe) { $WinKeygenExe } else { (Get-Comm
 
 if ((-not (Test-Path $KeyPath)) -and $KeygenCmd) {
     Write-Host "[che-cli] Generating Ed25519 SSH identity $KeyPath ..."
-    & $KeygenCmd -t ed25519 -N "" -f $KeyPath | Out-Null
+    Start-Process -FilePath $KeygenCmd -ArgumentList "-t ed25519 -q -N $Q$Q -f $Q$KeyPath$Q" -NoNewWindow -Wait
+}
+if ((Test-Path $KeyPath) -and (-not (Test-Path "$KeyPath.pub")) -and $KeygenCmd) {
+    $PrevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $DerivedPub = & $KeygenCmd -y -f $KeyPath 2>$null
+        if ($LASTEXITCODE -eq 0 -and $DerivedPub) {
+            Write-Utf8NoBom -Path "$KeyPath.pub" -Content (($DerivedPub | Out-String).Trim() + $NL)
+        }
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
 }
 Lock-SshPrivateFile -TargetPath $KeyPath
 
@@ -513,7 +533,15 @@ if (Test-Path $VscUserDir) {
 
 Write-Host ""
 Write-Host "[che-cli] Running SSH diagnostics (che-ssh-auth.exe doctor)..."
-try { & $BinPath doctor --lifecycle-url $RelayUrl --ca-url $CaUrl --key $KeyPath } catch {}
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $BinPath doctor --relay-url $RelayUrl --ca-url $CaUrl --cert-file $CertPath --ssh-config $SshConfig
+} catch {
+    Write-Warning "[che-cli] Diagnostics warning: $($_.Exception.Message)"
+} finally {
+    $ErrorActionPreference = $PrevEap
+}
 Write-Host ""
 Write-Host "[che-cli] Windows SSH repair complete. Connect to any workspace with: ssh che.<workspace-name>"
 `, origin, relayURL, caURL, bootstrapTicket)

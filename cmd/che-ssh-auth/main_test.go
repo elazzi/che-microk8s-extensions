@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -166,5 +167,100 @@ func TestCLI_LoginConfigSSHAndURI(t *testing.T) {
 	wantURI := "vscode://vscode-remote/ssh-remote+che.java-api/projects"
 	if strings.TrimSpace(out.String()) != wantURI {
 		t.Fatalf("uri=%q, want %q", strings.TrimSpace(out.String()), wantURI)
+	}
+}
+
+func TestCLI_DoctorCanonicalAndAliasFlags(t *testing.T) {
+	caSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer caSrv.Close()
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer relaySrv.Close()
+
+	now := time.Now().UTC()
+	ca, err := sshca.NewCA(sshca.CAConfig{AutoGenerate: true, DefaultTTL: 8 * time.Hour, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewCA: %v", err)
+	}
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	verifier, _ := sshca.NewOIDCVerifier(sshca.OIDCVerifierConfig{
+		Issuer:     "https://login.microsoftonline.com/tenant/v2.0",
+		Audience:   "che-cli",
+		StaticKeys: map[string]*rsa.PublicKey{"k1": &rsaKey.PublicKey},
+		Now:        func() time.Time { return now },
+	})
+	caAuthSrv, err := sshca.NewServer(sshca.ServerConfig{CA: ca, Verifier: verifier})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	tsAuth := httptest.NewServer(caAuthSrv)
+	defer tsAuth.Close()
+
+	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "k1"})
+	pay, _ := json.Marshal(map[string]any{
+		"iss":                "https://login.microsoftonline.com/tenant/v2.0",
+		"aud":                "che-cli",
+		"exp":                now.Add(time.Hour).Unix(),
+		"preferred_username": "alice@corp.example",
+		"oid":                "oid-alice",
+	})
+	signingInput := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
+	digest := sha256.Sum256([]byte(signingInput))
+	sig, _ := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, digest[:])
+	jwtTok := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+	tmpDir := t.TempDir()
+	keyPath := filepath.Join(tmpDir, "che_ed25519")
+	certFile := keyPath + "-cert.pub"
+	sshCfgPath := filepath.Join(tmpDir, "config")
+	if err := os.WriteFile(sshCfgPath, []byte("Host che.*\n  User che\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"login", "--ca-url", tsAuth.URL, "--token", jwtTok, "--key", keyPath}, &out, &errBuf); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "canonical flags",
+			args: []string{"doctor", "--relay-url", relaySrv.URL, "--ca-url", caSrv.URL, "--cert-file", certFile, "--ssh-config", sshCfgPath},
+		},
+		{
+			name: "alias flags",
+			args: []string{"doctor", "--lifecycle-url", relaySrv.URL, "--ca-url", caSrv.URL, "--key", keyPath, "--ssh-config", sshCfgPath},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out.Reset()
+			errBuf.Reset()
+			if err := run(tc.args, &out, &errBuf); err != nil {
+				t.Fatalf("doctor (%s) failed: %v\nstdout=%s\nstderr=%s", tc.name, err, out.String(), errBuf.String())
+			}
+			got := out.String()
+			for _, check := range []string{"ssh_config", "ssh_cert", "ssh_ca", "ssh_relay"} {
+				if !strings.Contains(got, check) || !strings.Contains(got, "[OK  ]") {
+					t.Fatalf("doctor (%s) missing [OK  ] for %s in:\n%s", tc.name, check, got)
+				}
+			}
+		})
 	}
 }

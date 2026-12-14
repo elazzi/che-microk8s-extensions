@@ -29,17 +29,38 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	var (
 		sshConfigPath string
 		certPath      string
+		keyPath       string
 		caURL         string
 		relayURL      string
+		lifecycleURL  string
 		jsonOut       bool
 	)
+	defaultCertPath := filepath.Join(home, ".ssh", "che_ed25519-cert.pub")
 	fs.StringVar(&sshConfigPath, "ssh-config", filepath.Join(home, ".ssh", "config"), "Path to OpenSSH client config")
-	fs.StringVar(&certPath, "cert-file", filepath.Join(home, ".ssh", "che_ed25519-cert.pub"), "Path to short-lived Che Ed25519 SSH certificate")
+	fs.StringVar(&certPath, "cert-file", defaultCertPath, "Path to short-lived Che Ed25519 SSH certificate")
+	fs.StringVar(&keyPath, "key", "", "Optional SSH private key path (derives <key>-cert.pub when --cert-file is omitted)")
 	fs.StringVar(&caURL, "ca-url", os.Getenv("CHE_SSH_CA_URL"), "Optional che-ssh-ca base URL to probe /healthz")
 	fs.StringVar(&relayURL, "relay-url", os.Getenv("CHE_SSH_RELAY_URL"), "Optional che-ssh-relay base URL to probe /healthz")
+	fs.StringVar(&lifecycleURL, "lifecycle-url", "", "Alias for --relay-url")
 	fs.BoolVar(&jsonOut, "json", false, "Emit JSON report")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	certExplicit := false
+	relayExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "cert-file":
+			certExplicit = true
+		case "relay-url":
+			relayExplicit = true
+		}
+	})
+	if !certExplicit && strings.TrimSpace(keyPath) != "" {
+		certPath = strings.TrimSpace(keyPath) + "-cert.pub"
+	}
+	if !relayExplicit && strings.TrimSpace(relayURL) == "" && strings.TrimSpace(lifecycleURL) != "" {
+		relayURL = strings.TrimSpace(lifecycleURL)
 	}
 
 	var checks []doctorCheck

@@ -241,6 +241,9 @@ func TestPowerShellSSHFixAndBootstrapExchange(t *testing.T) {
 		"UserKnownHostsFile none",
 		"(OI)(CI)(F)",
 		"Repair-SshFileWritable",
+		"Invoke-IcaclsQuiet",
+		`-ArgumentList "-t ed25519 -q -N $Q$Q -f $Q$KeyPath$Q"`,
+		"doctor --relay-url $RelayUrl --ca-url $CaUrl --cert-file $CertPath --ssh-config $SshConfig",
 		"remote.SSH.useLocalServer",
 		"/api/ssh/bootstrap-exchange",
 		fixResp.Ticket,
@@ -248,6 +251,9 @@ func TestPowerShellSSHFixAndBootstrapExchange(t *testing.T) {
 		if !strings.Contains(fixResp.Script, want) {
 			t.Fatalf("che-fix-ssh.ps1 missing %q", want)
 		}
+	}
+	if strings.Contains(fixResp.Script, "doctor --lifecycle-url") {
+		t.Fatalf("che-fix-ssh.ps1 must not invoke doctor with invalid --lifecycle-url flag")
 	}
 	if strings.Contains(fixResp.Script, "Lock-SshPrivateFile -TargetPath $SshDir") {
 		t.Fatalf("che-fix-ssh.ps1 must not strip inheritance on $SshDir without (OI)(CI)(F)")
