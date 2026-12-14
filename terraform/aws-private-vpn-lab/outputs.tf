@@ -52,7 +52,7 @@ output "shared_nfs_ebs_volume_id" {
 
 output "shared_storage_class" {
   description = "Default Kubernetes StorageClass shared across all MicroK8s nodes for cross-node workspace mobility."
-  value       = var.enable_shared_efs ? "che-shared-efs" : "che-shared-nfs"
+  value       = "che-nfs-ext4"
 }
 
 output "bastion_public_ip" {
@@ -61,8 +61,18 @@ output "bastion_public_ip" {
 }
 
 output "client_vpn_endpoint_id" {
-  description = "ID of the Mutual-TLS AWS Client VPN endpoint."
-  value       = aws_ec2_client_vpn_endpoint.this.id
+  description = "ID of the Mutual-TLS AWS Client VPN endpoint (null when vpn_allowed_cidrs enables the /32 SG-locked OpenVPN gateway)."
+  value       = local.use_ip_locked_vpn_gateway ? null : aws_ec2_client_vpn_endpoint.this[0].id
+}
+
+output "vpn_gateway_public_ip" {
+  description = "Public IPv4 address of the /32 Security-Group-locked Mutual-TLS OpenVPN gateway (null when vpn_allowed_cidrs is empty)."
+  value       = local.use_ip_locked_vpn_gateway ? aws_instance.vpn_gateway[0].public_ip : null
+}
+
+output "vpn_allowed_cidrs" {
+  description = "Operator IPv4 CIDRs permitted to connect to the /32 Security-Group-locked OpenVPN gateway."
+  value       = var.vpn_allowed_cidrs
 }
 
 output "ovpn_config_path" {

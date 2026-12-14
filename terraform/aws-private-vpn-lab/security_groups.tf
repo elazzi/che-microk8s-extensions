@@ -20,14 +20,18 @@ locals {
     }
   }
 
+  use_ip_locked_vpn_gateway = length(var.vpn_allowed_cidrs) > 0
+
   microk8s_allowed_source_sgs = concat(
-    [aws_security_group.client_vpn.id],
+    local.use_ip_locked_vpn_gateway ? [aws_security_group.vpn_gateway[0].id] : [aws_security_group.client_vpn[0].id],
     var.enable_bastion ? [aws_security_group.bastion[0].id] : []
   )
 }
 
 # AWS Client VPN ENI security group: zero-trust egress restricted strictly to VPC gateway ports.
 resource "aws_security_group" "client_vpn" {
+  count = local.use_ip_locked_vpn_gateway ? 0 : 1
+
   name_prefix            = "${var.project_name}-client-vpn-"
   description            = "Zero-trust AWS Client VPN ENI SG allowing egress to VPC only on TCP 22, 18080, 18088, 18092"
   vpc_id                 = aws_vpc.this.id
@@ -50,6 +54,96 @@ resource "aws_security_group" "client_vpn" {
 
   lifecycle {
     create_before_destroy = true
+  }
+}
+
+# /32 Security-Group-locked Mutual-TLS OpenVPN gateway security group (never permits 0.0.0.0/0).
+resource "aws_security_group" "vpn_gateway" {
+  count = local.use_ip_locked_vpn_gateway ? 1 : 0
+
+  name_prefix            = "${var.project_name}-vpn-gateway-"
+  description            = "IP-locked Mutual-TLS OpenVPN gateway SG permitting UDP 443 and TCP 22 strictly from vpn_allowed_cidrs"
+  vpc_id                 = aws_vpc.this.id
+  revoke_rules_on_delete = true
+
+  ingress {
+    description = "Mutual-TLS OpenVPN UDP 443 strictly from vpn_allowed_cidrs"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "udp"
+    cidr_blocks = var.vpn_allowed_cidrs
+  }
+
+  ingress {
+    description = "Operator OpenSSH TCP 22 strictly from vpn_allowed_cidrs"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = var.vpn_allowed_cidrs
+  }
+
+  dynamic "egress" {
+    for_each = local.allowed_gateway_ports
+    content {
+      description = "${egress.value.description} to private MicroK8s subnet"
+      from_port   = egress.value.port
+      to_port     = egress.value.port
+      protocol    = "tcp"
+      cidr_blocks = [var.private_subnet_cidr]
+    }
+  }
+
+  egress {
+    description = "Outbound HTTP for Ubuntu apt package installation during cloud-init"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "Outbound HTTPS for Ubuntu security updates during cloud-init"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "VPC DNS UDP resolution"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "udp"
+    cidr_blocks = ["${cidrhost(var.vpc_cidr, 2)}/32"]
+  }
+
+  egress {
+    description = "VPC DNS TCP resolution"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "tcp"
+    cidr_blocks = ["${cidrhost(var.vpc_cidr, 2)}/32"]
+  }
+
+  egress {
+    description = "NTP time sync"
+    from_port   = 123
+    to_port     = 123
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${var.project_name}-vpn-gateway-sg"
+  }
+
+  lifecycle {
+    create_before_destroy = true
+
+    precondition {
+      condition     = length(var.vpn_allowed_cidrs) > 0 && !contains(var.vpn_allowed_cidrs, "0.0.0.0/0")
+      error_message = "vpn_allowed_cidrs must specify at least one explicit operator CIDR (e.g. x.x.x.x/32) and must never include 0.0.0.0/0."
+    }
   }
 }
 
@@ -108,11 +202,11 @@ resource "aws_security_group" "microk8s_private" {
   dynamic "ingress" {
     for_each = local.allowed_gateway_ports
     content {
-      description     = "${ingress.value.description} from Client VPN and optional Bastion"
+      description     = "${ingress.value.description} from VPN and optional Bastion"
       from_port       = ingress.value.port
       to_port         = ingress.value.port
       protocol        = "tcp"
-      cidr_blocks     = [var.client_vpn_cidr]
+      cidr_blocks     = local.use_ip_locked_vpn_gateway ? null : [var.client_vpn_cidr]
       security_groups = local.microk8s_allowed_source_sgs
     }
   }

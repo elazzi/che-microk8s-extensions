@@ -158,6 +158,9 @@ What `onboard-workstation.sh` sets up locally:
 | `enable_split_tunnel` | `bool` | `true` | Push only `vpc_cidr` routes to VPN clients. |
 | `microk8s_instance_type` | `string` | `"t3.large"` | Ubuntu 24.04 MicroK8s EC2 instance type (`2 vCPU / 8 GiB` default). |
 | `microk8s_root_volume_gib` | `number` | `80` | Encrypted `gp3` root EBS volume size in GiB. |
+| `enable_vpn_cloudwatch_logs` | `bool` | `false` | Optional Client VPN CloudWatch connection logging (requires `logs:CreateLogGroup`). |
+| `vpn_allowed_cidrs` | `list(string)` | `[]` | When non-empty, replaces AWS Client VPN with a `/32` Security-Group-locked Mutual-TLS OpenVPN gateway; **rejects `"0.0.0.0/0"`**. |
+| `vpn_gateway_instance_type` | `string` | `"t3.micro"` | EC2 instance type for the `/32`-locked Mutual-TLS OpenVPN gateway. |
 | `enable_bastion` | `bool` | `false` | Provision optional SSH bastion in `public_subnet_cidr`. |
 | `bastion_instance_type` | `string` | `"t3.micro"` | EC2 instance type for the optional bastion host. |
 | `bastion_allowed_cidrs` | `list(string)` | `[]` | Required when `enable_bastion = true`; **rejects `"0.0.0.0/0"`**. |

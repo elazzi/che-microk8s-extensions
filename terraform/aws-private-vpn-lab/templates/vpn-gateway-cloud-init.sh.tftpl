@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: EPL-2.0
+#
+# Hardened Ubuntu 24.04 LTS /32-Locked Mutual-TLS OpenVPN Gateway Bootstrap
+# Routes Client VPN traffic strictly into the private MicroK8s subnet on TCP 22, 18080, 18088, 18092.
+
+set -euo pipefail
+set +x
+umask 077
+
+mkdir -p /var/log
+touch /var/log/che-vpn-gateway-cloud-init.log
+chmod 0600 /var/log/che-vpn-gateway-cloud-init.log
+exec > >(tee -a /var/log/che-vpn-gateway-cloud-init.log) 2>&1
+
+echo "[che-vpn-gw] Starting Mutual-TLS OpenVPN gateway bootstrap at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends \
+  ca-certificates \
+  iptables \
+  openvpn
+
+cat >/etc/sysctl.d/99-che-vpn.conf <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+net.ipv4.ip_forward = 1
+EOF
+chmod 0644 /etc/sysctl.d/99-che-vpn.conf
+sysctl --system
+
+mkdir -p /etc/openvpn/server
+chmod 0750 /etc/openvpn/server
+
+cat >/etc/openvpn/server/ca.crt <<'CHE_CA_EOF'
+${ca_cert_pem}
+CHE_CA_EOF
+
+cat >/etc/openvpn/server/server.crt <<'CHE_SRV_CRT_EOF'
+${server_cert_pem}
+CHE_SRV_CRT_EOF
+
+cat >/etc/openvpn/server/server.key <<'CHE_SRV_KEY_EOF'
+${server_key_pem}
+CHE_SRV_KEY_EOF
+
+chmod 0600 /etc/openvpn/server/ca.crt /etc/openvpn/server/server.crt /etc/openvpn/server/server.key
+
+cat >/etc/openvpn/server/che.conf <<'EOF'
+port 443
+proto udp4
+dev tun
+topology subnet
+server ${vpn_network} ${vpn_netmask}
+ca /etc/openvpn/server/ca.crt
+cert /etc/openvpn/server/server.crt
+key /etc/openvpn/server/server.key
+dh none
+ecdh-curve prime256v1
+data-ciphers AES-256-GCM:CHACHA20-POLY1305
+auth SHA256
+tls-version-min 1.2
+remote-cert-tls client
+push "route ${vpc_network} ${vpc_netmask}"
+keepalive 10 60
+persist-key
+persist-tun
+user nobody
+group nogroup
+verb 3
+explicit-exit-notify 1
+EOF
+chmod 0640 /etc/openvpn/server/che.conf
+
+cat >/usr/local/sbin/che-vpn-firewall.sh <<'EOF'
+#!/usr/bin/env bash
+# SPDX-License-Identifier: EPL-2.0
+set -euo pipefail
+
+PRIMARY_IF="$(ip -o -4 route show to default | awk '{print $5}' | head -n1)"
+if [ -z "$${PRIMARY_IF}" ]; then
+  echo "ERROR: Could not detect primary default network interface" >&2
+  exit 1
+fi
+
+iptables -t nat -F POSTROUTING || true
+iptables -t nat -A POSTROUTING -s "${client_vpn_cidr}" -d "${vpc_cidr}" -o "$${PRIMARY_IF}" -j MASQUERADE
+
+iptables -F FORWARD || true
+iptables -P FORWARD DROP
+iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A FORWARD -i tun+ -s "${client_vpn_cidr}" -d "${private_subnet_cidr}" -p tcp -m multiport --dports 22,18080,18088,18092 -j ACCEPT
+iptables -A FORWARD -j REJECT --reject-with icmp-admin-prohibited
+EOF
+chmod 0750 /usr/local/sbin/che-vpn-firewall.sh
+
+cat >/etc/systemd/system/che-vpn-firewall.service <<'EOF'
+# SPDX-License-Identifier: EPL-2.0
+[Unit]
+Description=Eclipse Che VPN Gateway NAT and Zero-Trust Forward Firewall
+After=network-online.target
+Wants=network-online.target
+Before=openvpn-server@che.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/che-vpn-firewall.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 /etc/systemd/system/che-vpn-firewall.service
+
+systemctl daemon-reload
+systemctl enable --now che-vpn-firewall.service
+systemctl enable --now openvpn-server@che.service
+
+systemctl is-active --quiet che-vpn-firewall.service
+systemctl is-active --quiet openvpn-server@che.service
+
+echo "[che-vpn-gw] Mutual-TLS OpenVPN gateway active on UDP 443 at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

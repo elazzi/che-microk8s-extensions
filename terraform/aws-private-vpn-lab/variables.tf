@@ -78,6 +78,27 @@ variable "enable_vpn_cloudwatch_logs" {
   default     = false
 }
 
+variable "vpn_allowed_cidrs" {
+  description = "When non-empty, replaces AWS Client VPN with a /32 Security-Group-locked Mutual-TLS OpenVPN gateway permitting UDP 443 and TCP 22 strictly from these IPv4 CIDRs (0.0.0.0/0 is forbidden)."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = (
+      alltrue([for cidr in var.vpn_allowed_cidrs : can(cidrnetmask(cidr))]) &&
+      !contains(var.vpn_allowed_cidrs, "0.0.0.0/0") &&
+      !contains(var.vpn_allowed_cidrs, "::/0")
+    )
+    error_message = "vpn_allowed_cidrs must contain valid IPv4 CIDRs and must never contain 0.0.0.0/0 or ::/0."
+  }
+}
+
+variable "vpn_gateway_instance_type" {
+  description = "EC2 instance type for the /32 Security-Group-locked Mutual-TLS OpenVPN gateway when vpn_allowed_cidrs is non-empty."
+  type        = string
+  default     = "t3.micro"
+}
+
 variable "microk8s_instance_type" {
   description = "EC2 instance type for the private Ubuntu 24.04 LTS MicroK8s control-plane node."
   type        = string

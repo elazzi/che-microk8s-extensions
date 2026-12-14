@@ -64,12 +64,16 @@ else
     echo "$${NFS_SERVER_IP}:/srv/che-shared-nfs /mnt/che-shared-nfs nfs4 nfsvers=4.1,hard,timeo=600,retrans=2,_netdev 0 0" >> /etc/fstab
   fi
 fi
-for _ in $(seq 1 60); do
+for _ in $(seq 1 180); do
   if mountpoint -q /mnt/che-shared-nfs || mount /mnt/che-shared-nfs; then
     break
   fi
   sleep 5
 done
+if ! mountpoint -q /mnt/che-shared-nfs; then
+  echo "ERROR: Shared NFS /mnt/che-shared-nfs failed to mount after timeout" >&2
+  exit 1
+fi
 
 # Install verified che-nfs-ext4-csi node plugin & start systemd service on shared NFSv4
 CHE_VER="${che_release_version}"
@@ -81,7 +85,7 @@ curl -fsSL --retry 5 --retry-delay 3 "$${CHE_RELEASE_BASE}/$${CHE_TARBALL}" -o "
 curl -fsSL --retry 5 --retry-delay 3 "$${CHE_RELEASE_BASE}/SHA256SUMS" -o "$${TMP_DL}/SHA256SUMS"
 (
   cd "$${TMP_DL}"
-  grep -E "  $${CHE_TARBALL}$$" SHA256SUMS | sha256sum -c --strict -
+  grep -E "  $${CHE_TARBALL}$" SHA256SUMS | sha256sum -c --strict -
 )
 mkdir -p /opt/che-microk8s/bin
 tar -xzf "$${TMP_DL}/$${CHE_TARBALL}" --strip-components=1 -C /opt/che-microk8s/bin

@@ -18,11 +18,16 @@ microk8s_root_volume_gib = 80
 microk8s_worker_count    = 1 # Set to 0 for single-node; 1+ for multi-node workspace mobility
 
 # Shared encrypted gp3 EBS exported via private NFSv4 (powers che-nfs-ext4 sparse ext4 disk images)
-enable_shared_nfs     = true
+enable_shared_efs     = false
 shared_nfs_volume_gib = 100
 
 # Optional CloudWatch VPN connection logs (set false if your IAM user lacks logs:CreateLogGroup)
 enable_vpn_cloudwatch_logs = false
+
+# Set to your explicit /32 IPv4 (e.g. ["203.0.113.10/32"]) to replace the public Client VPN listener
+# with a /32 Security-Group-locked Mutual-TLS OpenVPN gateway (0.0.0.0/0 is rejected).
+vpn_allowed_cidrs         = []
+vpn_gateway_instance_type = "t3.micro"
 
 # Optional /32-locked SSH bastion jump host (disabled by default; Client VPN provides direct private access)
 enable_bastion        = false

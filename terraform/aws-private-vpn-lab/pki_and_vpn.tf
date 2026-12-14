@@ -89,6 +89,8 @@ resource "tls_locally_signed_cert" "vpn_client" {
 }
 
 resource "aws_acm_certificate" "vpn_server" {
+  count = local.use_ip_locked_vpn_gateway ? 0 : 1
+
   private_key       = tls_private_key.vpn_server.private_key_pem
   certificate_body  = tls_locally_signed_cert.vpn_server.cert_pem
   certificate_chain = tls_self_signed_cert.vpn_ca.cert_pem
@@ -103,6 +105,8 @@ resource "aws_acm_certificate" "vpn_server" {
 }
 
 resource "aws_acm_certificate" "vpn_client" {
+  count = local.use_ip_locked_vpn_gateway ? 0 : 1
+
   private_key       = tls_private_key.vpn_client.private_key_pem
   certificate_body  = tls_locally_signed_cert.vpn_client.cert_pem
   certificate_chain = tls_self_signed_cert.vpn_ca.cert_pem
@@ -117,11 +121,11 @@ resource "aws_acm_certificate" "vpn_client" {
 }
 
 # ---------------------------------------------------------------------------
-# 2. AWS Client VPN Endpoint (UDP 443, Mutual-TLS, Split Tunnel, Audit Logs)
+# 2. AWS Client VPN Endpoint OR /32-Locked Mutual-TLS OpenVPN Gateway
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_log_group" "client_vpn" {
-  count = var.enable_vpn_cloudwatch_logs ? 1 : 0
+  count = !local.use_ip_locked_vpn_gateway && var.enable_vpn_cloudwatch_logs ? 1 : 0
 
   name              = "/aws/clientvpn/${var.project_name}"
   retention_in_days = 14
@@ -132,26 +136,28 @@ resource "aws_cloudwatch_log_group" "client_vpn" {
 }
 
 resource "aws_cloudwatch_log_stream" "client_vpn" {
-  count = var.enable_vpn_cloudwatch_logs ? 1 : 0
+  count = !local.use_ip_locked_vpn_gateway && var.enable_vpn_cloudwatch_logs ? 1 : 0
 
   name           = "connections"
   log_group_name = aws_cloudwatch_log_group.client_vpn[0].name
 }
 
 resource "aws_ec2_client_vpn_endpoint" "this" {
+  count = local.use_ip_locked_vpn_gateway ? 0 : 1
+
   description            = "${var.project_name} Mutual-TLS Client VPN Endpoint"
-  server_certificate_arn = aws_acm_certificate.vpn_server.arn
+  server_certificate_arn = aws_acm_certificate.vpn_server[0].arn
   client_cidr_block      = var.client_vpn_cidr
   transport_protocol     = "udp"
   vpn_port               = 443
   split_tunnel           = var.enable_split_tunnel
   vpc_id                 = aws_vpc.this.id
-  security_group_ids     = [aws_security_group.client_vpn.id]
+  security_group_ids     = [aws_security_group.client_vpn[0].id]
   dns_servers            = [cidrhost(var.vpc_cidr, 2)]
 
   authentication_options {
     type                       = "certificate-authentication"
-    root_certificate_chain_arn = aws_acm_certificate.vpn_client.arn
+    root_certificate_chain_arn = aws_acm_certificate.vpn_client[0].arn
   }
 
   connection_log_options {
@@ -166,15 +172,68 @@ resource "aws_ec2_client_vpn_endpoint" "this" {
 }
 
 resource "aws_ec2_client_vpn_network_association" "private" {
-  client_vpn_endpoint_id = aws_ec2_client_vpn_endpoint.this.id
+  count = local.use_ip_locked_vpn_gateway ? 0 : 1
+
+  client_vpn_endpoint_id = aws_ec2_client_vpn_endpoint.this[0].id
   subnet_id              = aws_subnet.private.id
 }
 
 resource "aws_ec2_client_vpn_authorization_rule" "vpc" {
-  client_vpn_endpoint_id = aws_ec2_client_vpn_endpoint.this.id
+  count = local.use_ip_locked_vpn_gateway ? 0 : 1
+
+  client_vpn_endpoint_id = aws_ec2_client_vpn_endpoint.this[0].id
   target_network_cidr    = var.vpc_cidr
   authorize_all_groups   = true
   description            = "Authorize Mutual-TLS VPN clients to access isolated VPC ${var.vpc_cidr}"
+}
+
+resource "aws_instance" "vpn_gateway" {
+  count = local.use_ip_locked_vpn_gateway ? 1 : 0
+
+  ami                         = data.aws_ami.ubuntu_2404.id
+  instance_type               = var.vpn_gateway_instance_type
+  subnet_id                   = aws_subnet.public.id
+  vpc_security_group_ids      = [aws_security_group.vpn_gateway[0].id]
+  key_name                    = aws_key_pair.lab.key_name
+  associate_public_ip_address = true
+  user_data_replace_on_change = true
+
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+    instance_metadata_tags      = "disabled"
+  }
+
+  root_block_device {
+    volume_type           = "gp3"
+    volume_size           = 20
+    encrypted             = true
+    delete_on_termination = true
+  }
+
+  user_data_base64 = base64gzip(templatefile("${path.module}/templates/vpn-gateway-cloud-init.sh.tftpl", {
+    ca_cert_pem         = trimspace(tls_self_signed_cert.vpn_ca.cert_pem)
+    server_cert_pem     = trimspace(tls_locally_signed_cert.vpn_server.cert_pem)
+    server_key_pem      = trimspace(tls_private_key.vpn_server.private_key_pem)
+    vpn_network         = cidrhost(var.client_vpn_cidr, 0)
+    vpn_netmask         = cidrnetmask(var.client_vpn_cidr)
+    vpc_network         = cidrhost(var.vpc_cidr, 0)
+    vpc_netmask         = cidrnetmask(var.vpc_cidr)
+    client_vpn_cidr     = var.client_vpn_cidr
+    vpc_cidr            = var.vpc_cidr
+    private_subnet_cidr = var.private_subnet_cidr
+  }))
+
+  depends_on = [
+    aws_internet_gateway.this,
+    aws_route_table_association.public,
+  ]
+
+  tags = {
+    Name = "${var.project_name}-vpn-gateway"
+    Role = "ip-locked-mtls-openvpn-gateway"
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -194,23 +253,44 @@ resource "aws_key_pair" "lab" {
   }
 }
 
+locals {
+  ovpn_gateway_header = local.use_ip_locked_vpn_gateway ? join("\n", [
+    "client",
+    "dev tun",
+    "proto udp",
+    "remote ${aws_instance.vpn_gateway[0].public_ip} 443",
+    "resolv-retry infinite",
+    "nobind",
+    "remote-cert-tls server",
+    "data-ciphers AES-256-GCM:CHACHA20-POLY1305",
+    "auth SHA256",
+    "tls-version-min 1.2",
+    "verb 3",
+    "reneg-sec 0",
+  ]) : ""
+
+  ovpn_client_vpn_header = local.use_ip_locked_vpn_gateway ? "" : join("\n", [
+    "client",
+    "dev tun",
+    "proto udp",
+    "remote ${trimprefix(aws_ec2_client_vpn_endpoint.this[0].dns_name, "*.")} 443",
+    "remote-random-hostname",
+    "resolv-retry infinite",
+    "nobind",
+    "remote-cert-tls server",
+    "cipher AES-256-GCM",
+    "verb 3",
+    "reneg-sec 0",
+  ])
+}
+
 resource "local_sensitive_file" "ovpn_config" {
   filename             = "${path.module}/generated/${var.project_name}-${var.aws_region}.ovpn"
   file_permission      = "0600"
   directory_permission = "0700"
 
   content = <<-EOT
-    client
-    dev tun
-    proto udp
-    remote ${trimprefix(aws_ec2_client_vpn_endpoint.this.dns_name, "*.")} 443
-    remote-random-hostname
-    resolv-retry infinite
-    nobind
-    remote-cert-tls server
-    cipher AES-256-GCM
-    verb 3
-    reneg-sec 0
+    ${local.use_ip_locked_vpn_gateway ? local.ovpn_gateway_header : local.ovpn_client_vpn_header}
 
     <ca>
     ${trimspace(tls_self_signed_cert.vpn_ca.cert_pem)}
