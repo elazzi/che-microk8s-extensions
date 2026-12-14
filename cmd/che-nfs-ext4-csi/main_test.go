@@ -86,7 +86,10 @@ func TestCSIDriver_FullLifecycleLockingE2fsckAndExpand(t *testing.T) {
 	if len(info) < 2 || string(info[0].bytes) != driverName {
 		t.Fatalf("unexpected GetPluginInfo: %+v", info)
 	}
-	call(drv, "/csi.v1.Identity/GetPluginCapabilities", nil)
+	_, caps := call(drv, "/csi.v1.Identity/GetPluginCapabilities", nil)
+	if len(caps) != 3 {
+		t.Fatalf("expected 3 plugin capabilities (CONTROLLER_SERVICE, ONLINE, OFFLINE), got %d", len(caps))
+	}
 	call(drv, "/csi.v1.Identity/Probe", nil)
 	call(drv, "/csi.v1.Controller/ControllerGetCapabilities", nil)
 
@@ -214,9 +217,40 @@ func TestCSIDriver_LockHeartbeatAndNodeExpandVolume(t *testing.T) {
 		t.Fatal("expected active heartbeat lock to prevent node-other from stealing mount")
 	}
 
+	// Online ControllerExpandVolume while published/locked MUST skip e2fsck on mounted file and request node expansion!
+	var ctrlExpOnline []byte
+	ctrlExpOnline = appendStringField(ctrlExpOnline, 1, "pvc-hb-1")
+	ctrlExpOnline = appendBytesField(ctrlExpOnline, 2, appendInt64Field(nil, 1, 5<<30))
+	recCtrlOnline := httptest.NewRecorder()
+	drv.ServeHTTP(recCtrlOnline, httptest.NewRequest(http.MethodPost, "/csi.v1.Controller/ControllerExpandVolume", grpcFrame(ctrlExpOnline)))
+	if recCtrlOnline.Header().Get("Grpc-Status") != "0" {
+		t.Fatalf("ControllerExpandVolume (online) failed: %s", recCtrlOnline.Header().Get("Grpc-Message"))
+	}
+	ctrlBody, err := readGRPCFrame(recCtrlOnline.Body)
+	if err != nil {
+		t.Fatalf("readGRPCFrame(ControllerExpandVolume): %v", err)
+	}
+	ctrlFields, err := decodeFields(ctrlBody)
+	if err != nil {
+		t.Fatalf("decodeFields(ControllerExpandVolume): %v", err)
+	}
+	var gotNodeReq bool
+	for _, cf := range ctrlFields {
+		if cf.num == 2 && cf.wireType == 0 && cf.varint == 1 {
+			gotNodeReq = true
+		}
+	}
+	if !gotNodeReq {
+		t.Fatalf("expected ControllerExpandVolume node_expansion_required=true while locked, got fields=%+v", ctrlFields)
+	}
+	if runner.hasCmd("e2fsck -f -p") {
+		t.Fatalf("must NOT run e2fsck -f -p on mounted/locked volume, cmds=%v", runner.cmds)
+	}
+
 	// Online NodeExpandVolume -> losetup -c /dev/loop7 + resize2fs /dev/loop7
 	var nodeExpReq []byte
 	nodeExpReq = appendStringField(nodeExpReq, 1, "pvc-hb-1")
+	nodeExpReq = appendStringField(nodeExpReq, 2, target)
 	nodeExpReq = appendBytesField(nodeExpReq, 3, appendInt64Field(nil, 1, 6<<30))
 	recExp := httptest.NewRecorder()
 	drv.ServeHTTP(recExp, httptest.NewRequest(http.MethodPost, "/csi.v1.Node/NodeExpandVolume", grpcFrame(nodeExpReq)))
@@ -227,17 +261,38 @@ func TestCSIDriver_LockHeartbeatAndNodeExpandVolume(t *testing.T) {
 		t.Fatalf("expected online losetup -c and resize2fs on /dev/loop7, got cmds=%v", runner.cmds)
 	}
 
-	// Clone volume via volume_content_source (field 5 -> field 2 VolumeSource -> field 1 volume_id)
+	// Clone volume via volume_content_source (field 6 -> field 2 VolumeSource -> field 1 volume_id)
 	vsrc := appendStringField(nil, 1, "pvc-hb-1")
 	vcs := appendBytesField(nil, 2, vsrc)
 	var cloneReq []byte
 	cloneReq = appendStringField(cloneReq, 1, "pvc-hb-clone")
 	cloneReq = appendBytesField(cloneReq, 2, appendInt64Field(nil, 1, 7<<30))
-	cloneReq = appendBytesField(cloneReq, 5, vcs)
+	cloneReq = appendBytesField(cloneReq, 6, vcs)
 	recClone := httptest.NewRecorder()
 	drv.ServeHTTP(recClone, httptest.NewRequest(http.MethodPost, "/csi.v1.Controller/CreateVolume", grpcFrame(cloneReq)))
 	if recClone.Header().Get("Grpc-Status") != "0" {
 		t.Fatalf("CreateVolume clone failed: %s", recClone.Header().Get("Grpc-Message"))
+	}
+	cloneBody, err := readGRPCFrame(recClone.Body)
+	if err != nil {
+		t.Fatalf("readGRPCFrame(clone): %v", err)
+	}
+	cloneFields, err := decodeFields(cloneBody)
+	if err != nil || len(cloneFields) == 0 {
+		t.Fatalf("decodeFields(clone) failed: %v", err)
+	}
+	volFields, err := decodeFields(cloneFields[0].bytes)
+	if err != nil {
+		t.Fatalf("decodeFields(clone volume): %v", err)
+	}
+	var gotContentSource bool
+	for _, vf := range volFields {
+		if vf.num == 4 && vf.wireType == 2 && bytes.Equal(vf.bytes, vcs) {
+			gotContentSource = true
+		}
+	}
+	if !gotContentSource {
+		t.Fatalf("expected cloned Volume field 4 (content_source) echoed in CreateVolumeResponse, got %+v", volFields)
 	}
 	cloneInfo, err := os.Stat(filepath.Join(nfsDir, "disks", "pvc-hb-clone.img"))
 	if err != nil {

@@ -164,6 +164,15 @@ func (d *csiDriver) lockPath(volID string) (string, error) {
 	return img + ".lock", nil
 }
 
+func (d *csiDriver) isVolumeLocked(volID string) bool {
+	lp, err := d.lockPath(volID)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(lp)
+	return err == nil
+}
+
 // acquireVolumeLock atomically creates <vol>.img.lock to prevent split-brain dual
 // mounts across worker nodes. Re-acquires cleanly if owned by the same node or if
 // the previous holder's lock expired past lockTTL after a hard node crash.
@@ -318,38 +327,45 @@ func (d *csiDriver) ensureExt4Image(ctx context.Context, volID string, sizeBytes
 }
 
 // expandExt4Image grows an existing sparse ext4 disk image cleanly (never shrinks).
-func (d *csiDriver) expandExt4Image(ctx context.Context, volID string, newSizeBytes int64) (int64, error) {
+// When the volume is currently mounted (lockfile exists), it truncates the backing
+// sparse file and delegates filesystem resizing to NodeExpandVolume (online resize).
+func (d *csiDriver) expandExt4Image(ctx context.Context, volID string, newSizeBytes int64) (int64, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if newSizeBytes < minSizeB {
-		return 0, fmt.Errorf("requested capacity %d below minimum %d", newSizeBytes, minSizeB)
+		return 0, false, fmt.Errorf("requested capacity %d below minimum %d", newSizeBytes, minSizeB)
 	}
 	if err := d.ensureNFSMounted(ctx); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	img, err := d.imgPath(volID)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	st, err := os.Stat(img)
 	if err != nil {
-		return 0, fmt.Errorf("stat disk image %s: %w", img, err)
+		return 0, false, fmt.Errorf("stat disk image %s: %w", img, err)
 	}
+	locked := d.isVolumeLocked(volID)
 	if st.Size() >= newSizeBytes {
-		return st.Size(), nil
+		return st.Size(), locked, nil
 	}
 	if err := os.Truncate(img, newSizeBytes); err != nil {
-		return 0, fmt.Errorf("truncate expand %s: %w", img, err)
+		return 0, false, fmt.Errorf("truncate expand %s: %w", img, err)
+	}
+	if locked {
+		log.Printf("che-nfs-ext4-csi: controller truncated mounted image %s (%d GiB -> %d GiB); node expansion required", img, st.Size()>>30, newSizeBytes>>30)
+		return newSizeBytes, true, nil
 	}
 	if err := d.runE2fsck(ctx, img, true); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if out, err := d.runner.Run(ctx, "resize2fs", img); err != nil {
-		return 0, fmt.Errorf("resize2fs %s: %v: %s", img, err, strings.TrimSpace(string(out)))
+		return 0, false, fmt.Errorf("resize2fs %s: %v: %s", img, err, strings.TrimSpace(string(out)))
 	}
-	log.Printf("che-nfs-ext4-csi: expanded ext4 disk image %s (%d GiB -> %d GiB)", img, st.Size()>>30, newSizeBytes>>30)
-	return newSizeBytes, nil
+	log.Printf("che-nfs-ext4-csi: expanded offline ext4 disk image %s (%d GiB -> %d GiB)", img, st.Size()>>30, newSizeBytes>>30)
+	return newSizeBytes, false, nil
 }
 
 func (d *csiDriver) deleteExt4Image(ctx context.Context, volID string) error {
@@ -426,7 +442,7 @@ func (d *csiDriver) unpublishVolume(ctx context.Context, volID, targetPath strin
 
 // nodeExpandVolume performs live online ext4 expansion for a loop-mounted workspace volume
 // (losetup -c <loopdev> + online resize2fs <loopdev>), falling back cleanly when unmounted.
-func (d *csiDriver) nodeExpandVolume(ctx context.Context, volID string, newSizeBytes int64) (int64, error) {
+func (d *csiDriver) nodeExpandVolume(ctx context.Context, volID, volumePath string, newSizeBytes int64) (int64, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -453,21 +469,34 @@ func (d *csiDriver) nodeExpandVolume(ctx context.Context, volID string, newSizeB
 	}
 
 	// Discover attached loop device for img; if mounted, refresh loop capacity + live resize2fs.
+	var loopDev string
 	if out, err := d.runner.Run(ctx, "losetup", "-j", img); err == nil {
 		line := strings.TrimSpace(string(out))
 		if idx := strings.Index(line, ":"); idx > 0 {
-			loopDev := strings.TrimSpace(line[:idx])
-			if loopDev != "" {
-				if cOut, cErr := d.runner.Run(ctx, "losetup", "-c", loopDev); cErr != nil {
-					return 0, fmt.Errorf("losetup -c %s: %v: %s", loopDev, cErr, strings.TrimSpace(string(cOut)))
+			loopDev = strings.TrimSpace(line[:idx])
+		}
+	}
+	if loopDev == "" && strings.TrimSpace(volumePath) != "" {
+		if raw, err := os.ReadFile("/proc/mounts"); err == nil {
+			clean := filepath.Clean(volumePath)
+			for _, line := range strings.Split(string(raw), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && filepath.Clean(fields[1]) == clean && strings.HasPrefix(fields[0], "/dev/loop") {
+					loopDev = fields[0]
+					break
 				}
-				if rOut, rErr := d.runner.Run(ctx, "resize2fs", loopDev); rErr != nil {
-					return 0, fmt.Errorf("online resize2fs %s: %v: %s", loopDev, rErr, strings.TrimSpace(string(rOut)))
-				}
-				log.Printf("che-nfs-ext4-csi: online-expanded %s via %s to %d GiB", img, loopDev, newSizeBytes>>30)
-				return newSizeBytes, nil
 			}
 		}
+	}
+	if loopDev != "" {
+		if cOut, cErr := d.runner.Run(ctx, "losetup", "-c", loopDev); cErr != nil {
+			return 0, fmt.Errorf("losetup -c %s: %v: %s", loopDev, cErr, strings.TrimSpace(string(cOut)))
+		}
+		if rOut, rErr := d.runner.Run(ctx, "resize2fs", loopDev); rErr != nil {
+			return 0, fmt.Errorf("online resize2fs %s: %v: %s", loopDev, rErr, strings.TrimSpace(string(rOut)))
+		}
+		log.Printf("che-nfs-ext4-csi: online-expanded %s via %s to %d GiB", img, loopDev, newSizeBytes>>30)
+		return newSizeBytes, nil
 	}
 	if rOut, rErr := d.runner.Run(ctx, "resize2fs", img); rErr != nil {
 		return 0, fmt.Errorf("resize2fs %s: %v: %s", img, rErr, strings.TrimSpace(string(rOut)))
@@ -497,7 +526,7 @@ func (d *csiDriver) cloneExt4Image(ctx context.Context, srcVolID, dstVolID strin
 	}
 	if st, err := os.Stat(dstImg); err == nil {
 		if targetCapBytes > st.Size() {
-			if grown, gerr := d.expandExt4Image(ctx, dstVolID, targetCapBytes); gerr == nil {
+			if grown, _, gerr := d.expandExt4Image(ctx, dstVolID, targetCapBytes); gerr == nil {
 				return dstImg, grown, nil
 			}
 		}
@@ -521,7 +550,7 @@ func (d *csiDriver) cloneExt4Image(ctx context.Context, srcVolID, dstVolID strin
 		return "", 0, fmt.Errorf("finalize cloned disk image %s: %w", dstImg, err)
 	}
 	if targetCapBytes > srcInfo.Size() {
-		if grown, err := d.expandExt4Image(ctx, dstVolID, targetCapBytes); err == nil {
+		if grown, _, err := d.expandExt4Image(ctx, dstVolID, targetCapBytes); err == nil {
 			return dstImg, grown, nil
 		}
 	}
@@ -718,9 +747,12 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Identity/GetPluginCapabilities":
-		svc := appendInt64Field(nil, 1, 1) // CONTROLLER_SERVICE
-		capMsg := appendBytesField(nil, 1, svc)
-		resp := appendBytesField(nil, 1, capMsg)
+		var resp []byte
+		// 1. Service: CONTROLLER_SERVICE (1)
+		resp = appendBytesField(resp, 1, appendBytesField(nil, 1, appendInt64Field(nil, 1, 1)))
+		// 2. VolumeExpansion: ONLINE (1) & OFFLINE (2)
+		resp = appendBytesField(resp, 1, appendBytesField(nil, 2, appendInt64Field(nil, 1, 1)))
+		resp = appendBytesField(resp, 1, appendBytesField(nil, 2, appendInt64Field(nil, 1, 2)))
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Identity/Probe":
@@ -740,6 +772,7 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "/csi.v1.Controller/CreateVolume":
 		var name, srcVolID string
+		var vcsBytes []byte
 		var capBytes int64 = defaultSizeB
 		for _, f := range fields {
 			switch {
@@ -753,7 +786,8 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
-			case f.num == 5 && f.wireType == 2:
+			case f.num == 6 && f.wireType == 2:
+				vcsBytes = f.bytes
 				if vcs, err := decodeFields(f.bytes); err == nil {
 					for _, vf := range vcs {
 						if vf.num == 2 && vf.wireType == 2 {
@@ -787,6 +821,10 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var vol []byte
 		vol = appendInt64Field(vol, 1, capBytes)
 		vol = appendStringField(vol, 2, name)
+		if srcVolID != "" && len(vcsBytes) > 0 {
+			// Volume.content_source = field 4 in csi.proto
+			vol = appendBytesField(vol, 4, vcsBytes)
+		}
 		resp := appendBytesField(nil, 1, vol)
 		writeGRPCResponse(w, resp, 0, "")
 
@@ -806,13 +844,16 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		newCap, err := d.expandExt4Image(r.Context(), volID, reqBytesCap)
+		newCap, nodeReq, err := d.expandExt4Image(r.Context(), volID, reqBytesCap)
 		if err != nil {
 			writeGRPCResponse(w, nil, 13, err.Error())
 			return
 		}
-		// ControllerExpandVolumeResponse { capacity_bytes: 1, node_expansion_required: 2 (false) }
+		// ControllerExpandVolumeResponse { capacity_bytes: 1, node_expansion_required: 2 }
 		resp := appendInt64Field(nil, 1, newCap)
+		if nodeReq {
+			resp = appendInt64Field(resp, 2, 1)
+		}
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Controller/DeleteVolume":
@@ -840,11 +881,13 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGRPCResponse(w, resp, 0, "")
 
 	case "/csi.v1.Node/NodeExpandVolume":
-		var volID string
+		var volID, volumePath string
 		var reqBytesCap int64
 		for _, f := range fields {
 			if f.num == 1 && f.wireType == 2 {
 				volID = string(f.bytes)
+			} else if f.num == 2 && f.wireType == 2 {
+				volumePath = string(f.bytes)
 			} else if f.num == 3 && f.wireType == 2 {
 				if sub, err := decodeFields(f.bytes); err == nil {
 					for _, sf := range sub {
@@ -855,7 +898,7 @@ func (d *csiDriver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		newCap, err := d.nodeExpandVolume(r.Context(), volID, reqBytesCap)
+		newCap, err := d.nodeExpandVolume(r.Context(), volID, volumePath, reqBytesCap)
 		if err != nil {
 			writeGRPCResponse(w, nil, 13, err.Error())
 			return

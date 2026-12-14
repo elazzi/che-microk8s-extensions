@@ -326,7 +326,8 @@ WS_CODE="$(curl -sS -o "${WS_BODY}" -w '%{http_code}' --connect-timeout 10 --max
   "${CONSOLE_URL}/api/lifecycle/v1/ws" || echo "000")"
 
 if [ "${WS_CODE}" = "201" ] || [ "${WS_CODE}" = "200" ]; then
-  CREATED_WS="${TEST_WS}"
+  ACTUAL_WS="$(jq -r '.name // ""' "${WS_BODY}" 2>/dev/null || true)"
+  CREATED_WS="${ACTUAL_WS:-${TEST_WS}}"
   VOL_BACKEND="$(jq -r '.volume_backend // ""' "${WS_BODY}" 2>/dev/null || true)"
   PVC_NAME="$(jq -r '.pvc_name // ""' "${WS_BODY}" 2>/dev/null || true)"
   STORAGE_CLASS="$(jq -r '.storage_class // ""' "${WS_BODY}" 2>/dev/null || true)"
@@ -336,16 +337,16 @@ if [ "${WS_CODE}" = "201" ] || [ "${WS_CODE}" = "200" ]; then
   DEL_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 20 \
     -b "${COOKIE_JAR}" \
     -X DELETE \
-    "${CONSOLE_URL}/api/lifecycle/v1/ws/${TEST_WS}" || echo "000")"
+    "${CONSOLE_URL}/api/lifecycle/v1/ws/${CREATED_WS}" || echo "000")"
   if [ "${DEL_CODE}" = "200" ] || [ "${DEL_CODE}" = "204" ]; then
     CREATED_WS=""
   fi
 
-  if [ "${VOL_BACKEND}" = "k8s-pvc" ] && [ "${PVC_NAME}" = "ws-${TEST_WS}-pvc" ] && \
-     [[ "${WS_NS}" == *-che ]] && [ "${WS_UID}" -ge 100000 ]; then
-    pass "Dedicated RWO PVC provisioned & cleaned up (ns=${WS_NS}, pvc=${PVC_NAME}, sc=${STORAGE_CLASS}, uid=${WS_UID})"
+  if [ -n "${ACTUAL_WS}" ] && [[ "${ACTUAL_WS}" == *"-${TEST_WS}" ]] && [ "${VOL_BACKEND}" = "k8s-pvc" ] && \
+     [ "${PVC_NAME}" = "ws-${ACTUAL_WS}-pvc" ] && [[ "${WS_NS}" == *-che ]] && [ "${WS_UID}" -ge 100000 ]; then
+    pass "Dedicated RWO PVC provisioned & cleaned up (ws=${ACTUAL_WS}, ns=${WS_NS}, pvc=${PVC_NAME}, sc=${STORAGE_CLASS}, uid=${WS_UID})"
   else
-    fail "Workspace PVC metadata mismatch (backend=${VOL_BACKEND}, pvc=${PVC_NAME}, ns=${WS_NS}, uid=${WS_UID})"
+    fail "Workspace PVC metadata mismatch (ws=${ACTUAL_WS}, backend=${VOL_BACKEND}, pvc=${PVC_NAME}, ns=${WS_NS}, uid=${WS_UID})"
   fi
 else
   fail "Workspace creation failed with HTTP ${WS_CODE}: $(tr -d '\n' <"${WS_BODY}" 2>/dev/null || true)"
