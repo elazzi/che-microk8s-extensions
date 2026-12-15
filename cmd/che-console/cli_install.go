@@ -210,8 +210,7 @@ CFG_EOF
 mv "${TMP_CFG}" "${SSH_CONFIG}"
 chmod 0600 "${SSH_CONFIG}"
 
-# Air-gapped / zero-egress VS Code Remote-SSH setting: transfer vscode-server from workstation
-# over the SSH relay tunnel so private workspace pods never need outbound internet downloads.
+# Configure VS Code Remote-SSH platform mapping ("che.*": "linux") and automatic server download.
 if command -v python3 >/dev/null 2>&1; then
   for VSC_DIR in "${HOME}/.config/Code/User" "${HOME}/Library/Application Support/Code/User"; do
     if [ -d "${VSC_DIR}" ]; then
@@ -225,13 +224,21 @@ if os.path.exists(p):
             data = json.load(f)
     except Exception:
         sys.exit(0)
-if isinstance(data, dict) and data.get("remote.SSH.localServerDownload") != "always":
-    data["remote.SSH.localServerDownload"] = "always"
+if isinstance(data, dict):
+    data["remote.SSH.localServerDownload"] = "auto"
+    rp = data.get("remote.SSH.remotePlatform")
+    if not isinstance(rp, dict):
+        rp = {}
+    rp["che.*"] = "linux"
+    for k in list(rp.keys()):
+        if k.startswith("che."):
+            rp[k] = "linux"
+    data["remote.SSH.remotePlatform"] = rp
     with open(p, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
 PY_VSC
-      echo "[che-cli] Configured remote.SSH.localServerDownload=always in ${VSC_DIR}/settings.json (zero workspace internet egress)."
+      echo "[che-cli] Configured remote.SSH.remotePlatform (che.* -> linux) in ${VSC_DIR}/settings.json."
     fi
   done
 fi
@@ -392,9 +399,22 @@ $Asset = "che-ssh-auth-windows-$Arch.exe"
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $SshDir | Out-Null
+$CheHostsDir       = Join-Path $SshDir "che_hosts"
+$DefaultKnownHosts = Join-Path $SshDir "known_hosts"
+New-Item -ItemType Directory -Force -Path $CheHostsDir | Out-Null
 Lock-SshDirectory -DirPath $SshDir
-foreach ($ExistingFile in @($SshConfig, $KeyPath, "$KeyPath.pub", $CertPath, $CaPubPath, $RelayTok)) {
+Lock-SshDirectory -DirPath $CheHostsDir
+Get-ChildItem -LiteralPath $CheHostsDir -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+foreach ($ExistingFile in @($SshConfig, $DefaultKnownHosts, $KeyPath, "$KeyPath.pub", $CertPath, $CaPubPath, $RelayTok)) {
     Repair-SshFileWritable -FilePath $ExistingFile
+}
+if (Test-Path -LiteralPath $DefaultKnownHosts) {
+    try {
+        $KhLines = [System.IO.File]::ReadAllLines($DefaultKnownHosts) | Where-Object { -not ($_ -match '^(\[)?che\.') }
+        $KhText  = if ($KhLines) { ($KhLines -join $NL) + $NL } else { "" }
+        Write-Utf8NoBom -Path $DefaultKnownHosts -Content $KhText
+        Lock-SshPrivateFile -TargetPath $DefaultKnownHosts
+    } catch {}
 }
 
 $TmpBin = Join-Path $env:TEMP $Asset
@@ -475,11 +495,12 @@ if (-not [string]::IsNullOrWhiteSpace($Ticket) -and (Test-Path "$KeyPath.pub")) 
     }
 }
 
-$BinPathPosix  = $BinPath -replace '\\', '/'
-$KeyPathPosix  = $KeyPath -replace '\\', '/'
-$CertPathPosix = $CertPath -replace '\\', '/'
-$RelayTokPosix = $RelayTok -replace '\\', '/'
-$TokenArg      = if (Test-Path $RelayTok) { " --token-file $Q$RelayTokPosix$Q" } else { "" }
+$BinPathPosix     = $BinPath -replace '\\', '/'
+$KeyPathPosix     = $KeyPath -replace '\\', '/'
+$CertPathPosix    = $CertPath -replace '\\', '/'
+$RelayTokPosix    = $RelayTok -replace '\\', '/'
+$CheHostsDirPosix = $CheHostsDir -replace '\\', '/'
+$TokenArg         = if (Test-Path $RelayTok) { " --token-file $Q$RelayTokPosix$Q" } else { "" }
 
 $MarkerStart = "# >>> che-cli-installer che.* >>>"
 $MarkerEnd   = "# <<< che-cli-installer che.* <<<"
@@ -495,7 +516,7 @@ Host che.*
   CertificateFile "$CertPathPosix"
   IdentitiesOnly yes
   StrictHostKeyChecking no
-  UserKnownHostsFile none
+  UserKnownHostsFile "$CheHostsDirPosix/%%h"
   RequestTTY auto
   LogLevel ERROR
   ServerAliveInterval 30
@@ -509,25 +530,38 @@ Write-Utf8NoBom -Path $SshConfig -Content ($FinalConfig -replace ($CR + $NL), $N
 Lock-SshPrivateFile -TargetPath $SshConfig
 Write-Host "[che-cli] Wrote BOM-free UTF-8 OpenSSH config ($SshConfig)."
 
-# Configure VS Code Remote-SSH: force native Windows OpenSSH, zero-egress localServerDownload, and disable buggy named-pipe local server
-$VscUserDir = Join-Path $env:APPDATA "Code\User"
-if (Test-Path $VscUserDir) {
-    $VscSettings = Join-Path $VscUserDir "settings.json"
-    try {
-        $RawVsc = if (Test-Path $VscSettings) { [System.IO.File]::ReadAllText($VscSettings) } else { "{}" }
-        if ($RawVsc.Length -gt 0 -and $RawVsc[0] -eq [char]0xFEFF) { $RawVsc = $RawVsc.Substring(1) }
-        $Obj = if ([string]::IsNullOrWhiteSpace($RawVsc)) { [PSCustomObject]@{} } else { $RawVsc | ConvertFrom-Json }
-        if ($null -eq $Obj) { $Obj = [PSCustomObject]@{} }
-        $Obj | Add-Member -Force -NotePropertyName "remote.SSH.localServerDownload" -NotePropertyValue "always"
-        $Obj | Add-Member -Force -NotePropertyName "remote.SSH.configFile" -NotePropertyValue $SshConfig
-        $Obj | Add-Member -Force -NotePropertyName "remote.SSH.useLocalServer" -NotePropertyValue $false
-        if (Test-Path $WinSshExe) {
-            $Obj | Add-Member -Force -NotePropertyName "remote.SSH.path" -NotePropertyValue $WinSshExe
+# Configure VS Code Remote-SSH: force native Windows OpenSSH, map che.* -> linux, and disable buggy named-pipe local server
+foreach ($VscAppName in @("Code", "Code - Insiders")) {
+    $VscUserDir = Join-Path $env:APPDATA "$VscAppName\User"
+    if (Test-Path $VscUserDir) {
+        $VscSettings = Join-Path $VscUserDir "settings.json"
+        try {
+            $RawVsc = if (Test-Path $VscSettings) { [System.IO.File]::ReadAllText($VscSettings) } else { "{}" }
+            if ($RawVsc.Length -gt 0 -and $RawVsc[0] -eq [char]0xFEFF) { $RawVsc = $RawVsc.Substring(1) }
+            $Obj = if ([string]::IsNullOrWhiteSpace($RawVsc)) { [PSCustomObject]@{} } else { $RawVsc | ConvertFrom-Json }
+            if ($null -eq $Obj) { $Obj = [PSCustomObject]@{} }
+            $Obj | Add-Member -Force -NotePropertyName "remote.SSH.localServerDownload" -NotePropertyValue "auto"
+            $Obj | Add-Member -Force -NotePropertyName "remote.SSH.configFile" -NotePropertyValue $SshConfig
+            $Obj | Add-Member -Force -NotePropertyName "remote.SSH.useLocalServer" -NotePropertyValue $false
+            if (Test-Path $WinSshExe) {
+                $Obj | Add-Member -Force -NotePropertyName "remote.SSH.path" -NotePropertyValue $WinSshExe
+            }
+            $PlatObj = $Obj."remote.SSH.remotePlatform"
+            if ($null -eq $PlatObj -or ($PlatObj -isnot [PSCustomObject])) {
+                $PlatObj = [PSCustomObject]@{}
+            }
+            $PlatObj | Add-Member -Force -NotePropertyName "che.*" -NotePropertyValue "linux"
+            foreach ($Prop in @($PlatObj.PSObject.Properties)) {
+                if ($Prop.Name -like "che.*") {
+                    $PlatObj | Add-Member -Force -NotePropertyName $Prop.Name -NotePropertyValue "linux"
+                }
+            }
+            $Obj | Add-Member -Force -NotePropertyName "remote.SSH.remotePlatform" -NotePropertyValue $PlatObj
+            Write-Utf8NoBom -Path $VscSettings -Content (($Obj | ConvertTo-Json -Depth 10) + $NL)
+            Write-Host "[che-cli] Repaired VS Code Remote-SSH settings in $VscSettings (che.* -> linux)."
+        } catch {
+            Write-Warning "[che-cli] Could not update $VscSettings automatically: $($_.Exception.Message)"
         }
-        Write-Utf8NoBom -Path $VscSettings -Content (($Obj | ConvertTo-Json -Depth 10) + $NL)
-        Write-Host "[che-cli] Repaired VS Code Remote-SSH settings in $VscSettings."
-    } catch {
-        Write-Warning "[che-cli] Could not update VS Code settings.json automatically: $($_.Exception.Message)"
     }
 }
 
@@ -537,6 +571,14 @@ $PrevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
     & $BinPath doctor --relay-url $RelayUrl --ca-url $CaUrl --cert-file $CertPath --ssh-config $SshConfig
+    if (Test-Path $WinSshExe) {
+        $SshG = & $WinSshExe -F $SshConfig -G che.diagnostics 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[OK  ] win_openssh  Native ssh.exe verified $SshConfig syntax"
+        } else {
+            Write-Warning "[WARN] win_openssh  ssh.exe -G exited with $LASTEXITCODE"
+        }
+    }
 } catch {
     Write-Warning "[che-cli] Diagnostics warning: $($_.Exception.Message)"
 } finally {

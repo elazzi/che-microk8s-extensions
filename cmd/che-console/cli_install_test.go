@@ -238,19 +238,24 @@ func TestPowerShellSSHFixAndBootstrapExchange(t *testing.T) {
 	}
 	for _, want := range []string{
 		"UTF8Encoding $false",
-		"UserKnownHostsFile none",
+		`UserKnownHostsFile "$CheHostsDirPosix/%h"`,
 		"(OI)(CI)(F)",
 		"Repair-SshFileWritable",
 		"Invoke-IcaclsQuiet",
 		`-ArgumentList "-t ed25519 -q -N $Q$Q -f $Q$KeyPath$Q"`,
 		"doctor --relay-url $RelayUrl --ca-url $CaUrl --cert-file $CertPath --ssh-config $SshConfig",
 		"remote.SSH.useLocalServer",
+		"remote.SSH.remotePlatform",
+		`"che.*"`,
 		"/api/ssh/bootstrap-exchange",
 		fixResp.Ticket,
 	} {
 		if !strings.Contains(fixResp.Script, want) {
 			t.Fatalf("che-fix-ssh.ps1 missing %q", want)
 		}
+	}
+	if strings.Contains(fixResp.Script, "UserKnownHostsFile none") {
+		t.Fatalf("che-fix-ssh.ps1 must NEVER set UserKnownHostsFile none (breaks StrictHostKeyChecking=no with Host key verification failed)")
 	}
 	if strings.Contains(fixResp.Script, "doctor --lifecycle-url") {
 		t.Fatalf("che-fix-ssh.ps1 must not invoke doctor with invalid --lifecycle-url flag")

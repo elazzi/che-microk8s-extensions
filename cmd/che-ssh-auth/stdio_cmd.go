@@ -121,6 +121,14 @@ func runStdio(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	defer conn.Close()
 
+	// Ensure ~/.ssh/che_hosts exists and prune stale per-workspace known_hosts files (>5s old)
+	// before forwarding the SSH banner so Windows/Unix OpenSSH StrictHostKeyChecking=no always
+	// writes to a real file without device-path bugs (UserKnownHostsFile=none/NUL) or stale-key
+	// MitmPortForwardingDisabled errors when workspaces are deleted and recreated.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		prepareWorkspaceKnownHostsFile(home, ws, time.Now())
+	}
+
 	writeDone := make(chan error, 1)
 	readDone := make(chan error, 1)
 	go func() {
@@ -273,4 +281,18 @@ func renderWildcardSSHBlock(exePath, lifecycleURL string, relay bool, user, iden
 		managedEndMarker("che.*"),
 	)
 	return strings.Join(lines, "\n")
+}
+
+func prepareWorkspaceKnownHostsFile(homeDir, ws string, now time.Time) {
+	if strings.TrimSpace(homeDir) == "" || validateSSHWorkspace(ws) != nil {
+		return
+	}
+	hostsDir := filepath.Join(homeDir, ".ssh", "che_hosts")
+	_ = os.MkdirAll(hostsDir, 0o700)
+	khFile := filepath.Join(hostsDir, "che."+ws)
+	if info, err := os.Stat(khFile); err == nil && !info.IsDir() {
+		if now.Sub(info.ModTime()) > 5*time.Second {
+			_ = os.Remove(khFile)
+		}
+	}
 }

@@ -264,3 +264,31 @@ func TestCLI_DoctorCanonicalAndAliasFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareWorkspaceKnownHostsFile_RotatesStaleAndPreservesBurst(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now()
+
+	prepareWorkspaceKnownHostsFile(home, "test2-426267-java-api", now)
+	hostsDir := filepath.Join(home, ".ssh", "che_hosts")
+	if st, err := os.Stat(hostsDir); err != nil || !st.IsDir() {
+		t.Fatalf("expected %s directory to exist: %v", hostsDir, err)
+	}
+
+	khFile := filepath.Join(hostsDir, "che.test2-426267-java-api")
+	if err := os.WriteFile(khFile, []byte("che.test2-426267-java-api ssh-ed25519 AAAA...\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Parallel burst connection 500ms later must preserve the fresh host key file.
+	prepareWorkspaceKnownHostsFile(home, "test2-426267-java-api", now.Add(500*time.Millisecond))
+	if _, err := os.Stat(khFile); err != nil {
+		t.Fatalf("expected burst connection to keep fresh known_hosts file: %v", err)
+	}
+
+	// Connection >5s later must unlink stale host key so recreated workspaces never hit MitmPortForwardingDisabled.
+	prepareWorkspaceKnownHostsFile(home, "test2-426267-java-api", now.Add(10*time.Second))
+	if _, err := os.Stat(khFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale per-workspace known_hosts file to be removed, err=%v", err)
+	}
+}
