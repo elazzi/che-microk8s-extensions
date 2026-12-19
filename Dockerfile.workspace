@@ -2,7 +2,7 @@
 # Isolated per-workspace non-root container image with embedded che-agent,
 # OpenJDK 21 + Maven, Python 3, and Browser IDE (OpenVSCode Server on :3100).
 # Supports arbitrary kernel UIDs in [100000, 599999] under restricted PodSecurity.
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ARG OPENVSCODE_VERSION=1.95.3
 ENV DEBIAN_FRONTEND=noninteractive
